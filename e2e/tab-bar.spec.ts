@@ -1,4 +1,7 @@
-import { test, expect, routeLiveManifest, SAMPLE_M3U, enterTab, liveLoaded } from './helpers';
+import { test, expect, routeLiveManifest, SAMPLE_M3U, enterTab, liveLoaded, NOW, pinClock, xmltvTime } from './helpers';
+
+// The Guide lists a day's programs by start, so the Guide tests below pin
+// the clock away from midnight.
 
 // Seed one Xtream account so the tab bar is enabled; its get.php serves the
 // sample M3U so the channels view loads normally.
@@ -163,7 +166,7 @@ test('M3U-only shows a docked bar with Live/Guide/Settings/Search only (no Movie
   await routeLiveManifest(page);
   await page.addInitScript(() => {
     localStorage.setItem('iptv_playlists', JSON.stringify([
-      { name: 'Test', url: 'http://host.example.com/playlist.m3u' },
+      { id: 'p1', name: 'Test', url: 'http://host.example.com/playlist.m3u' },
     ]));
   });
   await page.goto('/');
@@ -348,8 +351,9 @@ async function pointAt(page: import('@playwright/test').Page, target: import('@p
 }
 
 function pressGreen(page: import('@playwright/test').Page): Promise<void> {
-  return page.evaluate(() => document.dispatchEvent(
-    new KeyboardEvent('keydown', { keyCode: 404, bubbles: true })));
+  return page.evaluate(() => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 404, bubbles: true }));
+  });
 }
 
 test.describe('a pointer click on a section tab', () => {
@@ -752,19 +756,19 @@ test.describe('switching sections from the bar with the D-pad', () => {
 });
 
 test('a hover on the Guide under its open group menu hands the bar\'s keys back without moving the grid', async ({ page }) => {
-  const stamp = (ms: number) => new Date(ms).toISOString().replace(/[-:T]/g, '').slice(0, 14) + ' +0000';
-  const now = Date.now();
+  const now = NOW.getTime();
   const hour = 3_600_000;
   const xmltv = `<?xml version="1.0" encoding="UTF-8"?><tv>
 <channel id="one"><display-name>Channel One</display-name></channel>
-<programme channel="one" start="${stamp(now - hour)}" stop="${stamp(now + hour)}"><title>Show 1</title></programme>
-<programme channel="one" start="${stamp(now + hour)}" stop="${stamp(now + 2 * hour)}"><title>Show 2</title></programme>
-<programme channel="one" start="${stamp(now + 2 * hour)}" stop="${stamp(now + 3 * hour)}"><title>Show 3</title></programme>
+<programme channel="one" start="${xmltvTime(now - hour)}" stop="${xmltvTime(now + hour)}"><title>Show 1</title></programme>
+<programme channel="one" start="${xmltvTime(now + hour)}" stop="${xmltvTime(now + 2 * hour)}"><title>Show 2</title></programme>
+<programme channel="one" start="${xmltvTime(now + 2 * hour)}" stop="${xmltvTime(now + 3 * hour)}"><title>Show 3</title></programme>
 </tv>`;
   await seedXtream(page);
   await page.route('**/xmltv.php*', (route) =>
     route.fulfill({ status: 200, contentType: 'application/xml', body: xmltv }));
   await routeLiveManifest(page);
+  await pinClock(page);
   await page.goto('/');
   await liveLoaded(page);
   await enterTab(page, 'epg');
@@ -796,19 +800,19 @@ test('a hover on the Guide under its open group menu hands the bar\'s keys back 
 });
 
 test('a hover under the account menu stays out of the Guide while its group menu is open', async ({ page }) => {
-  const stamp = (ms: number) => new Date(ms).toISOString().replace(/[-:T]/g, '').slice(0, 14) + ' +0000';
-  const now = Date.now();
+  const now = NOW.getTime();
   const hour = 3_600_000;
   const xmltv = `<?xml version="1.0" encoding="UTF-8"?><tv>
 <channel id="one"><display-name>Channel One</display-name></channel>
-<programme channel="one" start="${stamp(now - hour)}" stop="${stamp(now + hour)}"><title>Show 1</title></programme>
-<programme channel="one" start="${stamp(now + hour)}" stop="${stamp(now + 2 * hour)}"><title>Show 2</title></programme>
-<programme channel="one" start="${stamp(now + 2 * hour)}" stop="${stamp(now + 3 * hour)}"><title>Show 3</title></programme>
+<programme channel="one" start="${xmltvTime(now - hour)}" stop="${xmltvTime(now + hour)}"><title>Show 1</title></programme>
+<programme channel="one" start="${xmltvTime(now + hour)}" stop="${xmltvTime(now + 2 * hour)}"><title>Show 2</title></programme>
+<programme channel="one" start="${xmltvTime(now + 2 * hour)}" stop="${xmltvTime(now + 3 * hour)}"><title>Show 3</title></programme>
 </tv>`;
   await seedXtream(page);
   await page.route('**/xmltv.php*', (route) =>
     route.fulfill({ status: 200, contentType: 'application/xml', body: xmltv }));
   await routeLiveManifest(page);
+  await pinClock(page);
   await page.goto('/');
   await liveLoaded(page);
   await enterTab(page, 'epg');

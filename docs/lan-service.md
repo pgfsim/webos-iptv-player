@@ -45,6 +45,7 @@ Luna (called by the app's LAN/reminder/manifest clients and by Activity Manager)
 | `openProxy` | no | Open a loopback proxy session that sends a stream's HTTP headers; app-only. |
 | `touchProxy` | no | Keep a loopback proxy session alive and report its last upstream status; app-only. |
 | `closeProxy` | no | End a loopback proxy session; app-only. |
+| `setAspectRatio` | no | Set the TV's picture aspect ratio for the app (settingsservice `arcPerApp`, or videooutput where that is refused); app-only. |
 
 HTTP (called by phones, and by the app for reconcile):
 
@@ -55,8 +56,8 @@ HTTP (called by phones, and by the app for reconcile):
 | `/setup?token=…` | GET | QR entry that opens the same page already authorized. |
 | `/pair` | POST | Rate-limited exchange of the four-digit code for the setup token. |
 | `/setup-state` | PUT | Loopback-only sanitized source state, including enabled flags, published by the TV. |
-| `/setup-state?token=…` | GET | Sanitized source and online-subtitle state for the setup page. |
-| `/setup-actions?token=…` | POST | Validate and queue a source or online-subtitle change. |
+| `/setup-state?token=…` | GET | Sanitized source, online-subtitle, and AI state for the setup page. |
+| `/setup-actions?token=…` | POST | Validate and queue a source, online-subtitle, or AI change. |
 | `/setup-actions` | GET | Loopback-only list consumed by the TV app. |
 | `/setup-actions/:id` | DELETE | Loopback-only acknowledgement from the TV app. |
 | `/setup-actions/:id?token=…` | GET | Phone-facing application status. |
@@ -218,6 +219,143 @@ this machine (other than itself), as the E2E server is. How to run the
 desktop preview against it is in
 [HTTP header playback](http-header-playback.md#desktop-preview).
 
+## Aspect ratio
+
+The webOS video plane ignores CSS (`object-fit`, transforms), so the
+player menu's Aspect Ratio sets the TV's own per-app setting instead:
+`com.webos.settingsservice/setSystemSettings` with category
+`aspectRatio`, the app's id as `app_id`, and key `arcPerApp`. The web
+app's identity gets `Access denied` from settingsservice, and so does
+reading it, so the app calls the service's `setAspectRatio`, which sends
+the request on an anonymous palmbus handle.
+
+| Menu | `arcPerApp` | Picture |
+|---|---|---|
+| Auto | `original` | The stream's own shape |
+| 16:9 | `16x9` | Stretched to 16:9 |
+| 4:3 | `4x3` | Stretched into a centered 4:3 box |
+| Zoom | `allDirZoom` | The TV's 4-way zoom: uniform, edges cropped |
+
+The TV also lists `vertZoom` (vertical stretch only) and hides
+`full_wide`, `32x9`, `32x12`, and `twinZoom`; the service accepts only
+the four values above. The zoom amount (`allDirZoomHRatio` /
+`allDirZoomVRatio`, 0–15, default 12) is left to the TV's menu.
+
+### When the app writes
+
+The TV keeps a single `arcPerApp` value for the app. It persists after
+the app exits, and the user can change it from the TV's menu. The
+per-channel records say what each channel wants, not who set the value
+now on the TV, so `iptv_aspect_dirty` records whether the app set it.
+The app writes only:
+
+- a remembered ratio, when it differs from the last value the app wrote;
+- `original` on a channel without one, and only while
+  `iptv_aspect_dirty` says the current value is the app's;
+- any pick from the player menu, which always writes and shows a toast
+  on failure.
+
+Tuning in replaces a ratio the user set in the TV's menu only on a
+channel with a remembered ratio, or while `iptv_aspect_dirty` is set,
+when it writes `original` once; the app cannot read `arcPerApp` to tell.
+Reset App keeps `iptv_aspect_dirty`, since the TV keeps the ratio.
+On the settingsservice route, after a `denied`, `bad_value`, `no_bus`,
+or `settings_failed` failure, tuning in stops writing for the session
+(the flag stays) until a menu pick succeeds; a tune-in made meanwhile is
+applied once that pick succeeds. Any other failure (`timeout`,
+`superseded`, `bus_error`, an unreachable service, or another Luna
+error) is retried on the next tune-in. The app gives up on a request the
+service has not answered in 7 s and treats it as `timeout`. Failures are
+logged as `event=player.aspect_failed reason=…` once per reason per
+session.
+
+### videooutput fallback
+
+webOS 26+ refuses `arcPerApp` to every identity, the anonymous handle
+included, while still answering other settingsservice keys. When
+settingsservice answers a write with a refusal (`Access denied`, not
+permitted or allowed, an unknown method, or not supported), the service
+logs `event=player.aspect.fallback backend=videooutput
+reason=settings_denied|settings_unsupported` once and, for the rest of its
+life, sends every write to `com.webos.service.videooutput` on the same
+anonymous handle instead; the TV is never probed by version. A timeout, a
+broken bus, or a malformed reply is not a refusal: it fails that write
+and the next one tries settingsservice again.
+
+videooutput shapes one media at a time, so the app sends its current media
+and picture box with each write: `mediaId` is the media's own id (a Luna
+pipeline's id on the Luna path), and `display` is `"full"` or the preview
+box in the app's 1920x1080 space. The service reads `getStatus` before
+each write and acts only on the connected video whose `appId` is the app's
+and whose `context` is exactly that `mediaId`; it never touches another
+app's video or a global sink. The source size comes from that status row,
+not from the page. It then sends `display/setDisplayWindow` with `context`:
+
+| Menu | Request |
+|---|---|
+| Auto | `fullScreen: true`, or the preview box as `displayOutput`; no input rectangles, which drops an earlier crop |
+| 16:9, 4:3 | `displayOutput` the largest centered 16:9 or 4:3 box inside the picture's box, `fullScreen: false`, both inputs the full source |
+| Zoom | The Auto picture enlarged by a third: `sourceInput` the centered part of the source that still fits the box (even pixels), `originalInput` the full source; full screen when that fills the screen, else a centered `displayOutput` |
+
+`originalInput` and `sourceInput` are always sent together, since
+videooutput rejects either one alone. The fallback's zoom amount is fixed;
+the TV menu's zoom strength applies only to the settingsservice route.
+
+The app (`src/services/aspect-ratio.ts`) keeps both routes. On the
+settingsservice route nothing changes: the value persists across media and
+`iptv_aspect_dirty` behaves as above. Once a reply carries
+`backend: "videooutput"`, the app instead writes the channel's ratio
+again for each new media once it reaches its metadata (or starts playing),
+on every source size change, and on every preview or full-screen layout
+change, skipping a write identical to the last one sent. Each of these
+writes only after the page has painted the change (two animation frames;
+a burst of changes restarts the wait and writes the latest picture once):
+the TV moves the picture to the video's new box or source size after the
+paint, with the native and the Luna path alike, and drops any crop as it
+does, so an earlier write would be undone. Until then a menu pick or any
+other write uses the picture as last painted. An Auto media the
+app never cropped is left alone. While the app owns a media's window, the
+Luna path's own `setDisplayWindow` placement is skipped, so routine
+layouts cannot undo the crop, and once the app gives the window back the
+next placement is always sent; the legacy route keeps that placement
+unchanged. A videooutput write never sets `iptv_aspect_dirty`, since the
+TV setting was not written.
+
+A write that reaches the service before the media is connected answers
+`video_pending` with `backend: "videooutput"`. That is expected, not a
+failure: a menu pick shows no toast, nothing is logged, and the app writes
+again when the media is ready. Any other failure on this route
+(`video_failed` when videooutput refuses the window or the status read,
+`bus_error`, `timeout`) is logged once per reason and toasted on a menu
+pick. A pending or failed write keeps its place as the last one sent, so a
+routine relayout (the live preview's runs every second) does not resend
+it; instead the app retries it at most three times, a second apart. The
+media's `loadedmetadata` or `playing` event sends a write that missed once
+more with fresh retries, and so does a menu pick; a write that landed is
+not resent. A different media, size, box, or mode writes at once,
+including one that changed, or a new load that started, while the first
+reply was still to say which route the service takes. A new
+load drops the retries left, and a videooutput reply for the last load's
+media no longer counts toward the new one.
+
+### Service queue
+
+The service writes one value at a time: a request that arrives while one
+is in flight waits, a newer one replaces it (the replaced one answers
+`superseded`), and a write not answered in 5 s, across all of its
+settingsservice and videooutput steps, is canceled before the next goes
+out; a late answer to a canceled step is ignored. A palmbus handle that
+throws, answers with anything but a JSON object (both `bus_error`), or
+lets a write time out is dropped, and the next write builds a new one. Request: `{ "value": "allDirZoom" }`, optionally
+with `"mediaId": "m1"` and `"display": "full"` or
+`{ "x": 960, "y": 100, "width": 800, "height": 450 }` (rounded and
+clipped to the 1920x1080 canvas); reply: `{ "returnValue": true,
+"value": … }` (plus `"backend": "videooutput"` on that route) or
+`returnValue: false` with `errorCode` `denied`, `bad_value`,
+`bad_display`, `no_bus`, `timeout`, `superseded`, `bus_error`,
+`settings_failed`, `video_pending`, or `video_failed`. A reply from the
+videooutput route, success or failure, carries `backend: "videooutput"`.
+
 ## Event-driven updates
 
 When a phone uploads, deletes, or submits a source change, the TV updates
@@ -228,7 +366,9 @@ which iterates the active `serviceEvents` subscriber list and calls
 `msg.respond({event})` on each one. Upload events refresh `/uploads`.
 Setup events make `SetupClient` consume the pending actions, update the
 existing `StorageService` models, publish a sanitized `/setup-state` snapshot,
-acknowledge each action, and reload data. EPG edits use one
+and acknowledge each action. Source and EPG changes then reload data;
+online-subtitle and AI changes only update the subtitle and AI fields of the
+Settings form, keeping any field edited on the TV. EPG edits use one
 `manual-epg-sources` action containing the complete ordered list, so priority
 and playlist scope change atomically. The phone waits for that
 acknowledgement before showing “Saved on TV”. Source-removal actions use the
@@ -240,11 +380,16 @@ The TV also publishes state after service startup and local Settings changes.
 The setup page refreshes the snapshot periodically. Xtream snapshots contain
 the account id, display name, server URL, and username, but never the password.
 Online-subtitle snapshots contain only the preferred language and configured
-flags for each provider, plus the OpenSubtitles username. API keys, passwords,
-and login tokens never leave the TV. The phone shows configured secrets as a
+flags for each provider, plus the OpenSubtitles username. AI snapshots contain
+the server URL and model plus configured flags for the API key and extra HTTP
+headers. API keys, passwords, header values, and login tokens never leave the
+TV. The phone shows configured secrets as a
 fixed `********` mask that does not reveal their length. An unchanged mask
 preserves the value, one delete clears the field, and replacement text updates
-only that field.
+only that field. A saved AI key and extra headers stay with their server: when
+an AI action moves the server URL to another origin (scheme, host, or port),
+or clears it, without re-entering them, the TV drops them (`event=llm.setup.key_dropped`),
+and the phone clears their masks as soon as the address changes.
 
 Rejected uploads (HTTP 400) and missing-id deletes (HTTP 404) do **not**
 fire the event.

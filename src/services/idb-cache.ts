@@ -1,7 +1,6 @@
 import { CONFIG } from '../config';
 import type { Channel, EpgSource, ParsedEpg } from '../types';
 import { createLogger } from '../utils/logger';
-import { runAppWorkerTask } from '../workers/app-worker-client';
 import type { SearchIndexCandidate } from '../workers/tasks';
 import {
   CACHE_META_STORE as META_STORE,
@@ -16,6 +15,7 @@ import {
   SEARCH_INDEX_STORE,
   STREAM_MIME_STORE,
   SUBTITLE_STORE,
+  LLM_STORE,
   transactionDone,
   type CacheStore,
 } from './idb-database';
@@ -26,7 +26,11 @@ import {
   withHeldValue,
   type HeldRecord,
 } from './held-records';
-import { cacheEntryMetaId, cacheRecordTimestamp, PLAYLIST_CACHE_KEY } from './idb-schema';
+import {
+  cacheEntryMetaId,
+  cacheRecordTimestamp,
+  PLAYLIST_CACHE_KEY,
+} from './idb-schema';
 import { JSON_NULL_BYTES, serializedBytes } from '../utils/serialized-bytes';
 import { yieldToEventLoop } from '../utils/yield';
 import { packCatalog, readCatalogData } from './catalog-cache-codec';
@@ -48,7 +52,7 @@ import {
 } from './playlist-chunks';
 
 const log = createLogger('CacheStorage');
-const CACHE_CATEGORIES = ['playlist', 'epg', 'catalog', 'subtitle', 'health', 'search'] as const;
+const CACHE_CATEGORIES = ['playlist', 'epg', 'catalog', 'subtitle', 'health', 'search', 'ai'] as const;
 const MAX_BUDGET_BYTES = 1024 * 1024 * 1024;
 // Record sizes are measured as JSON, about a third more than the engine
 // stores, so the whole quota still leaves the engine room. A 48 MB webOS 5
@@ -61,10 +65,11 @@ const PREFIXED_QUOTA_SHARE = 0.25;
 const PREFIXED_QUOTA_TIMEOUT_MS = 1000;
 // Least valuable first. Pruning ahead of a write never evicts the playlist the
 // app boots from; only the engine's quota error does.
-const EVICTION_ORDER: readonly CacheCategory[] = ['search', 'subtitle', 'catalog', 'epg', 'playlist'];
+const EVICTION_ORDER: readonly CacheCategory[] = ['search', 'subtitle', 'ai', 'catalog', 'epg', 'playlist'];
 const BUDGET_EVICTION_ORDER = EVICTION_ORDER.filter((category) => category !== 'playlist');
 const SUBTITLE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SEARCH_INDEX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const LLM_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const CLEANUP_MARGIN_BYTES = 4 * 1024 * 1024;
 const ENTRY_META_PREFIX = 'entry:';
 const ENTRY_META_INDEX_KEY = 'entry-index';
@@ -162,7 +167,7 @@ interface StreamMimeEntry {
 
 interface CachedPlaylistPayload {
   sourceSignature: string;
-  // Absent once the channels moved to chunk records (`chunkCount`).
+  // The channels a write carries; they are stored as chunk records (`chunkCount`).
   channels?: Channel[];
   chunkCount?: number;
   channelCount?: number;
@@ -404,6 +409,7 @@ function categoryForStore(store: CacheStore): CacheCategory {
     case SUBTITLE_STORE: return 'subtitle';
     case CHANNEL_HEALTH_STORE: return 'health';
     case SEARCH_INDEX_STORE: return 'search';
+    case LLM_STORE: return 'ai';
   }
 }
 
@@ -415,6 +421,7 @@ function ttlFor(category: CacheCategory): number {
     case 'subtitle': return SUBTITLE_TTL_MS;
     case 'health': return 30 * 24 * 60 * 60 * 1000;
     case 'search': return SEARCH_INDEX_TTL_MS;
+    case 'ai': return LLM_TTL_MS;
   }
 }
 
@@ -479,6 +486,13 @@ function isNormalizedRecord(store: CacheStore, raw: Record<string, unknown>): ra
 interface HeldSlot {
   record: HeldRecord;
   field: string;
+  /** The page's copy of a top-level `field` as stored, when it differs from
+   *  the value the record was built with. */
+  pageValue?: () => unknown;
+}
+
+function usePageValue(record: Record<string, unknown>, slot: HeldSlot): void {
+  if (slot.pageValue) record[slot.field] = slot.pageValue();
 }
 
 // Null once the worker lost the value, so only the page's copy is left.
@@ -617,6 +631,7 @@ function emptyUsage(): Record<CacheCategory, CacheUsageEntry> {
     subtitle: { bytes: 0, entries: 0 },
     health: { bytes: 0, entries: 0 },
     search: { bytes: 0, entries: 0 },
+    ai: { bytes: 0, entries: 0 },
   };
 }
 
@@ -1149,6 +1164,7 @@ async function commitWithFallback(
 ): Promise<void> {
   if (await commitRecord(store, record, await readEntryMeta(store, key), target.held)) return;
   logHeldFallback(store, 'write', 'page');
+  if (target.held) usePageValue(record, target.held);
   target.held = null;
   const measured = record.byteSize;
   record.byteSize = 0;
@@ -1182,6 +1198,7 @@ async function putRawNow(
   if (held && bytes === null) {
     logHeldFallback(store, 'measure', held.record.detached ? 'skipped' : 'page');
     if (held.record.detached) return false;
+    usePageValue(raw, held);
     held = null;
   }
   const previous = await readEntryMeta(store, key);
@@ -1377,12 +1394,22 @@ function playlistSourceSignature(): string {
 export async function getCachedEpg(url: string): Promise<CachedEpgEntry | null> {
   const raw = await readRaw(EPG_STORE, url);
   if (!raw) return null;
+  if (!isPackedEpg(raw.data)) {
+    // Another format, or none: a miss, dropped with the metadata already read.
+    void enqueueMutation(() => deleteCandidates([{
+      store: EPG_STORE,
+      key: url,
+      category: 'epg',
+      byteSize: raw.byteSize,
+      expiresAt: raw.expiresAt,
+      lastAccessedAt: raw.lastAccessedAt,
+    }]));
+    return null;
+  }
   return {
     url,
     timestamp: cacheRecordTimestamp(raw),
-    data: isPackedEpg(raw.data)
-      ? await unpackEpgSliced(raw.data, yieldToEventLoop, CONFIG.EPG.CACHE_DECODE_SLICE_MS)
-      : raw.data as ParsedEpg,
+    data: await unpackEpgSliced(raw.data, yieldToEventLoop, CONFIG.EPG.CACHE_DECODE_SLICE_MS),
     filter: unpackEpgFilter(raw.filter),
   };
 }
@@ -1399,11 +1426,11 @@ export async function setCachedEpg(
     return await putRaw(EPG_STORE, {
       url,
       timestamp,
-      // The worker packs its own copy; a page fallback writes this one as is.
+      // The worker packs its own copy; a page fallback packs this one.
       data: held ? data : packEpg(data),
       filter: filter ? packEpgFilter(filter) : filter,
       expiresAt: refreshIntervalMs === null ? null : timestamp + refreshIntervalMs,
-    }, true, held && { record: held, field: 'data' });
+    }, true, held && { record: held, field: 'data', pageValue: () => packEpg(data) });
   } finally {
     held?.release();
   }
@@ -1609,57 +1636,6 @@ export function clearCachedStreamMimes(): Promise<void> {
   return clearStore(STREAM_MIME_STORE);
 }
 
-// TODO: Remove this localStorage cache migration after all supported installs use IndexedDB v4.
-export async function migrateLegacyStreamMimeCache(): Promise<void> {
-  const legacyKey = CONFIG.STORAGE_PREFIX + 'stream_mimes';
-  try {
-    const raw = localStorage.getItem(legacyKey);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Record<string, Partial<StreamMimeEntry>>;
-    const now = Date.now();
-    let migrated = 0;
-    for (const routeKey of Object.keys(parsed)) {
-      const entry = parsed[routeKey];
-      const updatedAt = entry?.updatedAt;
-      if (
-        !routeKey
-        || typeof entry?.mime !== 'string'
-        || typeof updatedAt !== 'number'
-        || !Number.isFinite(updatedAt)
-        || now - updatedAt > CONFIG.PLAYER.STREAM_MIME_CACHE_TTL
-      ) {
-        continue;
-      }
-      const current = await readRawWithoutTouch(STREAM_MIME_STORE, routeKey);
-      if (current && current.updatedAt >= updatedAt) continue;
-      const stored = await putRaw(STREAM_MIME_STORE, {
-        key: routeKey,
-        timestamp: updatedAt,
-        data: { mime: entry.mime, updatedAt },
-        expiresAt: updatedAt + CONFIG.PLAYER.STREAM_MIME_CACHE_TTL,
-      });
-      if (!stored) return;
-      migrated++;
-    }
-    localStorage.removeItem(legacyKey);
-    log.info(
-      'Legacy stream MIME cache migration completed',
-      'event=persistence.cache.migration.completed',
-      'operation=migrate',
-      'category=catalog',
-      `records=${migrated}`,
-    );
-  } catch (err) {
-    log.warn(
-      'Legacy stream MIME cache migration failed',
-      'event=persistence.cache.migration.failed',
-      'operation=migrate',
-      'category=catalog',
-      err,
-    );
-  }
-}
-
 export async function getCachedSubtitle(key: string): Promise<string | null> {
   const raw = await readRaw(SUBTITLE_STORE, key);
   if (raw && raw.expiresAt !== null && raw.expiresAt <= Date.now()) {
@@ -1676,6 +1652,25 @@ export async function setCachedSubtitle(key: string, text: string): Promise<void
     timestamp,
     text,
     expiresAt: timestamp + SUBTITLE_TTL_MS,
+  });
+}
+
+export async function getCachedLlmResult(key: string): Promise<unknown> {
+  const raw = await readRaw(LLM_STORE, key);
+  if (raw && raw.expiresAt !== null && raw.expiresAt <= Date.now()) {
+    await removeExpiredRecord(LLM_STORE, key);
+    return undefined;
+  }
+  return raw ? raw.value : undefined;
+}
+
+export async function setCachedLlmResult(key: string, value: unknown): Promise<void> {
+  const timestamp = Date.now();
+  await putRaw(LLM_STORE, {
+    key,
+    timestamp,
+    value,
+    expiresAt: timestamp + LLM_TTL_MS,
   });
 }
 
@@ -1747,31 +1742,15 @@ export async function openCachedPlaylist(
     return null;
   }
   const ref: CacheRecordRef = { store: PLAYLIST_STORE, key: PLAYLIST_CACHE_KEY, timestamp };
-  void dropOldPlaylists();
+  // Fork: also on a read, so a launch that never saves still frees them.
+  checkStalePlaylists();
   const info = playlistChunkInfo(payload);
-  const legacy = payload.channels;
-  if (!info && !legacy?.length) return null;
-  if (info && !info.channelCount) return null;
+  if (!info?.channelCount) return null;
   const head = {
     epgSources: payload.epgSources ?? [],
     timestamp,
     sourceIds: payload.sourceIds,
   };
-  // TODO(cleanup, post-1.18.0): remove this legacy read with migrateLegacyPlaylistCache.
-  if (!info) {
-    const legacyChannels = legacy as Channel[];
-    return {
-      ...head,
-      channelCount: legacyChannels.length,
-      readChannels: (onChunk) => {
-        if (onChunk?.(legacyChannels) === false) return Promise.resolve(null);
-        rememberRecord(legacyChannels, ref);
-        // An expired cache is about to be replaced by the overdue refresh.
-        if (raw.expiresAt === null || raw.expiresAt > Date.now()) scheduleLegacyPlaylistMigration();
-        return Promise.resolve(legacyChannels);
-      },
-    };
-  }
   return {
     ...head,
     channelCount: info.channelCount,
@@ -1799,50 +1778,6 @@ export async function openCachedPlaylist(
   };
 }
 
-let legacyPlaylistMigration: ReturnType<typeof setTimeout> | null = null;
-
-// After the launch it slowed, so the worker's rewrite doesn't hold up the next.
-function scheduleLegacyPlaylistMigration(): void {
-  if (legacyPlaylistMigration !== null) return;
-  legacyPlaylistMigration = setTimeout(() => {
-    void migrateLegacyPlaylistCache().then(() => { legacyPlaylistMigration = null; });
-  }, CONFIG.PLAYLIST_CACHE_WRITE_DELAY_MS);
-}
-
-// TODO(cleanup, post-1.18.0): once releases before chunked playlist caches
-// are gone, remove this migration, scheduleLegacyPlaylistMigration, the
-// legacy read in openCachedPlaylist, the worker's `cache.migrate-playlist`
-// task and `migratePlaylist`, and their tests.
-// The worker reads and rewrites the record itself, keeping its timestamp,
-// expiry, and accounting, so the page pays no clone for it.
-export function migrateLegacyPlaylistCache(): Promise<void> {
-  return enqueueMutation(async () => {
-    try {
-      const chunks = await runAppWorkerTask('cache.migrate-playlist', {
-        key: PLAYLIST_CACHE_KEY,
-        keyPath: cacheKeyPath(PLAYLIST_STORE),
-        timeoutMs: CONFIG.XTREAM.HELD_WRITE_TIMEOUT_MS,
-      });
-      if (chunks === null) return;
-      log.info(
-        'Legacy playlist cache migration completed',
-        'event=persistence.cache.migration.completed',
-        'operation=migrate',
-        'category=playlist',
-        `records=${String(chunks)}`,
-      );
-    } catch (err) {
-      log.warn(
-        'Legacy playlist cache migration failed',
-        'event=persistence.cache.migration.failed',
-        'operation=migrate',
-        'category=playlist',
-        err,
-      );
-    }
-  });
-}
-
 async function readPlaylistChunk(index: number, timestamp: unknown): Promise<Channel[] | null> {
   const db = await openDb();
   if (!db) return null;
@@ -1868,14 +1803,10 @@ function logChunkMissing(reason: 'chunk_missing' | 'cleared', index: number, chu
   );
 }
 
-// A channel list stored under an older key is never read again, and no size
-// pass removes channel lists, so it would hold its space for good.
-function dropOldPlaylists(): Promise<number> {
-  return enqueueMutation(async () => {
-    const old = (await collectCandidates())
-      .filter((item) => item.store === PLAYLIST_STORE && item.key !== PLAYLIST_CACHE_KEY);
-    return deleteCandidates(old);
-  }).catch(() => 0);
+function checkStalePlaylists(): void {
+  if (stalePlaylistsChecked) return;
+  stalePlaylistsChecked = true;
+  void evictStalePlaylists();
 }
 
 export async function getCachedPlaylist(
@@ -1936,16 +1867,59 @@ function setCachedPlaylistWithSignature(
       ...(sourceIds ? { sourceIds } : {}),
     } satisfies CachedPlaylistPayload,
     expiresAt: refreshIntervalMs === null ? null : timestamp + refreshIntervalMs,
-  }, true, held && { record: held, field: 'data.channels' }).then((stored) => {
+  }, true, held && { record: held, field: 'data.channels' }).then(async (stored) => {
     held?.release();
     if (stored) {
       rememberRecord(channels, { store: PLAYLIST_STORE, key: PLAYLIST_CACHE_KEY, timestamp });
-      void dropOldPlaylists();
+      // Off the save's path, and once a launch: only an upgrade leaves any.
+      checkStalePlaylists();
     }
     return stored;
   }, (error: unknown) => {
     held?.release();
     throw error;
+  });
+}
+
+let stalePlaylistsChecked = false;
+
+// Playlists cached under an older PLAYLIST_CACHE_KEY, and their chunks, are
+// never read again once a current one is written; only quota pressure would
+// otherwise remove them.
+function evictStalePlaylists(): Promise<void> {
+  return enqueueMutation(async () => {
+    const db = await openDb();
+    if (!db) return;
+    try {
+      const tx = db.transaction(PLAYLIST_STORE, 'readonly');
+      const keys = await requestResult(tx.objectStore(PLAYLIST_STORE).getAllKeys());
+      const heads = new Set<string>();
+      for (const key of keys) {
+        if (typeof key !== 'string') continue;
+        const head = isPlaylistChunkKey(key) ? key.slice(0, key.indexOf('#')) : key;
+        if (head !== PLAYLIST_CACHE_KEY) heads.add(head);
+      }
+      if (!heads.size) return;
+      const tracked = (await collectCandidates())
+        .filter(item => item.store === PLAYLIST_STORE && heads.has(String(item.key)));
+      await deleteCandidates(tracked);
+      const untracked: string[] = [];
+      heads.forEach((key) => {
+        if (!tracked.some(item => item.key === key)) untracked.push(key);
+      });
+      if (!untracked.length) return;
+      const write = db.transaction(PLAYLIST_STORE, 'readwrite');
+      const store = write.objectStore(PLAYLIST_STORE);
+      for (const key of untracked) {
+        const [lower, upper] = playlistChunkRange(key);
+        store.delete(key);
+        store.delete(IDBKeyRange.bound(lower, upper));
+      }
+      await transactionDone(write);
+    } catch (err) {
+      log.warn('Stale playlist cache eviction failed', 'event=persistence.cache.eviction.failed',
+        'operation=evict', 'category=playlist', err);
+    }
   });
 }
 
@@ -1973,6 +1947,7 @@ export async function clearCachedPlaylist(): Promise<void> {
 
 export async function clearAllCachedData(): Promise<void> {
   discardScheduledPlaylist('cache_clear');
+  stalePlaylistsChecked = false;
   playlistGeneration++;
   catalogGeneration++;
   clearGeneration++;

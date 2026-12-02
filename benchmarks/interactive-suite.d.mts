@@ -4,7 +4,8 @@ export type InteractiveFlow =
   | 'xtreamMovies'
   | 'xtreamMoviesWarm'
   | 'searchCold'
-  | 'searchSteady';
+  | 'searchSteady'
+  | 'searchSteadyWarm';
 
 export const INTERACTIVE_FLOWS: InteractiveFlow[];
 
@@ -40,6 +41,8 @@ export interface InteractiveFixtureOptions {
   categories: number;
   m3uChannels: number;
   epgProgrammes: number;
+  /** Extra `#EXTM3U` header attributes, e.g. playlist-wide catch-up. */
+  m3uHeader?: string;
 }
 
 export interface InteractiveFixtureSummary extends InteractiveFixtureOptions {

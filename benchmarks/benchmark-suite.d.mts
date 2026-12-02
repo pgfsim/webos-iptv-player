@@ -3,7 +3,6 @@ export interface BenchmarkFixtureOptions {
   accountId: string;
   epgUrl: string;
   backupKey: string;
-  directStorage?: boolean;
 }
 
 export interface BenchmarkRunOptions {
@@ -91,7 +90,6 @@ export function runRawParserBenchmarks(
   xmltv: { durationMs: number; bytes: number; channels: number; programmes: number };
   xmltvCatalog?: XMLTVCatalogBenchmark;
   xmltvPipeline?: XMLTVPipelineBenchmark;
-  xmltvPipelineBuffered?: XMLTVPipelineBenchmark;
 };
 
 export interface DerivedIndexBenchmark {
@@ -146,7 +144,6 @@ export interface XMLTVPipelineBenchmarkOptions {
   uncompressedBytes: number;
   channelIds: string[];
   channelNames: string[];
-  buffered?: boolean;
 }
 
 export interface XMLTVPipelineBenchmarkIo {
@@ -174,15 +171,7 @@ export function measureXMLTVPipelineBenchmark(
   io: XMLTVPipelineBenchmarkIo,
 ): Promise<XMLTVPipelineBenchmark>;
 
-export function measureXMLTVPipelineComparison(
-  options: XMLTVPipelineBenchmarkOptions,
-  io: XMLTVPipelineBenchmarkIo,
-): Promise<{
-  buffered: XMLTVPipelineBenchmark;
-  streaming: XMLTVPipelineBenchmark;
-}>;
-
-export function measureHostedXMLTVPipelineComparison(
+export function measureHostedXMLTVPipelineBenchmark(
   options: {
     scale: number;
     deviceIp: string;
@@ -193,10 +182,7 @@ export function measureHostedXMLTVPipelineComparison(
     port?: number;
   },
   io: XMLTVPipelineBenchmarkIo,
-): Promise<{
-  buffered: XMLTVPipelineBenchmark;
-  streaming: XMLTVPipelineBenchmark;
-}>;
+): Promise<XMLTVPipelineBenchmark>;
 
 export function startTvRendererRssSampler(
   appId: string,
@@ -269,6 +255,44 @@ export function assertM3USearchBenchmark(
 export function runGroupBenchmark(
   options: { keySamples: number },
 ): Promise<Record<string, any>>;
+
+export function installGuideTimelineFixture(
+  options: { epgUrl: string },
+): Promise<{ original: unknown; channels: number; programmes: number }>;
+
+export function restoreGuideTimelineFixture(original: unknown): Promise<void>;
+
+export interface KeyDistribution {
+  p50: number;
+  p95: number;
+  max: number;
+  mean: number;
+  frame: { p50: number; p95: number; max: number; mean: number };
+  framesOver50Ms: number;
+}
+
+export interface GuideTimelineBenchmark {
+  openMs: number;
+  firstFrameMs: number;
+  maxLongTaskMs: number;
+  openedOn: string;
+  channels: number;
+  rendered: number;
+  shownRows: number;
+  cells: number;
+  nodes: number;
+  rows: { inPage: KeyDistribution; scrollDown: KeyDistribution; scrollUp: KeyDistribution };
+  programmes: { inPage: KeyDistribution; pageRight: KeyDistribution; pageLeft: KeyDistribution };
+  channelDown: KeyDistribution;
+  channelUp: KeyDistribution;
+  now: KeyDistribution;
+}
+
+export function runGuideTimelineBenchmark(
+  options: { keySamples: number },
+): Promise<GuideTimelineBenchmark>;
+
+export function assertGuideTimelineBenchmark(report: GuideTimelineBenchmark, scale: number): void;
 
 export function summarizeRetainedMemory(
   beforeBytes: number,

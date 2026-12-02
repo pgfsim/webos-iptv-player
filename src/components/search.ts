@@ -1,14 +1,18 @@
 import type { Action, CatchupInfo, Channel, PlaylistEntry, Programme, VodItem, SeriesItem } from '../types';
 import { SpatialNav, isFocusMove } from '../navigation/spatial-nav';
 import { Focus, type FocusScope } from '../navigation/focus-scope';
-import { html, raw } from '../utils/dom';
+import { InputMode } from '../navigation/input-mode';
+import { fontScale, html, inShownView, raw, type Safe } from '../utils/dom';
+import { liveSource, ProgramTranslation, programTitle, programView } from './program-translation';
 import { channelLockBadge, seriesLockBadge, vodLockBadge } from './parental-badge';
 import { morph } from '../utils/morph';
 import { PlaylistService } from '../services/playlist-service';
 import { EpgService } from '../services/epg-service';
+import { ChannelCustomizationService } from '../services/channel-customization';
 import { ReminderService } from '../services/reminder-service';
 import { StorageService } from '../services/storage-service';
 import { XtreamArchiveService } from '../services/xtream-archive';
+import { catchupNeedsId, hasCatchup } from '../utils/catchup-url';
 import { persistSearchIndexes } from '../services/search-index-store';
 import {
   getSearchCatalogExpiresAt,
@@ -23,18 +27,28 @@ import {
 import { sameCatalogConcealment, type CatalogConcealment } from '../utils/catalog-concealment';
 import { hasArabicScript } from '../utils/arabic-text';
 import {
+  expandedQueries,
+  hasMultilingualSynonyms,
+  transliterates,
+  namesHaveScript,
   prepareNameSearchItems,
   prepareSearchItems,
+  preparedHaveScript,
+  rankExpanded,
   rankPreparedNamesTopK,
   rankPreparedTopK,
+  type PreparedNameSearchIndex,
+  type PreparedSearchItem,
 } from '../utils/channel-search';
-import { channelKey, legacyChannelKey } from '../utils/channel';
+import { SearchQueryExpansion } from './search-query-expansion';
+import { expansionQuery } from '../services/search-expansion';
+import { channelKey } from '../utils/channel';
 import { formatDayLabel, formatTime } from '../utils/time';
 import { showToast } from './toast';
 import { CatchupResumePrompt } from './catchup-resume-prompt';
 import { CONFIG } from '../config';
 import { createLogger } from '../utils/logger';
-import { t } from '../i18n';
+import { getLocale, t } from '../i18n';
 import { VirtualList } from '../utils/virtual-list';
 import { VirtualScrollGuard, type VirtualScrollAxis } from '../utils/virtual-scroll';
 import { runInFrameSlices } from '../utils/frame-slices';
@@ -57,6 +71,7 @@ import type {
   SearchIndexChunk,
   SearchIndexRequest,
   SearchIndexSource,
+  SearchProgrammeRuns,
   SearchQueryRequest,
   SearchQueryResponse,
 } from '../workers/tasks';
@@ -68,12 +83,61 @@ import {
   sampleDocuments,
   selectCatalogItems,
 } from './search-cache-source';
+import { LlmService } from '../services/llm/llm-service';
+import { LlmError } from '../services/llm/client';
+import {
+  askSearch,
+  SEARCH_ASK_FEATURE,
+  type AskFilter,
+  type AskType,
+} from '../services/ask-search/ask-query';
+import { askPlan, askWeekday, askWindows } from '../services/ask-search/time-window';
+import {
+  askChannels,
+  collectPrograms,
+  interleave,
+  namesByCount,
+  narrowsPrograms,
+  programDocument,
+  programKey,
+  rankNames,
+  matchPrograms,
+  rankPrograms,
+  wantsType,
+} from '../services/ask-search/execute';
+import {
+  askCatalogCategories,
+  askMovies,
+  askSeries,
+  unlockedCategories,
+  type AskCatalogCategories,
+} from '../services/ask-search/catalog-source';
+import { AI_ICON } from './icons';
+import { ProgramGenres, genreLabel, programGenre, programGenreName } from '../services/program-genres';
 
 const log = createLogger('Search');
 const SEARCH_LIST_VIEWPORT = 420;
 const SEARCH_RAIL_VIEWPORT = 1760;
 const SEARCH_ROW_OVERSCAN = 6;
+// A program row's height, as `.search-program-row` sets it in css/search.css,
+// plus the 8px gap to the next row: the part that grows with the text size,
+// and the part that doesn't.
+const SEARCH_PROGRAM_ROW_TEXT = 69;
+const SEARCH_PROGRAM_ROW_FIXED = 40;
+
+// The guide's category, else the AI model's genre behind the AI mark.
+function programGenreText(programme: Programme): Safe | string {
+  if (programme.category) return html` · ${programme.category}`;
+  const genre = programGenre(programme);
+  return genre ? html` · <span class="ai-icon">${raw(AI_ICON)}</span>${genreLabel(genre)}` : '';
+}
+
+function programRowStride(scale: number): number {
+  return SEARCH_PROGRAM_ROW_FIXED + SEARCH_PROGRAM_ROW_TEXT * scale;
+}
 const SEARCH_RAIL_OVERSCAN = 4;
+// How often an AI search's filter runs again when the lists change under it.
+const ASK_LIST_ATTEMPTS = 3;
 
 export interface SearchHandlers {
   onRevealTabBar: () => void;
@@ -91,15 +155,65 @@ interface ProgramResult {
   programme: Programme;
 }
 
-function programDocument(result: ProgramResult): string[] {
-  return [
-    result.programme.title,
-    result.programme.category,
-    result.programme.description,
-    result.channel.name,
-    result.channel.group,
-  ];
+interface WorkerPrograms {
+  channels: Channel[];
+  // The guide the worker's programmes came from; results wait for a newer one.
+  guideRevision: number;
+  runChannels: Uint32Array;
+  counts: Uint32Array;
+  // The program index of each run's first programme.
+  starts: Uint32Array;
+  total: number;
 }
+
+function workerPrograms(channels: Channel[], guideRevision: number, runs: SearchProgrammeRuns): WorkerPrograms {
+  const starts = new Uint32Array(runs.counts.length);
+  let total = 0;
+  for (let run = 0; run < runs.counts.length; run++) {
+    starts[run] = total;
+    total += runs.counts[run];
+  }
+  return { channels, guideRevision, runChannels: runs.channels, counts: runs.counts, starts, total };
+}
+
+// The guide this page holds must list the run's programmes as the worker's
+// cache did; a run whose count changed shows none of its programmes.
+function workerProgramAt(runs: WorkerPrograms, index: number): ProgramResult | null {
+  if (index < 0 || index >= runs.total || !runs.starts.length) return null;
+  let low = 0;
+  let high = runs.starts.length - 1;
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if (runs.starts[middle] <= index) low = middle;
+    else high = middle - 1;
+  }
+  const channelIndex = runs.runChannels[low];
+  const channel = runs.channels[channelIndex];
+  const id = channel ? EpgService.findChannelId(channel) : null;
+  const programmes = id ? EpgService.getProgrammes(id) : null;
+  if (!programmes || programmes.length !== runs.counts[low]) return null;
+  return { channel, channelIndex, programme: programmes[index - runs.starts[low]] };
+}
+
+// Saved guide mappings by channel index; mappings stay few, so this walks them.
+function channelMappings(): Array<[number, string]> {
+  const mappings: Array<[number, string]> = [];
+  for (const [key, guideKey] of ChannelCustomizationService.epgMappings()) {
+    for (const index of PlaylistService.indicesOfKey(key)) mappings.push([index, guideKey]);
+  }
+  return mappings;
+}
+
+const MATCH_SAMPLES = 16;
+
+function sampleIndices(count: number): number[] {
+  const indices: number[] = [];
+  if (count <= 0) return indices;
+  const step = count <= MATCH_SAMPLES ? 1 : (count - 1) / (MATCH_SAMPLES - 1);
+  for (let i = 0; i < Math.min(count, MATCH_SAMPLES); i++) indices.push(Math.round(i * step));
+  return indices;
+}
+
 
 type CatalogLoadResult<T> =
   | { ok: true; data: T }
@@ -122,6 +236,26 @@ interface SourcePost {
   // Settles once this post stops sending chunks.
   sent: Promise<void>;
   result: Promise<boolean>;
+}
+
+// Ask mode: an AI search for the query, its filter shown above its results.
+type AskView =
+  | { phase: 'idle' }
+  | { phase: 'loading'; query: string }
+  | { phase: 'shown'; query: string; filter: AskFilter; catalog: AskCatalogCategories | null }
+  | { phase: 'failed'; query: string; reason: string };
+
+interface LocalIndexes {
+  programs: PreparedSearchItem<ProgramResult>[];
+  movies: PreparedNameSearchIndex<VodItem>;
+  series: PreparedNameSearchIndex<SeriesItem>;
+}
+
+interface ResultLists {
+  channels: Channel[];
+  programs: ProgramResult[];
+  movies: VodItem[];
+  series: SeriesItem[];
 }
 
 function nextFrame(): Promise<void> {
@@ -161,11 +295,19 @@ type CatalogSourceLoad<T> = { record: SearchCacheRecord; data: null } | { record
 async function loadCatalogSource<T>(
   account: PlaylistEntry,
   signal: AbortSignal,
-  sync: (account: PlaylistEntry, signal: AbortSignal) => Promise<SearchCacheRecord | null>,
+  sync: (
+    account: PlaylistEntry,
+    signal: AbortSignal,
+    pageLoadGate: () => Promise<void>,
+  ) => Promise<SearchCacheRecord | null>,
   load: (account: PlaylistEntry, signal: AbortSignal) => Promise<T[]>,
+  // A list landing on this thread holds it for seconds, so it waits for this.
+  pageLoadGate: () => Promise<void>,
 ): Promise<CatalogSourceLoad<T>> {
-  const record = await sync(account, signal);
-  return record ? { record, data: null } : { record: null, data: await load(account, signal) };
+  const record = await sync(account, signal, pageLoadGate);
+  if (record) return { record, data: null };
+  await pageLoadGate();
+  return { record: null, data: await load(account, signal) };
 }
 
 // "Hide Arabic titles" travels with the parental rules, so the worker drops
@@ -261,6 +403,22 @@ export class Search {
   private allSeries: SeriesItem[] = [];
   private programIndex: ProgramResult[] = [];
   private programRuns = new ProgrammeRuns();
+  // Programmes the worker matched to the channels itself; the page then holds
+  // no program index and builds a result only when it is shown.
+  private workerPrograms: WorkerPrograms | null = null;
+  // The worker read this session's channels from the playlist cache, so it
+  // can match them to the guide.
+  private workerChannelsCached = false;
+  // The page program index build in flight, which callers for the same lists join.
+  private programBuild: {
+    generation: number;
+    channels: Channel[];
+    guideRevision: number;
+    done: Promise<boolean>;
+  } | null = null;
+  // The channel list and guide whose worker-matched programmes disagreed
+  // with the guide shown; the page matches them itself while both last.
+  private pageProgrammesFor: { channels: Channel[]; guideRevision: number } | null = null;
   // The catalog-cache selections behind allVod / allSeries, when available.
   private vodCache: SearchCachedNames | null = null;
   private seriesCache: SearchCachedNames | null = null;
@@ -283,8 +441,10 @@ export class Search {
   private visibleMovies: VodItem[] = [];
   private visibleSeries: SeriesItem[] = [];
   private resumePrompt = new CatchupResumePrompt('prompt.search');
-  private readonly channelListVirtualizer = this.createVirtualizer(88, SEARCH_ROW_OVERSCAN, SEARCH_LIST_VIEWPORT);
-  private readonly programVirtualizer = this.createVirtualizer(109, SEARCH_ROW_OVERSCAN, SEARCH_LIST_VIEWPORT);
+  private programVirtualizer = this.createVirtualizer(programRowStride(1), SEARCH_ROW_OVERSCAN, SEARCH_LIST_VIEWPORT);
+  private programStride = programRowStride(1);
+  // The text size the program rows were last sized for.
+  private programTextSize: string | null = null;
   private readonly channelRailVirtualizer = this.createVirtualizer(240, SEARCH_RAIL_OVERSCAN, SEARCH_RAIL_VIEWPORT);
   private readonly movieVirtualizer = this.createVirtualizer(240, SEARCH_RAIL_OVERSCAN, SEARCH_RAIL_VIEWPORT);
   private readonly seriesVirtualizer = this.createVirtualizer(240, SEARCH_RAIL_OVERSCAN, SEARCH_RAIL_VIEWPORT);
@@ -295,6 +455,18 @@ export class Search {
   private queryFrame: number | null = null;
   private queryGeneration = 0;
   private queryPending = false;
+  private readonly expansion = new SearchQueryExpansion(
+    (key: string) => this.applyExpansion(key),
+    (key: string) => this.moreWhenSettled === key,
+  );
+  // The other queries that added the results shown.
+  private expandedTerms: string[] = [];
+  // The normalized query whose settled ranking the worker said would try more.
+  private moreWhenSettled: string | null = null;
+  // The query generation an expansion reranks: its sections keep their order
+  // and its render keeps the focused result in place.
+  private expansionGeneration = -1;
+  private sectionOrder: string[] = [];
   // Down/Enter handed focus over before the results existed; focus them once a query renders.
   private focusPending = false;
   private focusWaitingInBox = false;
@@ -312,6 +484,16 @@ export class Search {
   // Shared by a reopen, so closing Search does not restart the load.
   private catalogLoad: { accountId: string; promise: Promise<CatalogSources> } | null = null;
   private catalogLoading = false;
+  // Settles once this session's channels and programs are indexed.
+  private catalogGate: Promise<unknown> = Promise.resolve();
+  // A catalog load a reopen shares waits for the newest session's gate.
+  private readonly awaitCatalogGate = async (): Promise<void> => {
+    let gate: Promise<unknown>;
+    do {
+      gate = this.catalogGate;
+      await gate;
+    } while (gate !== this.catalogGate);
+  };
   // The generation of the full query that replaces partial results, while in flight.
   private completingPartial: number | null = null;
   // A playlist load is running; refreshChannels() ends it once the load is done.
@@ -322,9 +504,6 @@ export class Search {
   private channelRepost: { sessionId: number; done: Promise<void> } | null = null;
   private active = false;
   private programIndexGeneration = 0;
-  private resultLimit: number = CONFIG.SEARCH.INITIAL_RESULTS;
-  private hasMoreResults = false;
-  private expandingGeneration: number | null = null;
   private workerSession = 0;
   private workerIndexReady = false;
   // A post failed, so the worker may hold a partial index; the next query rebuilds it.
@@ -364,8 +543,18 @@ export class Search {
   private workerIndexedSeries: SeriesItem[] | null = null;
   private releaseWorker: (() => void) | null = null;
   private readonly scrollGuard = new VirtualScrollGuard();
+  private ask: AskView = { phase: 'idle' };
+  // Bumped by each AI search and each way out of one, so a late reply is dropped.
+  private askSeq = 0;
+  private askController: AbortController | null = null;
+  // The query the AI last searched, whose action stays offered.
+  private askUsedFor: string | null = null;
+  private askNameCache: { key: string; list: Channel[]; channels: Channel[]; genres: string[] } | null = null;
 
   constructor(private container: HTMLElement, private handlers: SearchHandlers) {
+    ProgramTranslation.subscribe(() => {
+      if (this.active && inShownView(this.container)) this.render();
+    });
     this.focusScope = Focus.register({
       id: 'view.search',
       root: container,
@@ -425,9 +614,13 @@ export class Search {
       this.loadedFor = null;
       this.catalogExpiresAt = 0;
     }
+    // Reopened over the same search, as after a PIN or a list change: shown AI
+    // results stay and run again on the new lists; only a running one stops.
+    const ask = this.ask;
+    const keep = ask.phase === 'shown' && account?.id === this.account?.id && ask.query === query.trim();
     this.account = account;
+    if (!keep) this.cancelAsk();
     this.query = query;
-    this.resultLimit = CONFIG.SEARCH.INITIAL_RESULTS;
     if (!reuseWorkerIndex) {
       this.pendingIndex = { channels: true, programmes: true, catalog: !!account };
       this.clearResults();
@@ -440,6 +633,12 @@ export class Search {
     }
 
     const sessionId = ++this.workerSession;
+    if (this.workerPrograms) {
+      // They belong to the previous worker session; the page has no index yet.
+      this.workerPrograms = null;
+      this.indexedChannels = null;
+      this.indexedGuideRevision = null;
+    }
     this.invalidateWorkerIndex();
     this.workerIndexLost = false;
     this.lostSources = null;
@@ -465,12 +664,17 @@ export class Search {
     });
     if (account) {
       this.catalogLoading = true;
-      // A landing catalog holds the UI thread for seconds, so channels and
-      // programs get indexed, and answer, first.
-      const catalogIndexed = primary.then(() => {
+      this.catalogGate = primary;
+      // A list the page loads and posts holds the UI thread for seconds, so
+      // channels and programs get indexed, and answer, first. The worker
+      // loads and reads a catalog record off this thread meanwhile.
+      const ahead = typeof Worker === 'undefined' ? primary : Promise.resolve();
+      const catalogIndexed = ahead.then(() => {
         if (sessionId !== this.workerSession) return false;
         return this.loadCatalog(account).then(async (sources) => {
           if (!await workerReset || sessionId !== this.workerSession) return false;
+          if (!isRecordList(this.allVod) || !isRecordList(this.allSeries)) await primary;
+          if (sessionId !== this.workerSession) return false;
           return this.indexCatalog(sessionId, sources.movies, sources.series);
         });
       });
@@ -499,13 +703,18 @@ export class Search {
     if (!reset || !this.active || sessionId !== this.workerSession) return;
     const channels = PlaylistService.channels;
     const complete = PlaylistService.complete;
-    const postChannels = (): Promise<boolean> => this.postSource(
-      sessionId,
-      'channels',
-      channels.length,
-      index => channelDocument(channels[index]),
-    );
+    let posted = false;
+    const postChannels = (): Promise<boolean> => {
+      posted = true;
+      return this.postSource(
+        sessionId,
+        'channels',
+        channels.length,
+        index => channelDocument(channels[index]),
+      );
+    };
     const cachedChannels = cachedChannelsRequest(channels, PlaylistService.getChannelCacheSource());
+    this.workerChannelsCached = false;
     const channelsIndexed = cachedChannels
       ? await this.indexWorkerFromCache({ sessionId, cachedChannels }, postChannels)
       : await postChannels();
@@ -516,6 +725,7 @@ export class Search {
     if (!this.active || sessionId !== this.workerSession) return;
     this.workerChannels = channels;
     this.workerChannelsComplete = complete;
+    this.workerChannelsCached = !posted;
     this.indexSettled(sessionId, 'channels');
     this.programIndexDone(sessionId, await this.buildProgramIndex(false, sessionId));
   }
@@ -524,8 +734,9 @@ export class Search {
   async setQuery(query: string): Promise<void> {
     this.focusPending = false;
     this.cancelScheduledQuery();
+    this.leaveAskFor(query);
     this.query = query;
-    this.resultLimit = CONFIG.SEARCH.INITIAL_RESULTS;
+    this.expansion.plan(query);
     if (!query.trim()) {
       this.clearResults();
       this.render();
@@ -536,8 +747,9 @@ export class Search {
 
   scheduleQuery(query: string): void {
     this.focusPending = false;
+    this.leaveAskFor(query);
     this.query = query;
-    this.resultLimit = CONFIG.SEARCH.INITIAL_RESULTS;
+    this.expansion.plan(query);
     const generation = ++this.queryGeneration;
     if (this.queryFrame !== null) cancelAnimationFrame(this.queryFrame);
     if (!query.trim()) {
@@ -557,19 +769,56 @@ export class Search {
     this.programIndexGeneration++;
     this.indexedChannels = null;
     this.indexedGuideRevision = null;
-    if (!this.active) return;
+    if (!this.active) {
+      // A rebuild or repost still running after the close finishes on its own
+      // lists; an initial build stops at the close and never settles.
+      const building = this.recovery || this.channelRepost;
+      if (!building && (this.workerIndexedGuideRevision !== EpgService.guideRevision
+        || this.workerIndexedChannels !== PlaylistService.channels)) this.releasePrograms();
+      return;
+    }
     const sessionId = this.workerSession;
-    // While sources are pending, the last one to settle runs the query.
-    const wasPending = !!this.pendingIndex;
+    // A settle this build caused runs the query itself; otherwise the
+    // results shown may come from the index this build replaced. A build a
+    // newer one replaced leaves the query to that one (#5).
+    let requeried = false;
     try {
-      this.programIndexDone(sessionId, await this.buildProgramIndex(true, sessionId));
+      const indexed = await this.buildProgramIndex(true, sessionId);
+      const settling = this.queryGeneration;
+      this.programIndexDone(sessionId, indexed);
+      requeried = indexed === null || this.queryGeneration !== settling;
+      // A reopen may reuse the worker's index for the guide it now holds.
+      if (indexed && this.workerIndexReady && !this.workerIndexLost && sessionId === this.workerSession
+        && this.indexedChannels === this.workerIndexedChannels) {
+        this.workerIndexedGuideRevision = this.indexedGuideRevision;
+      }
     } catch (error) {
       log.error('Search program index failed', 'event=search.worker.index.failed', 'scope=programmes', error);
       this.indexLost(sessionId, 'error', 'programmes');
     }
-    if (!wasPending && this.active && !this.pendingIndex && this.query.trim()) {
-      await this.startQuery(++this.queryGeneration);
+    // The same query reruns: its results, and the focus on them, stay up until
+    // the new ones replace them, so a guide landing never blanks the focused row.
+    if (!requeried && this.active && sessionId === this.workerSession && !this.pendingIndex
+      && this.query.trim()) {
+      await this.startQuery(++this.queryGeneration, true);
     }
+  }
+
+  // Closed over a guide or playlist since replaced, Search cannot reuse its
+  // index on reopen, so it lets the old programmes and channels go.
+  private releasePrograms(): void {
+    // The build the close abandoned left its sources pending; a late settle
+    // of the old session must not land on the next one.
+    this.pendingIndex = null;
+    this.completingPartial = null;
+    this.workerSession++;
+    this.invalidateWorkerIndex();
+    this.programIndex = [];
+    this.programRuns = new ProgrammeRuns();
+    this.workerPrograms = null;
+    this.pageProgrammesFor = null;
+    this.workerChannels = null;
+    this.clearResults();
   }
 
   beginChannelLoad(): void {
@@ -615,6 +864,7 @@ export class Search {
     const channels = PlaylistService.channels;
     const complete = PlaylistService.complete;
     this.invalidateWorkerIndex();
+    this.workerChannelsCached = false;
     const posted = await this.postSource(
       sessionId,
       'channels',
@@ -648,7 +898,13 @@ export class Search {
   }
 
   refreshLocks(): void {
-    if (this.container.querySelector('.search-view')) this.render();
+    if (!this.container.querySelector('.search-view')) return;
+    // A rule change can lock a name the shown AI filter picked: run it again.
+    if (this.active && this.askShownFor(this.query)) {
+      void this.startQuery(++this.queryGeneration);
+      return;
+    }
+    this.render();
   }
 
   // Locked content was hidden or revealed: drop the rendered results at once,
@@ -688,8 +944,21 @@ export class Search {
     this.recordFallback = null;
   }
 
+  /** Search shows again: rows rendered while translation was off elsewhere translate now. */
+  syncTranslation(): void {
+    if (this.active && ProgramTranslation.active && inShownView(this.container)) this.render();
+  }
+
+  /** Search no longer shows: what its rows showed is not sent. */
+  releaseTranslation(): void {
+    ProgramTranslation.release(this);
+  }
+
   deactivate(): void {
     this.active = false;
+    this.releaseTranslation();
+    this.expansion.cancel();
+    this.cancelAsk();
     this.abortRecordFallback();
     this.focusPending = false;
     this.programIndexGeneration++;
@@ -721,6 +990,10 @@ export class Search {
         this.onSelect();
         return;
       case 'back':
+        if (this.ask.phase === 'loading' || this.ask.phase === 'shown') {
+          this.exitAsk();
+          return;
+        }
         this.handlers.onBack();
         return;
       default:
@@ -751,8 +1024,8 @@ export class Search {
 
   private async fetchCatalog(account: PlaylistEntry, signal: AbortSignal): Promise<CatalogSources> {
     const [vod, series, arabic] = await Promise.all([
-      captureCatalogLoad(loadCatalogSource(account, signal, syncAllVodStreams, loadAllVodStreams)),
-      captureCatalogLoad(loadCatalogSource(account, signal, syncAllSeries, loadAllSeries)),
+      captureCatalogLoad(loadCatalogSource(account, signal, syncAllVodStreams, loadAllVodStreams, this.awaitCatalogGate)),
+      captureCatalogLoad(loadCatalogSource(account, signal, syncAllSeries, loadAllSeries, this.awaitCatalogGate)),
       StorageService.getHideArabic() ? arabicCategories(account, signal) : Promise.resolve(null),
     ]);
     if (signal.aborted || this.account?.id !== account.id
@@ -922,7 +1195,7 @@ export class Search {
       `session=${String(this.workerSession)}`,
       `mode=${mode}`,
       `channels=${String(PlaylistService.channels.length)}`,
-      `programmes=${String(this.programIndex.length)}`,
+      `programmes=${String(this.programCount())}`,
       `items=${String(this.allVod.length + this.allSeries.length)}`,
       ...fields,
       `catalog=${this.vodRecord || this.seriesRecord ? 'record' : 'list'}`,
@@ -999,6 +1272,10 @@ export class Search {
       input.setSelectionRange(input.value.length, input.value.length);
       return;
     }
+    if (el.dataset.searchAsk !== undefined) {
+      this.onAskAction(el);
+      return;
+    }
     // Only a query that opened something is worth remembering, not every keystroke.
     const query = this.query;
     if (el.dataset.channelIndex !== undefined) {
@@ -1038,7 +1315,10 @@ export class Search {
   // the latest query with something to focus completes the handoff.
   private applyPendingFocus(): void {
     if (!this.focusPending || !this.active || this.queryPending) return;
-    const first = this.container.querySelector<HTMLElement>('.search-results [data-focusable]');
+    // Enter from the box opens results; the AI search, which spends a
+    // request, takes the focus only when there are none.
+    const first = this.container.querySelector<HTMLElement>('.search-results [data-focusable]:not([data-search-ask])')
+      ?? this.container.querySelector<HTMLElement>('.search-results [data-search-ask]');
     if (!first && (this.catalogLoading || this.pendingIndex || this.channelsArriving())) {
       // Wait in the search box, not on a blank screen, for the catalog or channels.
       if (!this.focusWaitingInBox) {
@@ -1081,8 +1361,9 @@ export class Search {
     )?.clientWidth || SEARCH_RAIL_VIEWPORT;
     const range = virtualizer.getRange(items.length, viewport);
     this.railWindows.set(key, this.railWindow(items.length, range));
+    // Left and Right stop at a section's ends; only Up and Down leave it.
     return html`
-      <div class="catalog-rail">
+      <div class="catalog-rail" data-nav-container data-nav-leave-left="" data-nav-leave-right="">
         <h2 class="catalog-rail-title">${title}</h2>
         <div class="catalog-rail-track search-virtual-rail ${
                key === 'channels-rail' ? 'search-channel-rail' : ''
@@ -1119,9 +1400,7 @@ export class Search {
     )?.clientHeight || SEARCH_LIST_VIEWPORT;
     const range = virtualizer.getRange(items.length, viewport);
     return html`
-      <div class="search-virtual-section ${
-        key === 'channels-list' ? 'search-channels' : key === 'programmes' ? 'search-programs' : ''
-      }">
+      <div class="search-virtual-section ${key === 'programmes' ? 'search-programs' : ''}" data-nav-container data-nav-leave-left="" data-nav-leave-right="">
         <h2 class="catalog-rail-title">${title}</h2>
         <div class="search-virtual-scroll"
              data-search-virtual="${key}" data-search-axis="vertical">
@@ -1156,20 +1435,6 @@ export class Search {
     `;
   }
 
-  // A vertical-list row (logo + name) used for the M3U-only channel results.
-  private channelRow(ch: Channel): ReturnType<typeof html> {
-    const idx = PlaylistService.indexOf(ch);
-    return html`
-      <div class="search-channel-row" data-focusable data-key="ch:${String(idx)}"
-           data-channel-index="${String(idx)}">
-        ${ch.logo
-          ? html`<img class="search-row-logo" src="${ch.logo}" alt="" loading="lazy" onerror="this.style.display='none'">`
-          : html`<div class="search-row-logo search-row-logo-empty">${ch.name.charAt(0)}</div>`}
-        <span class="search-row-name">${raw(channelLockBadge(ch))}${ch.name}</span>
-      </div>
-    `;
-  }
-
   private movieTile(v: VodItem): ReturnType<typeof html> {
     return html`
       <div class="catalog-tile" data-focusable data-key="v:${v.streamId}" data-stream-id="${v.streamId}">
@@ -1191,12 +1456,97 @@ export class Search {
   }
 
   private async buildProgramIndex(force: boolean, sessionId: number): Promise<boolean | null> {
+    const matched = await this.matchProgrammesInWorker(sessionId);
+    if (matched !== 'fallback') return matched;
     if (!force
+        && !this.workerPrograms
         && this.indexedChannels === PlaylistService.channels
         && this.indexedGuideRevision === EpgService.guideRevision) {
       return this.indexProgrammes(sessionId);
     }
+    if (!await this.collectProgramIndex()) return null;
+    return this.indexProgrammes(sessionId);
+  }
+
+  // The worker matches the cached channels to the guide and indexes their
+  // programmes, so the page walks no channel. 'fallback': the page builds
+  // the program index itself.
+  private async matchProgrammesInWorker(sessionId: number): Promise<boolean | null | 'fallback'> {
+    const channels = PlaylistService.channels;
+    let verdict = this.pageProgrammesFor;
+    if (verdict && (verdict.channels !== channels || verdict.guideRevision !== EpgService.guideRevision)) {
+      // Its channel list or guide is gone; don't keep the old list alive.
+      this.pageProgrammesFor = verdict = null;
+    }
+    if (verdict || !this.workerChannelsCached || this.workerChannels !== channels || sessionId !== this.workerSession) {
+      return 'fallback';
+    }
+    const sources = EpgService.searchGuideSources();
+    if (!sources) return 'fallback';
     const generation = ++this.programIndexGeneration;
+    const guideRevision = EpgService.guideRevision;
+    const samples = sampleIndices(channels.length).map((index): [number, string, number] => {
+      const [key, count] = EpgService.searchMatchSample(channels[index]);
+      return [index, key, count];
+    });
+    let response;
+    try {
+      response = await runAppWorkerTask('search.index', {
+        sessionId,
+        guideProgrammes: { sources, mappings: channelMappings(), samples },
+      });
+    } catch {
+      return 'fallback';
+    }
+    void persistSearchIndexes(response.persist);
+    if (!this.active || generation !== this.programIndexGeneration) return null;
+    if (!response.accepted || sessionId !== this.workerSession) return false;
+    if (response.loaded) {
+      this.indexStats.persisted += response.loaded.persisted;
+      this.indexStats.built += response.loaded.built;
+    }
+    const runs = response.programmeRuns;
+    if (!runs) {
+      const reason = response.unresolved?.find(entry => entry.source === 'programmes')?.reason ?? 'no_runs';
+      log.info(
+        'Search guide matching unavailable in the worker; matching on the page',
+        'event=search.worker.cache.fallback',
+        `session=${String(sessionId)}`,
+        'source=programmes',
+        `reason=${reason}`,
+      );
+      return 'fallback';
+    }
+    this.workerPrograms = workerPrograms(channels, guideRevision, runs);
+    this.programIndex = [];
+    this.programRuns = new ProgrammeRuns();
+    this.indexedChannels = channels;
+    this.indexedGuideRevision = guideRevision;
+    return true;
+  }
+
+  // Builds the page's own program index; false when a newer build took over.
+  // A caller asking for the same lists joins the build still running, so two
+  // retrying callers never keep replacing each other's build.
+  private collectProgramIndex(): Promise<boolean> {
+    const channels = PlaylistService.channels;
+    const guideRevision = EpgService.guideRevision;
+    const running = this.programBuild;
+    if (running && running.generation === this.programIndexGeneration
+      && running.channels === channels && running.guideRevision === guideRevision) {
+      return running.done;
+    }
+    const generation = ++this.programIndexGeneration;
+    const build = { generation, channels, guideRevision, done: this.buildPageProgramIndex(generation) };
+    this.programBuild = build;
+    const finished = (): void => {
+      if (this.programBuild === build) this.programBuild = null;
+    };
+    build.done.then(finished, finished);
+    return build.done;
+  }
+
+  private async buildPageProgramIndex(generation: number): Promise<boolean> {
     const channels = PlaylistService.channels;
     const guideRevision = EpgService.guideRevision;
     const programs: ProgramResult[] = [];
@@ -1225,13 +1575,56 @@ export class Search {
       }
       return false;
     }, { shouldContinue });
-    if (!collected) return null;
+    if (!collected) return false;
 
     this.programIndex = programs;
     this.programRuns = runs;
+    this.workerPrograms = null;
     this.indexedChannels = channels;
     this.indexedGuideRevision = guideRevision;
-    return this.indexProgrammes(sessionId);
+    return true;
+  }
+
+  // The page ranks or posts programmes itself only on a fallback path.
+  // False when Search closed or a newer build took over meanwhile.
+  private async ensureProgramIndex(): Promise<boolean> {
+    const current = !this.workerPrograms
+      && this.indexedChannels === PlaylistService.channels
+      && this.indexedGuideRevision === EpgService.guideRevision;
+    return current || this.collectProgramIndex();
+  }
+
+  private programCount(): number {
+    return this.workerPrograms ? this.workerPrograms.total : this.programIndex.length;
+  }
+
+  private programsAt(indices: number[]): ProgramResult[] {
+    const runs = this.workerPrograms;
+    if (!runs) return itemsAt(this.programIndex, indices);
+    // A newer guide is being matched; its refresh reruns the query.
+    if (runs.guideRevision !== EpgService.guideRevision) return [];
+    const results: ProgramResult[] = [];
+    for (const index of indices) {
+      const result = workerProgramAt(runs, index);
+      if (result) results.push(result);
+    }
+    const missed = indices.length - results.length;
+    const verdict = this.pageProgrammesFor;
+    if (missed && !(verdict && verdict.channels === runs.channels && verdict.guideRevision === runs.guideRevision)) {
+      // The worker read a guide that differs from the one shown; the page
+      // matches these programmes itself, and a reopen must not reuse them (#1).
+      this.pageProgrammesFor = { channels: runs.channels, guideRevision: runs.guideRevision };
+      // A reopen must not reuse these programmes; this session keeps its index.
+      this.workerIndexedGuideRevision = null;
+      log.warn(
+        'Search programme results did not match the guide; rebuilding them on the page',
+        'event=search.programmes.stale',
+        `session=${String(this.workerSession)}`,
+        `missed=${String(missed)}`,
+      );
+      void this.refreshPrograms();
+    }
+    return results;
   }
 
   private indexProgrammes(sessionId: number): Promise<boolean> {
@@ -1338,7 +1731,9 @@ export class Search {
     try {
       if (this.resynced[source] !== sessionId) {
         this.resynced[source] = sessionId;
-        const record = await (source === 'movies' ? syncAllVodStreams : syncAllSeries)(account, signal);
+        const record = await (source === 'movies' ? syncAllVodStreams : syncAllSeries)(
+          account, signal, this.awaitCatalogGate,
+        );
         if (!current()) return 'replaced';
         const failed = source === 'movies' ? this.vodRecord : this.seriesRecord;
         // The same reference would only fail the same way again.
@@ -1350,6 +1745,9 @@ export class Search {
           return 'synced';
         }
       }
+      // A list landing on this thread waits for the channels and programs.
+      await this.awaitCatalogGate();
+      if (!current()) return 'replaced';
       if (source === 'movies') {
         const data = await loadAllVodStreams(account, signal);
         if (!current()) return 'replaced';
@@ -1488,6 +1886,44 @@ export class Search {
     return posts;
   }
 
+  // Typing settled or AI alternatives arrived for the query shown: rank it
+  // again, which only appends results and sections, so focus stays.
+  private applyExpansion(key: string): void {
+    // Shown AI results come from the AI's filter; the expansion waits for all results.
+    if (!this.active || expansionQuery(this.query) !== key || this.askShownFor(this.query)) return;
+    const preserveOffsets = !this.queryPending;
+    this.cancelScheduledQuery();
+    this.expansionGeneration = this.queryGeneration;
+    void this.startQuery(this.queryGeneration, preserveOffsets);
+  }
+
+  // Where the focused result sits, when the keys drive a ring shown in the results.
+  private focusAnchor(): { key: string; top: number } | null {
+    if (Focus.owner() !== this.focusScope || InputMode.current !== 'keys' || this.focusScope.concealed) return null;
+    const focused = this.nav.focused;
+    const key = focused && this.container.contains(focused) ? focused.getAttribute('data-key') : null;
+    return key && focused ? { key, top: focused.getBoundingClientRect().top } : null;
+  }
+
+  // Chromium 53 has no scroll anchoring: scroll a focused result that results
+  // added above it pushed down back to where it was, when the view is
+  // scrolled already or the result would leave it, and keep it above the hint.
+  private keepFocusAnchor(anchor: { key: string; top: number }): void {
+    const view = this.container.querySelector<HTMLElement>('.search-view');
+    const moved = Array.prototype.filter.call(
+      this.container.querySelectorAll('[data-key]'),
+      (el: Element) => el.getAttribute('data-key') === anchor.key,
+    )[0] as HTMLElement | undefined;
+    if (!view || !moved) return;
+    const box = moved.getBoundingClientRect();
+    const bottom = view.getBoundingClientRect().bottom;
+    const shift = box.top - anchor.top;
+    if (shift && (view.scrollTop > 0 || box.bottom > bottom)) view.scrollTop += shift;
+    // The hint's band can take the room the result sat in.
+    const below = moved.getBoundingClientRect().bottom - bottom;
+    if (below > 0) view.scrollTop += below;
+  }
+
   private startQuery(generation: number, preserveOffsets = false): Promise<void> {
     return this.runWorkerQuery(generation, preserveOffsets).catch(error => {
       log.error(
@@ -1538,7 +1974,7 @@ export class Search {
         const pending = runAppWorkerTask('search.query', this.queryRequest({
           sessionId,
           query,
-          limit: this.resultLimit,
+          limit: CONFIG.SEARCH.RESULTS,
           includeCatalog: !!this.account && !this.pendingIndex?.catalog && !this.lostSources?.catalog,
           includeProgrammes: !this.pendingIndex?.programmes && !this.lostSources?.programmes,
         }));
@@ -1579,6 +2015,8 @@ export class Search {
         return;
       }
     }
+    // AI results stand until the query changes or the viewer leaves them.
+    if (this.askShownFor(query) && await this.refreshAsk(generation, sessionId, preserveOffsets)) return;
     if (response && !sameLists(lists, this.indexedLists())) {
       // The lists changed under the reply, so its indices may not map onto them.
       return this.runWorkerQuery(generation, preserveOffsets);
@@ -1597,6 +2035,8 @@ export class Search {
       }
       const movies = this.visibleMovies;
       const series = this.visibleSeries;
+      if (!await this.ensureProgramIndex()) return;
+      if (generation !== this.queryGeneration || sessionId !== this.workerSession || !this.active) return;
       this.applyQueryResponse(this.queryLocally(query), this.allVod, this.allSeries);
       // A record cannot rank here, so the worker's last answer to this query stands.
       if (this.catalogQuery === query) {
@@ -1610,50 +2050,87 @@ export class Search {
     // The latest query's results are the fullest; no older partial one is pending.
     if (generation === this.queryGeneration) this.completingPartial = null;
     if (!preserveOffsets) this.resetVirtualOffsets();
+    // Measured right before the render, so a key pressed while it ranked counts.
+    const anchor = generation === this.expansionGeneration ? this.focusAnchor() : null;
     this.render();
+    if (anchor) this.keepFocusAnchor(anchor);
     this.applyPendingFocus();
+    // Typing settled while this unsettled ranking ran, so the settled one the
+    // pause asked for found no answer to check yet: run it now.
+    const settledKey = this.moreWhenSettled;
+    if (settledKey !== null && this.expansion.settledOn(query)) {
+      void Promise.resolve().then(() => this.applyExpansion(settledKey));
+    }
   }
 
-  private queryLocally(query: string): SearchQueryResponse {
-    const channels = PlaylistService.searchLocalRanked(query, this.resultLimit);
-    const programmes = rankPreparedTopK(
-      prepareSearchItems(this.programIndex, programDocument),
-      query,
-      this.resultLimit,
-    );
-    const movies = this.account
-      ? rankPreparedNamesTopK(prepareNameSearchItems(this.allVod), query, this.resultLimit)
-      : { items: [], hasMore: false };
-    const series = this.account
-      ? rankPreparedNamesTopK(prepareNameSearchItems(this.allSeries), query, this.resultLimit)
-      : { items: [], hasMore: false };
+  // The page's lists prepared for ranking; one set serves several queries.
+  private localIndexes(): LocalIndexes {
     return {
-      channels: {
-        indices: channels.items.map(channel => PlaylistService.indexOf(channel)),
-        hasMore: channels.hasMore,
-      },
-      programmes: {
-        indices: indicesOf(this.programIndex, programmes.items),
-        hasMore: programmes.hasMore,
-      },
-      movies: {
-        indices: indicesOf(this.allVod, movies.items),
-        hasMore: movies.hasMore,
-      },
-      series: {
-        indices: indicesOf(this.allSeries, series.items),
-        hasMore: series.hasMore,
-      },
+      programs: prepareSearchItems(this.programIndex, programDocument),
+      movies: prepareNameSearchItems(this.allVod),
+      series: prepareNameSearchItems(this.allSeries),
     };
   }
+
+  private queryLocally(
+    query: string,
+    indexes: LocalIndexes = this.localIndexes(),
+    strict = false,
+  ): SearchQueryResponse {
+    const { RESULTS, FUZZY_FILL } = CONFIG.SEARCH;
+    const alternatives = this.expansion.alternativesFor(query);
+    const settled = this.expansion.settledOn(query);
+    const expanded = new Set<string>();
+    const channels = rankExpanded(
+      expandedQueries(query, alternatives, settled ? script => PlaylistService.localSearchHasScript(script) : null),
+      RESULTS,
+      q => PlaylistService.searchLocalRanked(q, RESULTS, undefined, FUZZY_FILL, settled, strict).items,
+      expanded,
+    );
+    const programs = indexes.programs;
+    const programmes = rankExpanded(
+      expandedQueries(query, alternatives, settled ? script => preparedHaveScript(programs, script) : null),
+      RESULTS,
+      q => rankPreparedTopK(programs, q, RESULTS, FUZZY_FILL, settled, strict).items,
+      expanded,
+    );
+    const names = <T extends { name: string }>(index: PreparedNameSearchIndex<T>): T[] => {
+      if (!this.account) return [];
+      return rankExpanded(
+        expandedQueries(query, alternatives, settled ? script => namesHaveScript(index, script) : null),
+        RESULTS,
+        q => rankPreparedNamesTopK(index, q, RESULTS, strict).items,
+        expanded,
+      );
+    };
+    const response: SearchQueryResponse = {
+      channels: { indices: channels.map(channel => PlaylistService.indexOf(channel)) },
+      programmes: { indices: indicesOf(this.programIndex, programmes) },
+      movies: { indices: indicesOf(this.allVod, names(indexes.movies)) },
+      series: { indices: indicesOf(this.allSeries, names(indexes.series)) },
+    };
+    if (expanded.size) {
+      response.expanded = [];
+      expanded.forEach(term => response.expanded?.push(term));
+    }
+    if (!settled && (hasMultilingualSynonyms(query)
+        || transliterates(query, script => PlaylistService.localSearchHasScript(script))
+        || transliterates(query, script => preparedHaveScript(programs, script)))) {
+      response.moreWhenSettled = true;
+    }
+    return response;
+  }
+
 
   private queryRequest(request: SearchQueryRequest): SearchQueryRequest {
     // Every worker numbers its epochs from the start, so another worker's
     // epoch could match the kept one by chance.
     if (appWorkerGeneration() !== this.deliveredWorker) this.delivered = deliveredItems(-1);
+    const alternatives = this.expansion.alternativesFor(request.query);
+    if (alternatives) request.alternatives = alternatives;
+    if (this.expansion.settledOn(request.query)) request.settled = true;
     const kept = this.delivered;
-    const { DELIVERED_KEEP_FACTOR, DELIVERED_KEEP_MIN, RESULT_CAP } = CONFIG.SEARCH;
-    const cap = Math.min(RESULT_CAP, Math.max(this.resultLimit * DELIVERED_KEEP_FACTOR, DELIVERED_KEEP_MIN));
+    const cap = CONFIG.SEARCH.DELIVERED_KEEP;
     // -1 past the cap: the worker starts a new epoch, so the page drops the
     // items that earlier queries left behind.
     request.delivered = {
@@ -1677,7 +2154,7 @@ export class Search {
   }
 
   private indexedLists(): unknown[] {
-    return [PlaylistService.channels, this.programIndex, this.indexedVod, this.indexedSeries];
+    return [PlaylistService.channels, this.workerPrograms ?? this.programIndex, this.indexedVod, this.indexedSeries];
   }
 
   private async recoverWorkerQuery(
@@ -1706,7 +2183,7 @@ export class Search {
       const pending = runAppWorkerTask('search.query', this.queryRequest({
         sessionId,
         query,
-        limit: this.resultLimit,
+        limit: CONFIG.SEARCH.RESULTS,
         includeCatalog: !!this.account,
       }));
       const worker = appWorkerGeneration();
@@ -1769,10 +2246,15 @@ export class Search {
     this.invalidateWorkerIndex();
     this.workerIndexLost = true;
     this.lostSources = null;
+    this.workerChannelsCached = false;
     if (!await this.indexWorker({ sessionId, reset: true })) return false;
     // Any list may be replaced meanwhile, and a newer post of a source may
     // carry an older list: post until the worker holds the current lists,
     // each from this rebuild's own post.
+    // A guide refresh may restart the build; only a close or a new session ends it.
+    let built = await this.ensureProgramIndex();
+    while (!built && this.active && sessionId === this.workerSession) built = await this.ensureProgramIndex();
+    if (!built || sessionId !== this.workerSession) return false;
     const posted: Partial<Record<SearchIndexSource, { list: unknown[]; post?: SourcePost }>> = {};
     let channels: Channel[];
     let channelsComplete = false;
@@ -1821,6 +2303,8 @@ export class Search {
     this.workerChannels = channels;
     this.workerChannelsComplete = channelsComplete;
     this.markWorkerIndexReady(this.account);
+    // A worker match it superseded never settles the programmes itself.
+    if (this.pendingIndex?.programmes) this.indexSettled(sessionId, 'programmes');
     return true;
   }
 
@@ -1829,27 +2313,42 @@ export class Search {
     vod: VodItem[],
     series: SeriesItem[],
   ): void {
-    this.visibleChannels = itemsAt(PlaylistService.channels, response.channels.indices);
-    this.visiblePrograms = itemsAt(this.programIndex, response.programmes.indices);
+    this.expandedTerms = response.expanded ?? [];
+    this.moreWhenSettled = response.moreWhenSettled ? expansionQuery(this.query) : null;
+    this.showResults(this.resultsOf(response, vod, series));
+  }
+
+  private resultsOf(response: SearchQueryResponse, vod: VodItem[], series: SeriesItem[]): ResultLists {
     // An answer from another epoch indexes items this page no longer keeps.
     const kept = response.items?.epoch === this.delivered.epoch ? this.delivered : null;
-    this.visibleMovies = isRecordList(vod)
-      ? (kept ? keptAt(kept.movies, response.movies.indices) : [])
-      : itemsAt(vod, response.movies.indices);
-    this.visibleSeries = isRecordList(series)
-      ? (kept ? keptAt(kept.series, response.series.indices) : [])
-      : itemsAt(series, response.series.indices);
-    this.hasMoreResults = response.channels.hasMore || response.programmes.hasMore
-      || response.movies.hasMore || response.series.hasMore;
+    return {
+      channels: itemsAt(PlaylistService.channels, response.channels.indices),
+      programs: this.programsAt(response.programmes.indices),
+      movies: isRecordList(vod)
+        ? (kept ? keptAt(kept.movies, response.movies.indices) : [])
+        : itemsAt(vod, response.movies.indices),
+      series: isRecordList(series)
+        ? (kept ? keptAt(kept.series, response.series.indices) : [])
+        : itemsAt(series, response.series.indices),
+    };
+  }
+
+  private showResults(results: ResultLists): void {
+    this.visibleChannels = results.channels;
+    this.visiblePrograms = results.programs;
+    this.visibleMovies = results.movies;
+    this.visibleSeries = results.series;
   }
 
   private clearResults(): void {
     this.catalogQuery = null;
+    this.moreWhenSettled = null;
+    this.expandedTerms = [];
+    this.sectionOrder = [];
     this.visibleChannels = [];
     this.visiblePrograms = [];
     this.visibleMovies = [];
     this.visibleSeries = [];
-    this.hasMoreResults = false;
     this.queryPending = false;
     this.resetVirtualOffsets();
   }
@@ -1888,7 +2387,7 @@ export class Search {
       'scope=unified',
       `session=${String(this.workerSession)}`,
       `channels=${String(PlaylistService.channels.length)}`,
-      `programmes=${String(this.programIndex.length)}`,
+      `programmes=${String(this.programCount())}`,
       `movies=${String(this.allVod.length)}`,
       `series=${String(this.allSeries.length)}`,
     );
@@ -1923,15 +2422,15 @@ export class Search {
       ? t('search.liveNow')
       : state === 'future'
         ? (ReminderService.has(channelKey(channel), programme.start.getTime()) ? t('search.reminderSet') : t('search.setReminder'))
-        : XtreamArchiveService.isAvailable(channel, programme.start.getTime()) ? t('search.catchUp') : t('search.openChannel');
+        : XtreamArchiveService.isAvailable(channel, programme.start.getTime(), Date.now(), programme.catchupId) ? t('search.catchUp') : t('search.openChannel');
     return html`
       <div class="search-program-row state-${state}" data-focusable
            data-key="p:${String(result.channelIndex)}:${String(programme.start.getTime())}"
            data-program-index="${String(index)}">
         <div class="search-program-time">${day.weekday} ${day.date}<br>${formatTime(programme.start)}</div>
         <div class="search-program-body">
-          <div class="search-program-title">${programme.title}</div>
-          <div class="search-program-channel">${channel.name}${programme.category ? html` · ${programme.category}` : ''}</div>
+          <div class="search-program-title">${programTitle(programView(liveSource(channel), programme))}</div>
+          <div class="search-program-channel">${channel.name}${programGenreText(programme)}</div>
         </div>
         <div class="search-program-action">${action}</div>
       </div>
@@ -1965,9 +2464,11 @@ export class Search {
       return;
     }
 
-    if (programme.stop.getTime() <= now && channel.catchupAccountId && channel.catchupStreamId) {
+    // A stream id alone, kept for every Xtream channel, is no catch-up.
+    if (programme.stop.getTime() <= now && channel.catchupAccountId && channel.catchupStreamId
+      && hasCatchup(channel) && (!!programme.catchupId || !catchupNeedsId(channel))) {
       await XtreamArchiveService.load(channel);
-      if (!XtreamArchiveService.isAvailable(channel, programme.start.getTime())) {
+      if (!XtreamArchiveService.isAvailable(channel, programme.start.getTime(), Date.now(), programme.catchupId)) {
         showToast(t('epg.catchupUnavailable'));
         this.render();
         return;
@@ -1975,14 +2476,10 @@ export class Search {
     }
 
     if (programme.stop.getTime() <= now &&
-        XtreamArchiveService.isAvailable(channel, programme.start.getTime())) {
+        XtreamArchiveService.isAvailable(channel, programme.start.getTime(), Date.now(), programme.catchupId)) {
       const key = channelKey(channel);
       const startMs = programme.start.getTime();
-      const progress = StorageService.getCatchupProgressList(
-        key,
-        undefined,
-        legacyChannelKey(channel),
-      )
+      const progress = StorageService.getCatchupProgressList(key)
         .find(entry => entry.progStart === startMs && !entry.completed);
       if (progress) {
         this.resumePrompt.show(programme.title, progress.position, {
@@ -2004,13 +2501,14 @@ export class Search {
     rememberQuery(query, liveParentalRequest(channel));
     let catchup: CatchupInfo | undefined;
     if (programme.stop.getTime() <= Date.now() &&
-        XtreamArchiveService.isAvailable(channel, programme.start.getTime())) {
+        XtreamArchiveService.isAvailable(channel, programme.start.getTime(), Date.now(), programme.catchupId)) {
       catchup = {
         start: Math.floor(programme.start.getTime() / 1000),
         end: Math.floor(programme.stop.getTime() / 1000),
         title: programme.title,
         description: programme.description,
         icon: programme.icon,
+        ...(programme.catchupId ? { catchupId: programme.catchupId } : {}),
         epgSourceUrl: EpgService.getSourceUrl(channel) ?? undefined,
         resumeSecs,
       };
@@ -2018,24 +2516,25 @@ export class Search {
     this.handlers.onPlayChannel(channelIndex, catchup);
   }
 
-  private render(): void {
-    const q = this.query.trim();
-    const isXtream = !!this.account;
+  // The program rows on screen translate once the results stop changing; a
+  // pending query shows none, so typing sends nothing.
+  private showTranslations(): void {
+    const scroller = this.container.querySelector<HTMLElement>('[data-search-virtual="programmes"]');
+    if (!scroller || !ProgramTranslation.active || !this.active || !inShownView(this.container)) {
+      this.releaseTranslation();
+      return;
+    }
+    const viewport = scroller.clientHeight || SEARCH_LIST_VIEWPORT;
+    const range = this.programVirtualizer.getVisibleRange(this.visiblePrograms.length, viewport);
+    ProgramTranslation.show(this, this.visiblePrograms.slice(range.start, range.end)
+      .map(result => ({ source: liveSource(result.channel), text: result.programme })));
+  }
 
+  private render(): void {
+    this.syncProgramStride();
+    const q = this.query.trim();
     const hasResults = this.visibleChannels.length > 0 || this.visiblePrograms.length > 0
       || this.visibleMovies.length > 0 || this.visibleSeries.length > 0;
-    const hasMixedLists = !isXtream
-      && this.visibleChannels.length > 0
-      && this.visiblePrograms.length > 0;
-    const channelSection = this.visibleChannels.length
-      ? this.virtualList(
-          t('common.channels'),
-          'channels-list',
-          this.visibleChannels,
-          this.channelListVirtualizer,
-          (ch) => this.channelRow(ch),
-        )
-      : '';
     const programSection = this.visiblePrograms.length
       ? this.virtualList(
           t('search.programs'),
@@ -2046,12 +2545,56 @@ export class Search {
         )
       : '';
 
-    // Xtream: horizontal poster rails for catalog results. M3U-only channels and
-    // EPG programs use compact rows so their metadata remains readable.
+    // Channels, movies, and series are horizontal tile rails; EPG programs use
+    // compact rows so their metadata remains readable.
     const partial = this.partialIndex();
     const moreComing = partial || this.channelsArriving();
+    const sectionsShown = (): Array<ReturnType<typeof html>> => {
+      const sections: Record<string, ReturnType<typeof html>> = {};
+      if (this.visibleChannels.length) {
+        sections['channels-rail'] = this.virtualRail(
+          t('common.channels'),
+          'channels-rail',
+          this.visibleChannels,
+          this.channelRailVirtualizer,
+          (ch) => this.channelTile(ch),
+        );
+      }
+      if (programSection) sections.programmes = programSection;
+      if (this.visibleMovies.length) {
+        sections.movies = this.virtualRail(
+          t('common.movies'),
+          'movies',
+          this.visibleMovies,
+          this.movieVirtualizer,
+          (v) => this.movieTile(v),
+        );
+      }
+      if (this.visibleSeries.length) {
+        sections.series = this.virtualRail(
+          t('common.series'),
+          'series',
+          this.visibleSeries,
+          this.seriesVirtualizer,
+          (s) => this.seriesTile(s),
+        );
+      }
+      this.placeSections(Object.keys(sections));
+      return this.sectionOrder.map(key => sections[key]);
+    };
+    const askShown = this.askShownFor(q);
+    const settled = !this.pendingIndex && !this.queryPending && !this.channelsArriving();
+    // Kept up while the results it replaced or restored load, so its focus holds.
+    const askHeld = this.ask.phase !== 'idle' || this.askUsedFor === q;
+    const askBar = q && (askShown || ((settled || askHeld) && this.askOffered(q)))
+      ? this.askBar(q)
+      : '';
     const resultsBody = !q
       ? html``
+      : askShown
+        ? (hasResults ? html`${sectionsShown()}` : html`<p class="catalog-hint search-empty">${
+            this.pendingIndex || this.queryPending ? t('search.preparing') : t('search.empty')
+          }</p>`)
       : this.pendingIndex && (!partial || (!hasResults && !this.queryPending))
         ? html`<p class="catalog-hint search-empty">${t('search.preparing')}</p>`
       : this.queryPending
@@ -2060,55 +2603,41 @@ export class Search {
         ? html`<p class="catalog-hint search-loading-more">${t('common.loading')}</p>`
         : !hasResults
         ? html`<p class="catalog-hint search-empty">${t('search.empty')}</p>`
-        : isXtream
-          ? html`
-                ${this.visibleChannels.length
-                  ? this.virtualRail(
-                      t('common.channels'),
-                      'channels-rail',
-                      this.visibleChannels,
-                      this.channelRailVirtualizer,
-                      (ch) => this.channelTile(ch),
-                    )
-                  : ''}
-                ${programSection}
-                ${this.visibleMovies.length
-                  ? this.virtualRail(
-                      t('common.movies'),
-                      'movies',
-                      this.visibleMovies,
-                      this.movieVirtualizer,
-                      (v) => this.movieTile(v),
-                    )
-                  : ''}
-                ${this.visibleSeries.length
-                  ? this.virtualRail(
-                      t('common.series'),
-                      'series',
-                      this.visibleSeries,
-                      this.seriesVirtualizer,
-                      (s) => this.seriesTile(s),
-                    )
-                  : ''}
-              `
-          : html`
-              ${channelSection}
-              ${programSection}
-            `;
+        : html`${sectionsShown()}`;
 
+    // AI results come from the AI's filter, not the expanded query, so its note stays hidden.
+    const hinted = !!q && hasResults && !askShown && !this.queryPending && this.expandedTerms.length > 0;
     // The query box lives in the tab bar; this view renders results only.
     morph(this.container, html`
-      <div class="search-view ${isXtream ? '' : 'search-lists'} ${
-        hasMixedLists ? 'search-lists-mixed' : ''
-      }" data-nav-container data-search-query="${q}"
+      <div class="search-view ${hinted ? 'search-view-hinted' : ''}" data-nav-container data-search-query="${q}"
            data-search-pending="${this.queryPending ? 'true' : 'false'}"
            data-search-partial="${moreComing ? 'true' : 'false'}">
-        <div class="search-results">${resultsBody}${moreComing && q && hasResults && !this.queryPending
+        <div class="search-results">${askBar}${resultsBody}${!askShown && moreComing && q && hasResults && !this.queryPending
           ? html`<p class="catalog-hint search-loading-more">${t('common.loading')}</p>`
           : ''}</div>
       </div>
+      ${hinted
+        ? html`<p class="catalog-hint search-expanded" data-key="search-expanded">${t('search.includingResults', {
+          terms: this.expandedTerms.join(t('common.listSeparator')),
+        })}</p>`
+        : ''}
     `);
     this.restoreVirtualOffsets();
+    this.showTranslations();
+  }
+
+  private static readonly SECTION_ORDER = ['channels-rail', 'programmes', 'movies', 'series'];
+
+  // Sections keep their place while an expansion reranks the query; one it
+  // adds comes after them, so nothing appears above focus.
+  private placeSections(present: string[]): void {
+    const fresh = Search.SECTION_ORDER.filter(key => present.indexOf(key) >= 0);
+    if (this.queryGeneration !== this.expansionGeneration) {
+      this.sectionOrder = fresh;
+      return;
+    }
+    const kept = this.sectionOrder.filter(key => present.indexOf(key) >= 0);
+    this.sectionOrder = kept.concat(fresh.filter(key => kept.indexOf(key) < 0));
   }
 
   private createVirtualizer(
@@ -2123,9 +2652,23 @@ export class Search {
     });
   }
 
+  // Program rows grow with the text size, so their stride follows it. Reading
+  // the computed style is costly; redo it only when the text size changes.
+  private syncProgramStride(): void {
+    const textSize = document.documentElement.dataset.textSize ?? '';
+    if (textSize === this.programTextSize) return;
+    this.programTextSize = textSize;
+    const stride = programRowStride(fontScale());
+    if (stride === this.programStride) return;
+    const offset = this.programVirtualizer.scrollOffset * stride / this.programStride;
+    this.programVirtualizer = this.createVirtualizer(stride, SEARCH_ROW_OVERSCAN, SEARCH_LIST_VIEWPORT);
+    this.programVirtualizer.setScrollOffset(offset);
+    this.programStride = stride;
+  }
+
   private virtualizers(): Record<string, VirtualList> {
+    this.syncProgramStride();
     return {
-      'channels-list': this.channelListVirtualizer,
       programmes: this.programVirtualizer,
       'channels-rail': this.channelRailVirtualizer,
       movies: this.movieVirtualizer,
@@ -2170,11 +2713,6 @@ export class Search {
       this.scrollFrame = null;
       const latest = this.scrollGuard.readUserOffset(target, axis);
       if (latest !== null) virtualizer.setScrollOffset(latest);
-      const viewport = axis === 'horizontal' ? target.clientWidth : target.clientHeight;
-      const total = virtualizer.getTotalSize(this.resultCount(key));
-      if (virtualizer.scrollOffset + viewport >= total - this.resultItemSize(key) * 2) {
-        this.expandResults();
-      }
       if (axis === 'horizontal' && this.railWindows.get(key) === this.railWindow(
         this.resultCount(key),
         virtualizer.getRange(this.resultCount(key), target.clientWidth || SEARCH_RAIL_VIEWPORT),
@@ -2198,26 +2736,8 @@ export class Search {
     const horizontal = key === 'channels-rail' || key === 'movies' || key === 'series';
     if ((horizontal && action !== 'left' && action !== 'right')
         || (!horizontal && action !== 'up' && action !== 'down')) return false;
-    let items = key === 'channels-list' || key === 'channels-rail'
-      ? this.visibleChannels
-      : key === 'programmes'
-        ? this.visiblePrograms
-        : key === 'movies'
-          ? this.visibleMovies
-          : this.visibleSeries;
-    const current = parseInt(rawIndex, 10);
-    let next = current + (action === 'left' || action === 'up' ? -1 : 1);
-    if (next >= items.length && this.expandResults()) {
-      items = key === 'channels-list' || key === 'channels-rail'
-        ? this.visibleChannels
-        : key === 'programmes'
-          ? this.visiblePrograms
-          : key === 'movies'
-            ? this.visibleMovies
-            : this.visibleSeries;
-      next = current + 1;
-    }
-    if (next < 0 || next >= items.length) return false;
+    const next = parseInt(rawIndex, 10) + (action === 'left' || action === 'up' ? -1 : 1);
+    if (next < 0 || next >= this.resultCount(key)) return false;
     const scroll = this.container.querySelector<HTMLElement>(`[data-search-virtual="${key}"]`);
     const virtualizer = this.virtualizers()[key];
     virtualizer.ensureVisible(
@@ -2244,34 +2764,420 @@ export class Search {
   }
 
   private resultCount(key: string): number {
-    if (key === 'channels-list' || key === 'channels-rail') return this.visibleChannels.length;
+    if (key === 'channels-rail') return this.visibleChannels.length;
     if (key === 'programmes') return this.visiblePrograms.length;
     if (key === 'movies') return this.visibleMovies.length;
     return this.visibleSeries.length;
   }
 
-  private resultItemSize(key: string): number {
-    if (key === 'channels-list') return 88;
-    if (key === 'programmes') return 109;
-    return 240;
+  private askShownFor(query: string): boolean {
+    return this.ask.phase === 'shown' && this.ask.query === query.trim();
   }
 
-  private expandResults(): boolean {
-    if (!this.hasMoreResults || this.resultLimit >= CONFIG.SEARCH.RESULT_CAP
-        // A scroll keeps asking each frame until the batch it asked for lands.
-        || this.expandingGeneration === this.queryGeneration) {
+  // Offered for every settled query, and kept for one the AI already searched.
+  private askOffered(query: string): boolean {
+    if (!LlmService.isReady(SEARCH_ASK_FEATURE)) return false;
+    // A query the AI already searched keeps its button while the index rebuilds.
+    if (this.ask.phase !== 'idle' || this.askUsedFor === query) return true;
+    return !this.pendingIndex;
+  }
+
+  // A compact action at the right of the results' first line: beside the first
+  // section heading, or beside the AI summary or failure note when one shows.
+  private askBar(query: string): ReturnType<typeof html> {
+    const ask = this.ask;
+    const mine = ask.phase !== 'idle' && ask.query === query;
+    const shown = mine && ask.phase === 'shown';
+    const loading = mine && ask.phase === 'loading';
+    const line = mine && ask.phase === 'shown'
+      ? this.askSummary(ask.filter)
+      : mine && ask.phase === 'failed'
+        ? (ask.reason === 'cap' || ask.reason === 'quota' ? t('search.aiLimit') : t('search.aiFailed'))
+        : '';
+    return html`
+      <div class="search-ask" data-key="ask-bar" data-nav-container
+           data-nav-leave-left="" data-nav-leave-right="" data-search-ask-state="${ask.phase}">
+        ${line ? html`<p class="search-ask-line ${shown ? 'search-ask-summary' : 'search-ask-note'}">${
+          shown ? html`<span class="catalog-action-icon">${raw(AI_ICON)}</span>` : ''}${line}</p>` : ''}
+        <div class="search-ask-anchor">
+          <button class="btn catalog-collection-button search-ask-action" type="button"
+                  data-focusable data-key="ask"
+                  data-search-ask="${shown ? 'exit' : loading ? 'loading' : 'run'}">
+            ${shown ? '' : html`<span class="catalog-action-icon">${raw(AI_ICON)}</span>`}
+            <span class="search-ask-label">${
+              shown ? t('search.aiShowAll') : loading ? t('search.aiLoading') : t('search.aiAction', { query })
+            }</span>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  private askSummary(filter: AskFilter): string {
+    const typeLabels: Record<AskType, string> = {
+      channel: t('common.channels'),
+      program: t('search.programs'),
+      movie: t('common.movies'),
+      series: t('common.series'),
+    };
+    // The section headings already name the kinds of results, so the kinds
+    // show only when the AI understood nothing else.
+    const parts: string[] = [];
+    // A group and a genre of the same name (both "Sports") are named once; both still filter.
+    const named = new Set<string>();
+    for (const label of [...filter.groups, ...filter.categories, ...filter.genres]) {
+      const key = label.trim().toLowerCase();
+      if (named.has(key)) continue;
+      named.add(key);
+      parts.push(label);
+    }
+    const time = askTimeLabel(filter);
+    if (time) parts.push(time);
+    for (const keyword of filter.keywords) parts.push(t('search.aiQuoted', { text: keyword }));
+    if (!parts.length) for (const type of filter.types) parts.push(typeLabels[type]);
+    return [t('search.aiSearch'), ...parts].join(' · ');
+  }
+
+  private onAskAction(el: HTMLElement): void {
+    const action = el.dataset.searchAsk;
+    if (action === 'run') void this.runAsk();
+    else if (action === 'exit') this.exitAsk();
+  }
+
+  private cancelAsk(): void {
+    this.askSeq++;
+    this.askController?.abort();
+    this.askController = null;
+    this.ask = { phase: 'idle' };
+  }
+
+  // A new query leaves the AI search of the old one.
+  private leaveAskFor(query: string): void {
+    const trimmed = query.trim();
+    if (this.askUsedFor !== null && this.askUsedFor !== trimmed) this.askUsedFor = null;
+    if (this.ask.phase !== 'idle' && this.ask.query !== trimmed) this.cancelAsk();
+  }
+
+  private exitAsk(): void {
+    const shown = this.ask.phase === 'shown';
+    this.cancelAsk();
+    if (!shown) {
+      this.render();
+      return;
+    }
+    this.clearResults();
+    this.render();
+    // The focused result may not be among all results; the button stays.
+    const button = this.container.querySelector<HTMLElement>('[data-search-ask]');
+    if (button) this.nav.focus(button);
+    else this.handlers.onRevealTabBar();
+    void this.startQuery(++this.queryGeneration);
+  }
+
+  private async runAsk(): Promise<void> {
+    const query = this.query.trim();
+    if (!query) return;
+    this.cancelAsk();
+    const seq = this.askSeq;
+    const controller = new AbortController();
+    this.askController = controller;
+    this.askUsedFor = query;
+    const sessionId = this.workerSession;
+    const account = this.account;
+    const current = (): boolean => seq === this.askSeq && this.active
+      && sessionId === this.workerSession && this.query.trim() === query;
+    const stopped = (): void => {
+      log.info('AI search canceled', 'event=search.ask.outcome', 'outcome=cancelled');
+    };
+    this.ask = { phase: 'loading', query };
+    this.render();
+    const types: AskType[] = account ? ['channel', 'program', 'movie', 'series'] : ['channel', 'program'];
+    let filter: AskFilter | null = null;
+    try {
+      const catalog = account ? await askCatalogCategories(account, controller.signal) : null;
+      const names = current() ? await this.askNames(current) : null;
+      if (!names || !current()) return stopped();
+      const reply = await askSearch(query, types, {
+        groups: namesByCount(names.channels.map(channel => channel.group)),
+        categories: catalog ? catalog.names : [],
+        genres: names.genres,
+      }, controller.signal);
+      if (!current()) return stopped();
+      filter = reply.filter;
+      const results = await this.askResults(filter, account, catalog, sessionId, controller.signal, current);
+      if (!results || !current()) return stopped();
+      this.ask = { phase: 'shown', query, filter, catalog };
+      this.askController = null;
+      this.showResults(results);
+      this.queryPending = false;
+      this.resetVirtualOffsets();
+      this.render();
+      this.rememberAsk(query, results);
+      const count = results.channels.length + results.programs.length
+        + results.movies.length + results.series.length;
+      log.info(
+        'AI search applied',
+        'event=search.ask.outcome',
+        `outcome=${count ? 'results' : 'empty'}`,
+        `types=${String(filter.types.length)}`,
+        `filters=${String(filter.groups.length + filter.categories.length + filter.genres.length)}`,
+        `time=${filter.time}`,
+        `keywords=${String(filter.keywords.length)}`,
+        `dropped=${String(reply.dropped)}`,
+        `cached=${reply.cached ? 1 : 0}`,
+        `results=${String(count)}`,
+      );
+    } catch (error) {
+      if (!current()) return stopped();
+      const reason = error instanceof LlmError ? error.reason : filter ? 'results' : 'error';
+      this.askController = null;
+      this.ask = { phase: 'failed', query, reason };
+      this.render();
+      log.warn('AI search failed', 'event=search.ask.outcome', 'outcome=failed', `reason=${reason}`);
+    }
+  }
+
+  // An AI search is a search the viewer ran, so it joins recent searches,
+  // unless it showed PIN-guarded content.
+  private rememberAsk(query: string, results: ResultLists): void {
+    if (ParentalControlService.enabled) {
+      const guarded = results.channels.some(channel => ParentalControlService.protects(liveParentalRequest(channel)))
+        || results.programs.some(result => ParentalControlService.protects(liveParentalRequest(result.channel)))
+        || results.movies.some(item => ParentalControlService.protects(
+          catalogParentalRequest('vod', { ...item, id: item.streamId })))
+        || results.series.some(item => ParentalControlService.protects(
+          catalogParentalRequest('series', { ...item, id: item.seriesId })));
+      if (guarded) return;
+    }
+    StorageService.addSearchHistory(query);
+  }
+
+  // Channels whose groups and guide may be named to the AI, never hidden or
+  // locked ones whether or not they show right now, and their guide genres by
+  // how many programs carry them. Kept while the channels, the guide, and the
+  // rules stay; the genres take a walk over the guide, a channel at a time.
+  private async askNames(current: () => boolean): Promise<{ channels: Channel[]; genres: string[] } | null> {
+    const key = [
+      EpgService.guideRevision,
+      EpgService.mappingRevision,
+      ProgramGenres.revision,
+      // The AI genres are named in the UI language.
+      getLocale(),
+      ParentalControlService.rulesRevision,
+      ParentalControlService.enabled ? 1 : 0,
+      // A source locked again changes no rule, only the approved list.
+      ParentalControlService.approvedSources.join(','),
+      StorageService.getShowHiddenChannels() ? 1 : 0,
+    ].join('|');
+    const cached = this.askNameCache;
+    if (cached && cached.key === key && cached.list === PlaylistService.channels) return cached;
+    const list = PlaylistService.channels;
+    let channels = PlaylistService.getEpgEligibleChannels();
+    if (ParentalControlService.enabled) {
+      channels = channels.filter(channel => !ParentalControlService.protects(liveParentalRequest(channel)));
+    }
+    const categories: string[] = [];
+    const listed = new Set<string>();
+    let index = 0;
+    const done = await runInFrameSlices(() => {
+      if (index >= channels.length) return true;
+      const id = EpgService.findChannelId(channels[index++]);
+      if (!id || listed.has(id)) return false;
+      listed.add(id);
+      for (const programme of EpgService.getProgrammes(id) ?? []) {
+        const genre = programGenreName(programme);
+        if (genre) categories.push(genre);
+      }
+      return false;
+    }, { shouldContinue: current });
+    if (!done) return null;
+    const names = { key, list, channels, genres: namesByCount(categories) };
+    this.askNameCache = names;
+    return names;
+  }
+
+  // The results a filter names, from the lists Search holds once they stop
+  // changing under it; null once `current` says they are no longer wanted.
+  private async askResults(
+    filter: AskFilter,
+    account: PlaylistEntry | null,
+    catalog: AskCatalogCategories | null,
+    sessionId: number,
+    signal: AbortSignal,
+    current: () => boolean,
+  ): Promise<ResultLists | null> {
+    // Without the worker's index, the page's own program index stands in; it
+    // is built first so building it does not count as the lists changing.
+    if (this.workerIndexLost && !await this.ensureProgramIndex()) return null;
+    for (let attempt = 0; attempt < ASK_LIST_ATTEMPTS; attempt++) {
+      const lists = this.indexedLists();
+      const results = await this.askResultsOnce(filter, account, catalog, sessionId, signal, current);
+      if (!results || sameLists(lists, this.indexedLists())) return results;
+    }
+    throw new Error('Search lists kept changing');
+  }
+
+  private async askResultsOnce(
+    filter: AskFilter,
+    account: PlaylistEntry | null,
+    catalog: AskCatalogCategories | null,
+    sessionId: number,
+    signal: AbortSignal,
+    current: () => boolean,
+  ): Promise<ResultLists | null> {
+    const now = Date.now();
+    const limit = CONFIG.SEARCH.RESULTS;
+    const windows = askWindows(filter.time, filter.fromHour, filter.toHour, now);
+    const timed = !!windows;
+    const wants = (type: AskType): boolean => wantsType(filter, type, timed);
+    const channelList = PlaylistService.channels;
+    const channels = wants('channel') ? askChannels(channelList, filter, limit) : [];
+    let programs: ProgramResult[] | null = [];
+    if (wants('program')) {
+      programs = null;
+      if (narrowsPrograms(filter, windows)) {
+        const collector = collectPrograms({
+          channels: channelList,
+          guideId: channel => EpgService.findChannelId(channel),
+          programmes: id => EpgService.getProgrammes(id),
+          genre: programGenreName,
+        }, filter, windows);
+        if (!await runInFrameSlices(collector.step, { shouldContinue: current })) return null;
+        const matcher = matchPrograms(collector.candidates, filter.keywords);
+        if (!await runInFrameSlices(matcher.step, { shouldContinue: current })) return null;
+        programs = rankPrograms(collector.candidates, matcher.matched, filter, now, limit);
+      }
+    }
+    const named = !!account && !!catalog && filter.categories.length > 0;
+    const held = !!account && this.loadedFor === account.id;
+    const [movies, series] = await Promise.all([
+      named && wants('movie') && account && catalog
+        ? askMovies(account, catalog, filter.categories,
+          held && !isRecordList(this.allVod) ? this.allVod : null, signal)
+        : Promise.resolve(null),
+      named && wants('series') && account && catalog
+        ? askSeries(account, catalog, filter.categories,
+          held && !isRecordList(this.allSeries) ? this.allSeries : null, signal)
+        : Promise.resolve(null),
+    ]);
+    const results: ResultLists = {
+      channels: channels ?? [],
+      programs: programs ?? [],
+      movies: movies ? rankNames(movies, filter.keywords, true, limit) : [],
+      series: series ? rankNames(series, filter.keywords, true, limit) : [],
+    };
+    // Kinds no name or time narrows are searched by the keywords alone.
+    const byKeyword = {
+      channels: channels === null,
+      programs: programs === null,
+      movies: wants('movie') && !!account && !movies,
+      series: wants('series') && !!account && !series,
+    };
+    if (filter.keywords.length && (byKeyword.channels || byKeyword.programs || byKeyword.movies || byKeyword.series)) {
+      const found = await this.keywordResults(filter.keywords, sessionId);
+      if (!found) return null;
+      if (byKeyword.channels) results.channels = found.channels;
+      if (byKeyword.programs) results.programs = found.programs;
+      if (byKeyword.movies) results.movies = found.movies;
+      if (byKeyword.series) results.series = found.series;
+    }
+    return results;
+  }
+
+  // Each keyword through today's search, merged so every keyword shows; null
+  // when the session moved on.
+  private async keywordResults(keywords: string[], sessionId: number): Promise<ResultLists | null> {
+    const repost = this.channelRepost;
+    if (repost && repost.sessionId === sessionId) await repost.done;
+    const lists: ResultLists[] = [];
+    let indexes: LocalIndexes | null = null;
+    for (const keyword of keywords) {
+      if (sessionId !== this.workerSession) return null;
+      let response: SearchQueryResponse | null = null;
+      if (!this.workerIndexLost) {
+        try {
+          const pending = runAppWorkerTask('search.query', this.queryRequest({
+            sessionId,
+            query: keyword,
+            limit: CONFIG.SEARCH.RESULTS,
+            includeCatalog: !!this.account && !this.pendingIndex?.catalog && !this.lostSources?.catalog,
+            includeProgrammes: !this.pendingIndex?.programmes && !this.lostSources?.programmes,
+            strict: true,
+          }));
+          const worker = appWorkerGeneration();
+          response = await pending;
+          this.keepDelivered(response, worker);
+        } catch {
+          response = null;
+        }
+      }
+      if (response) {
+        lists.push(this.resultsOf(response, this.indexedVod, this.indexedSeries));
+        continue;
+      }
+      // Without the worker's index, the page ranks the keyword itself, as a
+      // search does; the AI reply is not thrown away.
+      if (!await this.ensureProgramIndex() || sessionId !== this.workerSession) return null;
+      if (!indexes) indexes = this.localIndexes();
+      lists.push(this.resultsOf(this.queryLocally(keyword, indexes, true), this.allVod, this.allSeries));
+    }
+    const limit = CONFIG.SEARCH.RESULTS;
+    return {
+      channels: interleave(lists.map(list => list.channels), limit),
+      // Each answer builds its own program results, so a program two keywords
+      // find arrives twice as different objects.
+      programs: interleave(lists.map(list => list.programs), limit, programKey),
+      movies: interleave(lists.map(list => list.movies), limit),
+      series: interleave(lists.map(list => list.series), limit),
+    };
+  }
+
+  // The lists changed under shown AI results: the stored filter runs again on
+  // them, without asking the AI, so no result points at a moved channel.
+  private async refreshAsk(generation: number, sessionId: number, preserveOffsets: boolean): Promise<boolean> {
+    const ask = this.ask;
+    if (ask.phase !== 'shown') return false;
+    const current = (): boolean => this.ask === ask && generation === this.queryGeneration
+      && sessionId === this.workerSession && this.active;
+    this.askController?.abort();
+    const controller = new AbortController();
+    this.askController = controller;
+    let results: ResultLists | null = null;
+    try {
+      // A name locked or gone since the AI picked it leaves the filter.
+      const names = await this.askNames(current);
+      if (names) {
+        const groups = new Set(names.channels.map(channel => channel.group.trim()));
+        const catalog = ask.catalog && this.account ? unlockedCategories(this.account, ask.catalog) : ask.catalog;
+        ask.catalog = catalog;
+        const before = ask.filter;
+        ask.filter = {
+          ...ask.filter,
+          groups: ask.filter.groups.filter(group => groups.has(group)),
+          genres: ask.filter.genres.filter(genre => names.genres.indexOf(genre) >= 0),
+          categories: ask.filter.categories.filter(name => !!catalog && catalog.names.indexOf(name) >= 0),
+        };
+        const named = (filter: AskFilter): number => filter.groups.length + filter.categories.length + filter.genres.length;
+        // A filter left with neither names nor keywords would show everything.
+        results = named(before) > 0 && !named(ask.filter) && !ask.filter.keywords.length
+          ? { channels: [], programs: [], movies: [], series: [] }
+          : await this.askResults(ask.filter, this.account, catalog, sessionId, controller.signal, current);
+      }
+    } catch {
+      results = null;
+    }
+    if (this.askController === controller) this.askController = null;
+    if (!current()) return true;
+    if (!results) {
+      log.warn('AI search results could not be updated', 'event=search.ask.outcome', 'outcome=failed', 'reason=results');
+      this.ask = { phase: 'failed', query: ask.query, reason: 'results' };
       return false;
     }
-    this.resultLimit = Math.min(
-      CONFIG.SEARCH.RESULT_CAP,
-      this.resultLimit * CONFIG.SEARCH.EXPANSION_FACTOR,
-    );
-    const generation = ++this.queryGeneration;
-    this.expandingGeneration = generation;
-    const settle = (): void => {
-      if (this.expandingGeneration === generation) this.expandingGeneration = null;
-    };
-    this.startQuery(generation, true).then(settle, settle);
+    this.showResults(results);
+    this.queryPending = false;
+    if (!preserveOffsets) this.resetVirtualOffsets();
+    this.render();
+    this.applyPendingFocus();
     return true;
   }
 
@@ -2314,4 +3220,41 @@ function indicesOf<T>(items: T[], selected: T[]): number[] {
 // anyone can see once the session is locked again (or the PIN was canceled).
 function rememberQuery(query: string, request: Parameters<typeof ParentalControlService.protects>[0]): void {
   if (!ParentalControlService.protects(request)) StorageService.addSearchHistory(query);
+}
+
+const WEEKDAY_LABELS = [
+  'weekday.0', 'weekday.1', 'weekday.2', 'weekday.3', 'weekday.4', 'weekday.5', 'weekday.6',
+] as const;
+
+function hourLabel(hour: number): string {
+  return `${hour < 10 ? '0' : ''}${String(hour)}:00`;
+}
+
+function askTimeLabel(filter: AskFilter): string {
+  let day = '';
+  switch (filter.time) {
+    case 'any': break;
+    case 'now': return t('search.liveNow');
+    case 'today': day = t('common.today'); break;
+    case 'tonight': day = t('search.timeTonight'); break;
+    case 'tomorrow': day = t('common.tomorrow'); break;
+    case 'yesterday': day = t('search.timeYesterday'); break;
+    case 'weekend': day = t('search.timeWeekend'); break;
+    case 'this_week': day = t('search.timeThisWeek'); break;
+    default: day = t(WEEKDAY_LABELS[askWeekday(filter.time)]);
+  }
+  // Tonight with no hours names its own; a range a clock change skips names none.
+  const now = Date.now();
+  const plan = filter.fromHour < 0 && filter.toHour < 0
+    ? null
+    : askPlan(filter.time, filter.fromHour, filter.toHour, now);
+  const windows = askWindows(filter.time, filter.fromHour, filter.toHour, now);
+  if (!plan || (windows && !windows.length)) return day;
+  const hours = plan.hours;
+  const single = filter.fromHour >= 0
+    && (filter.toHour === filter.fromHour || (filter.fromHour === 24 && filter.toHour < 0));
+  const label = single
+    ? hourLabel(hours[0] % 24)
+    : `${hourLabel(hours[0] % 24)}–${hourLabel(hours[1] > 24 ? hours[1] - 24 : hours[1])}`;
+  return day ? `${day} ${label}` : label;
 }

@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { LegacyAbortController } from '../test/legacy-fetch';
+import { faultFetch } from '../test/fault-fetch';
 import {
   awaitCatchupClock,
   decodedResponseLength,
@@ -64,6 +66,79 @@ describe('fetchAndParseM3UInWorker', () => {
     expect(result.data.channels[1]).toMatchObject({ catchup: '', catchupStreamId: '102' });
     expect(result.data.channels[1].catchupAccountId).toBeUndefined();
     expect(result.metrics.catchup).toEqual({ streams: 2, archived: 1, enabled: 1, unmatched: 0, clock: 'ok' });
+  });
+
+  it('lets the Xtream archive decide catch-up implied only by archive days', async () => {
+    const playlist = [
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-rec="3",Alpha',
+      'http://host/live/u1/p1/101.ts',
+      '#EXTINF:-1 tvg-rec="3",Bravo',
+      'http://host/live/u1/p1/102.ts',
+      '#EXTINF:-1 catchup="shift" catchup-days="3",Charlie',
+      'http://host/live/u1/p1/103.ts',
+    ].join('\n');
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url.includes('player_api.php')
+      ? new Response(JSON.stringify({ server_info: {} }))
+      : streamResponse([new TextEncoder().encode(playlist)])));
+
+    const result = await fetchAndParseM3UInWorker({
+      url: 'http://host/get.php',
+      timeout: 5000,
+      xtreamLive: [
+        { streamId: '101', directSource: '', archive: true, archiveDurationDays: 5 },
+        { streamId: '102', directSource: '' },
+        { streamId: '103', directSource: '' },
+      ],
+      xtreamCatchup: catchup,
+    });
+
+    const [alpha, bravo, charlie] = result.data.channels;
+    expect(alpha).toMatchObject({
+      catchup: 'xtream',
+      catchupSource: 'http://host/timeshift/u1/p1/{duration}/{start}/101.m3u8',
+      catchupDays: 5,
+      catchupAccountId: 'a1',
+    });
+    expect(alpha.catchupDerived).toBeUndefined();
+    expect(bravo).toMatchObject({ catchup: '', catchupSource: '', catchupDays: 0 });
+    expect(charlie).toMatchObject({ catchup: 'shift', catchupDays: 3 });
+  });
+
+  it('keeps the Xtream archive for a stream whose header catch-up a later channel revokes', async () => {
+    const playlist = [
+      '#EXTM3U catchup="append" catchup-source="?utc={utc}"',
+      '#EXTINF:-1,Alpha',
+      'http://host/live/u1/p1/101.ts',
+      '#EXTINF:-1,Bravo',
+      'http://host/live/u1/p1/102.ts',
+      '#EXTINF:-1 catchup-days="2",Charlie',
+      'http://host/live/u1/p1/103.ts',
+    ].join('\n');
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url.includes('player_api.php')
+      ? new Response(JSON.stringify({ server_info: {} }))
+      : streamResponse([new TextEncoder().encode(playlist)])));
+
+    const result = await fetchAndParseM3UInWorker({
+      url: 'http://host/get.php',
+      timeout: 5000,
+      xtreamLive: [
+        { streamId: '101', directSource: '', archive: true, archiveDurationDays: 5 },
+        { streamId: '102', directSource: '' },
+        { streamId: '103', directSource: '' },
+      ],
+      xtreamCatchup: catchup,
+    });
+
+    const [alpha, bravo, charlie] = result.data.channels;
+    expect(alpha).toMatchObject({
+      catchup: 'xtream',
+      catchupSource: 'http://host/timeshift/u1/p1/{duration}/{start}/101.m3u8',
+      catchupDays: 5,
+      catchupAccountId: 'a1',
+    });
+    expect(bravo).toMatchObject({ catchup: '', catchupSource: '', catchupDays: 0 });
+    expect(charlie).toMatchObject({ catchup: 'append', catchupSource: '?utc={utc}', catchupDays: 2 });
   });
 
   it('passes archived Live catalog streams to the worker for catch-up', async () => {
@@ -172,6 +247,51 @@ describe('fetchAndParseM3UInWorker', () => {
 
     expect(result.data.channels[0].catchupTimeZone).toBe('UTC');
     expect(result.metrics.catchup?.clock).toBe('ok');
+  });
+
+  // A large playlist on a slow panel arrives for longer than its timeout.
+  it('finishes a playlist that keeps arriving past its timeout', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+    vi.stubGlobal('fetch', faultFetch(() => ({
+      body: '#EXTM3U\n#EXTINF:-1,ch1\nhttp://host/a\n', chunkSize: 13, chunkDelayMs: 600,
+    })));
+
+    const loading = fetchAndParseM3UInWorker({ url: 'http://host/a.m3u', timeout: 1000 });
+    const assertion = expect(loading).resolves.toMatchObject({ data: { channels: [{ name: 'ch1' }] } });
+    await vi.advanceTimersByTimeAsync(3000);
+    await assertion;
+  });
+
+  it('times out a playlist server that never answers', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+    vi.stubGlobal('fetch', faultFetch(() => ({ hang: true })));
+
+    const loading = fetchAndParseM3UInWorker({ url: 'http://host/a.m3u', timeout: 1000 });
+    const assertion = expect(loading).rejects.toMatchObject({ details: { stage: 'fetch', reason: 'timeout' } });
+    await vi.advanceTimersByTimeAsync(1000);
+    await assertion;
+  });
+
+  it('reports a missing playlist as an HTTP failure', async () => {
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    vi.stubGlobal('fetch', faultFetch(() => ({ status: 404, body: 'Not Found' })));
+
+    await expect(fetchAndParseM3UInWorker({ url: 'http://host/a.m3u', timeout: 1000 }))
+      .rejects.toMatchObject({ message: expect.stringContaining('HTTP 404'), details: { reason: 'http' } });
+  });
+
+  it('times out a body that stalls after its headers on webOS 4', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+    vi.stubGlobal('AbortController', LegacyAbortController);
+    vi.stubGlobal('fetch', faultFetch(() => ({ body: '#EXTM3U\n#EXTINF:-1,ch1\nhttp://host/a\n', stallAfterBytes: 23 })));
+
+    const loading = fetchAndParseM3UInWorker({ url: 'http://host/a.m3u', timeout: 1000 });
+    const assertion = expect(loading).rejects.toMatchObject({ details: { stage: 'read', reason: 'timeout' } });
+    await vi.advanceTimersByTimeAsync(1000);
+    await assertion;
   });
 
   it('cancels the clock request when the playlist fails', async () => {
@@ -416,7 +536,7 @@ describe('fetchAndParseM3UInWorker', () => {
     const totals: Array<number | undefined> = [];
 
     await fetchAndParseM3UInWorker({ url: 'http://host/a', timeout: 5000 }, chunk => {
-      totals.push(chunk.totalBytes);
+      if (chunk.kind !== 'catchupRevoked') totals.push(chunk.totalBytes);
     });
 
     expect(totals.length).toBeGreaterThan(1);

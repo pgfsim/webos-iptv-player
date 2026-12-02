@@ -1,7 +1,11 @@
 import {
   liveLoaded,
   enterTab, test, expect, isChromium53, neuterVideo, routeLiveManifest, routePlaylist,
-  seedPlaylist, type Page, SAMPLE_M3U,
+  seedPlaylist, type Page,
+  startClock,
+  NOW,
+  HOUR_MS,
+  xmltvTime,
 } from './helpers';
 import { POLYFILLED_APIS } from '../scripts/polyfilled-apis.mjs';
 import { seedXtream } from './fixtures/xtream';
@@ -189,13 +193,14 @@ test('no flex-gap container separates an element from loose text', async ({ page
 
   const M3U = [
     '#EXTM3U',
-    '#EXTINF:-1 tvg-id="ch1" group-title="News",Channel 1',
+    '#EXTINF:-1 tvg-id="ch1" group-title="News" catchup="default" '
+      + 'catchup-source="http://streams.example.com/catchup.m3u8?start={utc}" catchup-days="7",Channel 1',
     'http://streams.example.com/ch1.m3u8',
   ].join('\n');
   // Relative to now so the aired / airing / upcoming variants all render — the
-  // LIVE badge and the replay glyph are gap containers of their own.
-  const at = (hours: number) => new Date(Date.now() + hours * 3600_000)
-    .toISOString().replace(/[-:T]/g, '').slice(0, 14) + ' +0000';
+  // LIVE badge and the replay glyph are gap containers of their own. The Guide
+  // lists a day's programs by start, so the clock is pinned away from midnight.
+  const at = (hours: number) => xmltvTime(NOW.getTime() + hours * HOUR_MS);
   const EPG = `<?xml version="1.0" encoding="UTF-8"?><tv>
 <channel id="ch1"><display-name>Channel 1</display-name></channel>
 <programme channel="ch1" start="${at(-3)}" stop="${at(-2)}"><title>Earlier Show</title></programme>
@@ -209,8 +214,8 @@ test('no flex-gap container separates an element from loose text', async ({ page
   await page.route('**/epg.xml', (r) =>
     r.fulfill({ status: 200, contentType: 'application/xml', body: EPG }));
   await page.addInitScript(() => {
-    localStorage.setItem('iptv_playlists', JSON.stringify([{ name: 'P', url: 'http://host/playlist.m3u' }]));
-    localStorage.setItem('iptv_epg_url', JSON.stringify('http://host/epg.xml'));
+    localStorage.setItem('iptv_playlists', JSON.stringify([{ id: 'p1', name: 'P', url: 'http://host/playlist.m3u' }]));
+    localStorage.setItem('iptv_manual_epg_sources', JSON.stringify([{ url: 'http://host/epg.xml', playlistIds: [] }]));
     // A populated Reminder Manager: its rows never render while it is empty.
     // The key is fnv1a of the stream URL, as in src/utils/channel.ts.
     let h = 0x811c9dc5;
@@ -220,10 +225,12 @@ test('no flex-gap container separates an element from loose text', async ({ page
       channelKey: (h >>> 0).toString(16).padStart(8, '0'), channelName: 'Channel 1',
       title: 'Later Show', startMs: Date.now() + 7200_000, stopMs: Date.now() + 10800_000,
     }]));
+    localStorage.setItem('iptv_search_history', JSON.stringify(['Channel']));
     // Favorites management only offers its hint bar on a non-empty group.
     localStorage.setItem('iptv_favorites',
       JSON.stringify([(h >>> 0).toString(16).padStart(8, '0')]));
   });
+  await startClock(page);
   await page.goto('/');
   await liveLoaded(page);
 
@@ -233,11 +240,24 @@ test('no flex-gap container separates an element from loose text', async ({ page
   };
   await collect();
 
-  for (const section of ['epg', 'settings', 'search', 'live'] as const) {
-    await enterTab(page, section);
-    await page.waitForTimeout(300);
-    await collect();
-  }
+  // Each section is collected only once what it is meant to cover has rendered.
+  await enterTab(page, 'epg');
+  await expect(page.locator('#view-epg .epg-replay-glyph').first()).toBeVisible();
+  await expect(page.locator('#view-epg .live-badge').first()).toBeVisible();
+  await collect();
+  await enterTab(page, 'settings');
+  await expect(page.locator('#view-settings')).toBeVisible();
+  await collect();
+  await enterTab(page, 'search');
+  await expect(page.locator('.search-history-tile').first()).toBeVisible();
+  await collect();
+  await page.locator('.tab-bar-search-input').fill('Channel');
+  await expect(page.locator('#view-search .search-channel-tile').first()).toBeVisible();
+  await expect(page.locator('#view-search .search-program-row').first()).toBeVisible();
+  await collect();
+  await enterTab(page, 'live');
+  await expect(page.locator('#view-channels .channel-item').first()).toBeVisible();
+  await collect();
 
   // The Reminder Manager, then the channel editor: both are full-screen views
   // the section walk never reaches.

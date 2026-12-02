@@ -1,6 +1,13 @@
+import type { SearchScript } from '../utils/transliterate';
 import {
+  expandedQueries,
+  hasMultilingualSynonyms,
+  transliterates,
   foldSearchText,
+  namesHaveScript,
+  preparedHaveScript,
   prepareFoldedSearchItem,
+  rankExpanded,
   rankPreparedNamesTopK,
   rankPreparedTopK,
   type PreparedNameSearchIndex,
@@ -9,6 +16,7 @@ import {
 import { CONFIG } from '../config';
 import { isPackedCatalog, unpackCatalog } from '../services/catalog-cache-codec';
 import { catalogConcealmentTest } from '../utils/catalog-concealment';
+import { shareCatalogFields } from './catalog-fields';
 import type { SeriesItem, VodItem } from '../types';
 import {
   cacheEntryMetaId,
@@ -24,6 +32,7 @@ import {
   foldDocuments,
   joinProgrammeRuns,
 } from './search-cache-documents';
+import { matchGuideRuns, type CachedChannelSource } from './search-guide-match';
 import {
   SearchCacheError,
   type CachedRecord,
@@ -54,6 +63,7 @@ import type {
   SearchIndexResponse,
   SearchIndexSource,
   SearchIndexUnresolved,
+  SearchProgrammeRuns,
   SearchPrewarmRequest,
   SearchPrewarmResponse,
   SearchPrewarmSource,
@@ -88,6 +98,9 @@ export class SearchWorkerIndex {
   private channels: PreparedSearchItem<number>[] = [];
   // Folded channel documents, which cached programme documents are joined with.
   private channelDocuments: string[][] = [];
+  // Where the channel documents came from, when the worker read them itself;
+  // guide matching needs the fields behind them.
+  private channelSource: CachedChannelSource | null = null;
   private programmes: PreparedSearchItem<number>[] = [];
   private movies = emptyNames();
   private series = emptyNames();
@@ -188,6 +201,7 @@ export class SearchWorkerIndex {
       this.staging = {};
       this.channels = [];
       this.channelDocuments = [];
+      this.channelSource = null;
       this.programmes = [];
       this.clear('movies');
       this.clear('series');
@@ -200,6 +214,7 @@ export class SearchWorkerIndex {
 
     if (request.chunk && !this.applyChunk(request.chunk)) return { accepted: false };
     if (!request.cachedChannels && !request.cachedProgrammes
+        && !request.guideProgrammes
         && !request.cachedMovies && !request.cachedSeries
         && !request.catalogMovies && !request.catalogSeries) {
       return { accepted: true };
@@ -239,11 +254,14 @@ export class SearchWorkerIndex {
         unresolved.push({ source, reason: failureReason(error) });
       }
     };
-    const { cachedChannels, cachedProgrammes, cachedMovies, cachedSeries } = request;
+    const { cachedChannels, cachedProgrammes, guideProgrammes, cachedMovies, cachedSeries } = request;
+    let programmeRuns: SearchProgrammeRuns | null = null;
     if (cachedChannels) {
       await resolve('channels', async () => {
-        const documents = cachedChannelDocuments(await load(cachedChannels.record), cachedChannels);
+        const index = await load(cachedChannels.record);
+        const documents = cachedChannelDocuments(index, cachedChannels);
         this.channelDocuments = documents;
+        this.channelSource = { index, request: cachedChannels };
         this.channels = prepareFolded(documents);
       });
     }
@@ -268,6 +286,33 @@ export class SearchWorkerIndex {
         });
       }
     }
+    if (guideProgrammes) {
+      const channelSource = this.channelSource;
+      if (unresolved.some(entry => entry.source === 'channels') || !channelSource) {
+        this.clear('programmes');
+        unresolved.push({ source: 'programmes', reason: 'channels_unresolved' });
+      } else {
+        await resolve('programmes', async () => {
+          const guides: Array<SourceIndex | null> = [];
+          for (const source of guideProgrammes.sources) {
+            guides.push(source.record ? await load(source.record) : null);
+          }
+          const matched = matchGuideRuns(channelSource, guideProgrammes, guides);
+          const runs: Array<string[][] | undefined> = [];
+          for (let record = 0; record < matched.records.length; record++) {
+            cachedProgrammeRuns(
+              await load(matched.records[record]),
+              record,
+              matched,
+              this.channelDocuments,
+              runs,
+            );
+          }
+          this.programmes = prepareFolded(joinProgrammeRuns(runs, matched));
+          programmeRuns = { channels: matched.runChannels, counts: matched.runCounts };
+        });
+      }
+    }
     if (cachedMovies) {
       await resolve('movies', async () => {
         const names = foldedNames(cachedNameDocuments(await load(cachedMovies.record), cachedMovies));
@@ -285,6 +330,7 @@ export class SearchWorkerIndex {
     const response: SearchIndexResponse = { accepted: true, loaded };
     if (unresolved.length) response.unresolved = unresolved;
     if (persist.length) response.persist = persist;
+    if (programmeRuns) response.programmeRuns = programmeRuns;
     return response;
   }
 
@@ -426,6 +472,8 @@ export class SearchWorkerIndex {
     // Fork: the worker writes catalogs packed; search wants the items.
     const record = isPackedCatalog(written.data) ? { ...written, data: unpackCatalog(written.data) } : written;
     if (!Array.isArray(record.data)) return;
+    // The put has already cloned the record, so sharing in place is safe.
+    shareCatalogFields(record.data);
     const prefix = sourceIndexPrefix(store, String(record.key));
     this.catalogRecords.delete(prefix);
     this.keepCatalogRecord(prefix, record);
@@ -462,6 +510,7 @@ export class SearchWorkerIndex {
     }
     if (!raw) throw new SearchCacheError('record_missing');
     if (!Array.isArray(raw.data)) throw new SearchCacheError('record_invalid');
+    shareCatalogFields(raw.data);
     return raw;
   }
 
@@ -613,26 +662,42 @@ export class SearchWorkerIndex {
   }
 
   private setChannels(documents: string[][]): void {
+    this.channelSource = null;
     this.channelDocuments = foldDocuments(documents);
     this.channels = prepareFolded(this.channelDocuments);
   }
 
   private runQuery(request: SearchQueryRequest): SearchQueryResponse | null {
     if (request.sessionId !== this.sessionId) return null;
+    const expanded = new Set<string>();
+    const fields = (index: PreparedSearchItem<number>[]): SearchRankedIndices =>
+      rankedFields(index, request, expanded);
+    const names = (index: PreparedNameSearchIndex<number>): SearchRankedIndices =>
+      rankedNames(index, request, expanded);
     const response: SearchQueryResponse = {
-      channels: rankedFields(this.channels, request.query, request.limit),
-      programmes: request.includeProgrammes === false
-        ? emptyResult()
-        : rankedFields(this.programmes, request.query, request.limit),
-      movies: request.includeCatalog
-        ? rankedNames(this.movies, request.query, request.limit)
-        : emptyResult(),
-      series: request.includeCatalog
-        ? rankedNames(this.series, request.query, request.limit)
-        : emptyResult(),
+      channels: fields(this.channels),
+      programmes: request.includeProgrammes === false ? emptyResult() : fields(this.programmes),
+      movies: request.includeCatalog ? names(this.movies) : emptyResult(),
+      series: request.includeCatalog ? names(this.series) : emptyResult(),
     };
+    if (expanded.size) response.expanded = setValues(expanded);
+    if (!request.settled && this.settlingAdds(request)) response.moreWhenSettled = true;
     if (this.movieItems || this.seriesItems) response.items = this.deliver(request, response);
     return response;
+  }
+
+  // Whether the settled ranking would try more: a genre word's translations,
+  // or a spelling in a script some searched list uses.
+  private settlingAdds(request: SearchQueryRequest): boolean {
+    if (hasMultilingualSynonyms(request.query)) return true;
+    const lists: Array<(script: SearchScript) => boolean> = [
+      script => preparedHaveScript(this.channels, script),
+      script => preparedHaveScript(this.programmes, script),
+    ];
+    if (request.includeCatalog) {
+      lists.push(script => namesHaveScript(this.movies, script), script => namesHaveScript(this.series, script));
+    }
+    return lists.some(hasTarget => transliterates(request.query, hasTarget));
   }
 
   // Sends each ranked record item once per epoch. The page counts what it
@@ -696,20 +761,48 @@ function foldedNames(values: string[]): PreparedNameSearchIndex<number> {
 
 function rankedFields(
   index: PreparedSearchItem<number>[],
-  query: string,
-  limit: number,
+  request: SearchQueryRequest,
+  expanded: Set<string>,
 ): SearchRankedIndices {
-  const result = rankPreparedTopK(index, query, limit);
-  return { indices: result.items, hasMore: result.hasMore };
+  const queries = expandedQueries(
+    request.query,
+    request.alternatives,
+    request.settled ? script => preparedHaveScript(index, script) : null,
+  );
+  return {
+    indices: rankExpanded(
+      queries,
+      request.limit,
+      query => rankPreparedTopK(index, query, request.limit, CONFIG.SEARCH.FUZZY_FILL, request.settled, request.strict).items,
+      expanded,
+    ),
+  };
 }
 
 function rankedNames(
   index: PreparedNameSearchIndex<number>,
-  query: string,
-  limit: number,
+  request: SearchQueryRequest,
+  expanded: Set<string>,
 ): SearchRankedIndices {
-  const result = rankPreparedNamesTopK(index, query, limit);
-  return { indices: result.items, hasMore: result.hasMore };
+  const queries = expandedQueries(
+    request.query,
+    request.alternatives,
+    request.settled ? script => namesHaveScript(index, script) : null,
+  );
+  return {
+    indices: rankExpanded(
+      queries,
+      request.limit,
+      query => rankPreparedNamesTopK(index, query, request.limit, request.strict).items,
+      expanded,
+    ),
+  };
+}
+
+function setValues(values: Set<string>): string[] {
+  const list: string[] = [];
+  values.forEach(value => list.push(value));
+  return list;
 }
 
 function emptyNames(): PreparedNameSearchIndex<number> {
@@ -717,5 +810,5 @@ function emptyNames(): PreparedNameSearchIndex<number> {
 }
 
 function emptyResult(): SearchRankedIndices {
-  return { indices: [], hasMore: false };
+  return { indices: [] };
 }

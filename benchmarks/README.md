@@ -5,7 +5,7 @@ with 50,000 channels, groups, programs, movies, series, categories, and episodes
 uses IndexedDB and localStorage fixtures so network and fixture generation are
 excluded from the measured view operations.
 Playwright rebuilds the current database schema and seeds current-format
-records directly, so schema upgrades and legacy-data migration are not measured.
+records directly, so schema upgrades are not measured.
 
 ## Commands
 
@@ -30,8 +30,10 @@ npm run benchmark
 
 `BENCHMARK_TOLERANCE` controls the comparison allowance and defaults to 15%.
 `BENCHMARK_ABSOLUTE_TOLERANCE_MS` defaults to 3ms, preventing tiny navigation
-metrics from failing on insignificant scheduler jitter. The larger of the
-percentage and absolute allowances is used.
+metrics from failing on insignificant scheduler jitter. Frame metrics
+(`*.frame.*`, `*FrameMs`, `*FrameGapMs`) move in whole frames, so
+`BENCHMARK_FRAME_TOLERANCE_MS` (default 17ms) lets one missed frame pass.
+The larger of the percentage and absolute allowances is used.
 The comparator rejects mismatched scale, CPU rate, browser, schema version, or
 sample counts instead of comparing incompatible reports.
 
@@ -68,6 +70,7 @@ is a warm one:
 | `m3uWarm`, `xtreamMoviesWarm` | The same relaunch after a seed launch filled the caches |
 | `searchCold` | Search opened at once: input ready, the first candidate for a typed query, then all results once movies and series are indexed (`allResultsMs`) |
 | `searchSteady` | The same after Live is ready |
+| `searchSteadyWarm` | `searchSteady` on a relaunch after a seed launch searched once, so the catalogs and every Search index are cached |
 
 `live.appVisibleMs` records when the app's own UI (the docked tab bar over
 a view) first shows, with or without channel rows; `live.visibleMs` waits
@@ -161,17 +164,18 @@ node benchmarks/compare.mjs --interactive            # compare
 node benchmarks/compare.mjs --interactive --update   # replace this part
 ```
 
-At full scale one run of the six flows takes several minutes on a
+At full scale one run of the seven flows takes several minutes on a
 desktop host, mostly the two Search flows. These variables shrink or change it:
 
 | Variable | Default |
 |---|---|
 | `BENCHMARK_INTERACTIVE_RUNS` | `5` |
-| `BENCHMARK_INTERACTIVE_FLOWS` | `m3u,m3uWarm,xtreamMovies,xtreamMoviesWarm,searchCold,searchSteady` |
+| `BENCHMARK_INTERACTIVE_FLOWS` | `m3u,m3uWarm,xtreamMovies,xtreamMoviesWarm,searchCold,searchSteady,searchSteadyWarm` |
 | `BENCHMARK_INTERACTIVE_NETWORKS` | `unthrottled,50mbps` (also `50mbps-rtt50`, `50mbps-rtt150`) |
 | `BENCHMARK_INTERACTIVE_DEVICE` | `webos4` (or `c5`) |
 | `BENCHMARK_INTERACTIVE_CPU_RATE`, `_IDB_READ_MS`, `_IDB_COMMIT_MS`, `_IDB_FSYNC_MS` | From the device |
 | `BENCHMARK_INTERACTIVE_LIVE`, `_MOVIES`, `_SERIES`, `_CATEGORIES`, `_M3U_CHANNELS`, `_EPG_PROGRAMMES` | 50,000, 200,000, 200,000, 5,000, 200,000, 2 |
+| `BENCHMARK_INTERACTIVE_M3U_HEADER` | Unset; extra `#EXTM3U` attributes such as `catchup="shift" catchup-days="7"` (playlist-wide catch-up) |
 | `BENCHMARK_INTERACTIVE_RUN_TIMEOUT_MS` | `600000` |
 | `BENCHMARK_INTERACTIVE_WORKER_THROTTLE` | Unset; `1` throttles the Worker live instead of projecting its CPU |
 | `BENCHMARK_INTERACTIVE_PROFILE_DIR` | Unset; a directory saves a page and a per-Worker `.cpuprofile` per run |
@@ -192,13 +196,14 @@ device, Worker throttle mode, fixture, run count, or network list.
 |---|---|
 | Startup | Cached playlist, indexes, and EPG restoration until Live shows the whole list; then `settle` waits until no Long Task for 1 s and gates the longest one (the deferred guide restore), and hover-to-next-frame latency, measured after it, is regression-gated |
 | Cold load | Uncached 50,000-channel M3U fetch, production parse, index build, and render of the whole list |
-| Raw parsing | Production M3U and XMLTV parsers plus the production playlist derived-index builder over generated 50,000-item data, and a provider-shaped guide parsed twice — whole feed vs. programmes pre-filtered to the 15% of channels a playlist keeps while retaining the lightweight XMLTV channel catalog for manual mapping, each bracketed by a forced GC so `parsers.xmltvCatalog` reports both duration and retained heap; `parsers.xmltvPipelineBuffered` and `parsers.xmltvPipeline` fetch the same gzip guide through the legacy buffered and production worker-streaming paths, with end-to-end timing, maximum animation-frame gap, and separate forced-GC CDP page-heap sampling; derived-index duration, production XMLTV duration, and frame gap are regression-gated |
+| Raw parsing | Production M3U and XMLTV parsers plus the production playlist derived-index builder over generated 50,000-item data, and a provider-shaped guide parsed twice — whole feed vs. programmes pre-filtered to the 15% of channels a playlist keeps while retaining the lightweight XMLTV channel catalog for manual mapping, each bracketed by a forced GC so `parsers.xmltvCatalog` reports both duration and retained heap; `parsers.xmltvPipeline` fetches a gzip guide through the production worker-streaming path, with end-to-end timing, maximum animation-frame gap, and separate forced-GC CDP page-heap sampling; derived-index duration, production XMLTV duration, and frame gap are regression-gated |
 | Channel List | Bounded DOM size and D-pad handler p50/p95/max |
 | Recently Watched | Full rendering at the 50-entry product maximum, alternating 88px Live and 100px Catch-up rows |
 | Player Sidebar | Open-to-visible latency, bounded DOM size, D-pad handler distribution, channel-search query handler/frame distributions, and a separately measured frame-paced reveal of pre-decoded logos |
 | EPG open, search, and mapping | Red-key-to-visible and red-key-to-first-frame latency, the longest Long Task during that transition, channel-search query distributions, and manual mapping query distributions over a 50,000-channel guide |
 | EPG Channel List | 50,000 channels, bounded DOM/extent, and navigation distribution under `epg.channelList` |
 | EPG Program List | 50,000 programs for one channel, bounded DOM/extent, and navigation distribution under `epg.programList` |
+| EPG Timeline | The Timeline layout over its own guide under `epg.timeline`: Red-key-to-visible and first-frame latency, the longest Long Task during the open, bounded pooled rows, cells, and Guide DOM nodes, and D-pad distributions for row moves within the page and scrolling down and up, programme moves within the page and paging the window right and left, Channel Down/Up pages of rows, and Red back to now |
 | Groups | Repeated All/large/small switching plus a separate 50,000-unique-group reload covering Channel List, Sidebar, and EPG group navigation |
 | Movies | Category load, 50,000-item grid load, DOM size, and navigation |
 | Series | Category/grid/detail load, grid navigation, and episode navigation |
@@ -218,6 +223,23 @@ Structural assertions independently require every virtualized collection to
 retain a bounded DOM window and the full scale-derived scroll extent.
 Large extents use JavaScript-style digit separators, for example
 `"3_600_000px"`, instead of browser-generated scientific notation.
+
+`epg.timeline` reloads the app after Parental Controls with
+`iptv_guide_layout` set to `"timeline"` and a guide of its own for the same
+50,000 channels: programmes from two hours before the present half hour to
+six after on every channel, 30 to 120 minutes long, and on the first 32 rows
+30-minute programmes from 18 hours before to 22 after, so the 3-hour window
+pages through filled rows. The original guide is restored before the M3U
+Search reload. Every sample checks that its key did what it is filed under:
+`rows.inPage` alternates Down and Up without scrolling, `rows.scrollDown` and
+`rows.scrollUp` scroll the rows on every key, `programmes.inPage` alternates
+Right and Left within the page, `programmes.pageRight` and
+`programmes.pageLeft` turn the page on every key, `channelDown` and
+`channelUp` move a page of rows, and `now` presses Red after Left turned the
+page back. Like every suite, it runs with the default `reduced` animation
+setting, so the focus ring moves without its `full`-mode slide. The open's
+first frame and longest Long Task, the handler and frame p95 of every
+distribution, and the Guide's DOM node count are regression-gated.
 
 Xtream Search uses broad and no-match query shapes:
 
@@ -326,10 +348,12 @@ startup, cold-load, group, and large-playlist times still mean the whole list
 is ready; an older build without the bar shows Live only once its list has
 loaded, so the same wait measures it alike.
 
-The TV run warns instead of failing on two known device deviations: a warm
-Search open that rebuilt an index the TV's small storage quota left unstored,
-and a Movies category rail that also lists the fixture's six empty categories,
-as an older build does.
+The TV run warns instead of failing on one known device deviation: a warm
+Search open that rebuilt an index the TV's small storage quota left unstored.
+
+The Movies All Categories rail lists every fixture category, the six empty
+ones included, since it is the catalog's complete index once some categories
+have no rail.
 
 The desktop XMLTV pipeline uses Playwright's immediate route fulfillment to
 isolate CPU and memory cost. The TV run starts temporary LAN HTTP servers for

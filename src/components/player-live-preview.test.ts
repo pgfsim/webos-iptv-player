@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock, type MockInstance } from 'vitest';
 import type { Channel, VodPlayback } from '../types';
 
 const { pipeline, tracks, osd, playlist, health } = vi.hoisted(() => ({
   pipeline: {
     load: vi.fn(), destroy: vi.fn(), setVideoElement: vi.fn(),
     currentLoadToken: vi.fn(() => 1), videoLabel: vi.fn(() => 'video'),
-    isLunaActive: vi.fn(() => false), isLunaPending: vi.fn(() => false), isProxyPending: vi.fn(() => false),
+    isLunaActive: vi.fn(() => false), isLunaPending: vi.fn(() => false), isSourcePending: vi.fn(() => false), isProxyPending: vi.fn(() => false),
     canEscalate: vi.fn(() => false),
     isLunaStarting: vi.fn(() => false), lunaClock: vi.fn(() => null), setLunaDisplay: vi.fn(), lunaStreamUrl: vi.fn(() => ''), escalate: vi.fn(() => false),
     notePlaying: vi.fn(), isProxied: vi.fn(() => false),
@@ -52,6 +52,7 @@ vi.mock('../services/storage-service', () => ({
     touchRecentlyWatchedLive: vi.fn(),
     getChannelCycleMode: vi.fn(() => 'global'),
     getLiveReconnectAttempts: vi.fn(() => 3),
+    getAspectRatio: vi.fn(() => 'auto'),
   },
 }));
 vi.mock('../services/media-probe', () => ({
@@ -79,15 +80,16 @@ const channels: Channel[] = [1, 2].map((index) => ({
 const catchup = { start: 1_000_000, end: 1_000_120, title: 'Program 1', description: '', icon: '' };
 const vod: VodPlayback = {
   url: 'http://host/movie', title: 'Movie 1', poster: '', accountId: 'a1',
-  itemId: 'm1', kind: 'movie', subtitles: [], resumeSecs: 0, onBack: () => {},
+  itemId: 'm1', kind: 'vod', subtitles: [], resumeSecs: 0, onBack: () => {},
 };
 
 let player: Player;
 let video: HTMLVideoElement;
 let container: HTMLElement;
-let onStateChanged: ReturnType<typeof vi.fn>;
-let canResume: ReturnType<typeof vi.fn>;
-let listenerRegistrations: ReturnType<typeof vi.spyOn<typeof document, 'addEventListener'>>;
+type PlayerArgs = ConstructorParameters<typeof Player>;
+let onStateChanged: Mock<NonNullable<PlayerArgs[5]>>;
+let canResume: Mock<NonNullable<PlayerArgs[6]>>;
+let listenerRegistrations: MockInstance<Document['addEventListener']>;
 
 function currentVideo(): HTMLVideoElement {
   return player.getVideoElement()!;
@@ -142,8 +144,8 @@ beforeEach(() => {
   });
   playlist.getByGroup.mockReturnValue(playlist.channels);
   vi.mocked(StorageService.getChannelCycleMode).mockReturnValue('global');
-  onStateChanged = vi.fn();
-  canResume = vi.fn(() => true);
+  onStateChanged = vi.fn<NonNullable<PlayerArgs[5]>>();
+  canResume = vi.fn<NonNullable<PlayerArgs[6]>>(() => true);
   player = new Player(container, vi.fn(), vi.fn(), () => true, vi.fn(), onStateChanged, canResume);
   listenerRegistrations = vi.spyOn(document, 'addEventListener');
   player.init(video);
@@ -251,6 +253,23 @@ describe('Player live preview', () => {
     expect(player.getCurrentIndex()).toBe(0);
     expect(pipeline.load).toHaveBeenCalledOnce();
     expect(pipeline.load).toHaveBeenCalledWith(replacement.url, replacement.extras, { headers: {} });
+  });
+
+  it('keeps playing a rebound channel whose URL carries the current time', () => {
+    const timed = { ...channels[0], url: `${channels[0].url}?now={lutc}` };
+    playlist.channels = [timed];
+    player.enterLivePreview();
+    player.play(0);
+    const replacement = { ...timed };
+    playlist.channels = [replacement];
+    pipeline.load.mockClear();
+    let clock = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => (clock += 1000));
+
+    player.syncCurrentIndex();
+
+    expect(player.getCurrentChannel()).toBe(replacement);
+    expect(pipeline.load).not.toHaveBeenCalled();
   });
 
   it('retunes a replacement channel whose stream options changed', () => {

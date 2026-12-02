@@ -5,6 +5,7 @@ import {
   type Page,
   routePlaylist,
   routeLiveManifest,
+  routeFakeAi,
   seedPlaylist,
   neuterVideo,
   measureRowTextFit,
@@ -12,6 +13,11 @@ import {
   SEARCH_M3U,
   pressStepsAndReadPlayer,
   seedPointer,
+  settled,
+  pinClock,
+  startClock,
+  runTimers,
+  holdClock,
 } from './helpers';
 
 // The player view: playback start, sidebar, action menu, OSD, and live DVR.
@@ -570,7 +576,7 @@ test('the right-edge player menu opens and lists its color actions', async ({ pa
 
   const menu = page.locator('#player-menu');
   await expect(menu).toBeVisible();
-  await expect(menu.locator('.menu-item')).toHaveCount(4);
+  await expect(menu.locator('.menu-item')).toHaveCount(5);
   await expect(menu).toContainText('Program Guide');
   await expect(menu).toContainText('Settings');
 
@@ -720,6 +726,7 @@ test('the channel panel lights the channel it slides out under', async ({ page }
   await routeLiveManifest(page);
   await neuterVideo(page);
   await seedPlaylist(page);
+  await startClock(page);
   await page.goto('/');
   await liveLoaded(page);
   await page.keyboard.press('Enter');
@@ -742,8 +749,9 @@ test('the channel panel lights the channel it slides out under', async ({ page }
   await expect(sidebar).toBeVisible();
   await expect(target).toHaveClass(/focused/);
   await expect(page.locator('.focused')).toHaveCount(1);
-  // Resting there neither opens the groups nor takes the ring away.
-  await page.waitForTimeout(1000);
+  // Resting there, twice the groups' 500 ms edge dwell, neither opens the
+  // groups nor takes the ring away.
+  await runTimers(page, 1000);
   await expect(sidebar).not.toHaveClass(/groups-expanded/);
   await expect(target).toHaveClass(/focused/);
 });
@@ -759,13 +767,14 @@ test('the channel panel keeps one ring while its search box has the caret', asyn
   await search.click();
   await expect(search).toBeFocused();
   // The box under the pointer that clicked it is lit.
-  await page.waitForTimeout(100);
   await expect(search).toHaveClass(/focused/);
   await expect(page.locator('.focused')).toHaveCount(1);
 
   // Another hovered row is only tracked: the box goes dark and nothing lights.
-  await moveOnto(page, sidebar.locator('.sidebar-ch-item').filter({ hasText: 'Alpha News' }));
-  await page.waitForTimeout(100);
+  const hovered = sidebar.locator('.sidebar-ch-item').filter({ hasText: 'Alpha News' });
+  await moveOnto(page, hovered);
+  // FocusRing marks the hover before the panel handles it.
+  await expect(hovered).toHaveAttribute('data-ring-hover', '');
   await expect(sidebar.locator('.sidebar-ch-item.focused')).toHaveCount(0);
   await expect(page.locator('.focused')).toHaveCount(0);
   // Down leaves the box for the first channel, not the hovered row.
@@ -827,6 +836,7 @@ test('the live subtitle sync adjuster keeps the channel panel shut at the screen
   }));
   await neuterVideo(page);
   await seedPlaylist(page);
+  await startClock(page);
   await page.goto('/');
   await liveLoaded(page);
   await page.keyboard.press('Enter');
@@ -845,11 +855,12 @@ test('the live subtitle sync adjuster keeps the channel panel shut at the screen
   const owner = page.locator('[data-ring-owner]');
   await expect(owner).toHaveAttribute('data-focus-scope', 'player.subtitle_offset');
 
+  // Time holds past the slide-in, so the panel can't open and close on its
+  // own before the read.
+  await holdClock(page);
   await page.mouse.move(400, 540);
   await page.mouse.move(10, 540);
-  // Past the slide-in, read once: a retrying check would also pass once the
-  // panel closes on its own.
-  await page.waitForTimeout(400);
+  await runTimers(page, 400);
   expect(await sidebar.isVisible()).toBe(false);
   await expect(owner).toHaveAttribute('data-focus-scope', 'player.subtitle_offset');
 });
@@ -936,9 +947,9 @@ test('keeps pseudo-localized player menu labels within the panel', async ({ page
 
   const menu = page.locator('#player-menu');
   await expect(menu).toBeVisible();
-  await expect(menu.locator('.menu-item')).toHaveCount(4);
+  await expect(menu.locator('.menu-item')).toHaveCount(5);
   await expect(menu.locator('.menu-item').first()).toContainText('[!!');
-  const menuWidth = await menu.evaluate(element => element.getBoundingClientRect().width);
+  const menuWidth = await settled(() => menu.evaluate(element => element.getBoundingClientRect().width));
   expect(menuWidth).toBeGreaterThan(340);
   expect(menuWidth).toBeLessThanOrEqual(440);
   const overflow = await menu.locator('.menu-header h2, .menu-subtitle, .menu-item')
@@ -1147,6 +1158,101 @@ async function playFirstChannel(page: Page, body: string): Promise<void> {
   await expect(page.locator('.osd-channel-number')).toHaveText('1');
 }
 
+test('the player menu sets the aspect ratio and each channel remembers its own', async ({ page }) => {
+  await playFirstChannel(page, SEARCH_M3U);
+  const video = page.locator('#video-player');
+  const fit = () => video.evaluate(element => getComputedStyle(element).objectFit);
+  await expect.poll(fit).toBe('contain');
+
+  await page.keyboard.press('ArrowRight');
+  const menu = page.locator('#player-menu');
+  await expect(menu).toHaveClass(/visible/);
+  const row = menu.locator('[data-menu-action="__aspect_open__"]');
+  await expect(row).toContainText('Aspect Ratio');
+  await expect(row.locator('.menu-item-value')).toHaveText('Auto');
+  // Four color rows, then Aspect Ratio.
+  for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowDown');
+  await expect(row).toHaveClass(/focused/);
+  await page.keyboard.press('Enter');
+  await expect(menu.locator('.menu-header h2')).toHaveText('Aspect Ratio');
+  await expect(menu.locator('[data-aspect-ratio="auto"]')).toHaveClass(/focused/);
+  for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowDown');
+  await expect(menu.locator('[data-aspect-ratio="zoom"]')).toHaveClass(/focused/);
+  await page.keyboard.press('Enter');
+
+  await expect(row.locator('.menu-item-value')).toHaveText('Zoom');
+  await expect.poll(fit).toBe('cover');
+  await pressRemoteBack(page);
+  await expect(menu).not.toHaveClass(/visible/);
+
+  await page.keyboard.press('2');
+  await expect(page.locator('.osd-channel-name')).toHaveText('Beta News');
+  await expect.poll(fit).toBe('contain');
+
+  await page.keyboard.press('1');
+  await expect(page.locator('.osd-channel-name')).toHaveText('Alpha News');
+  await expect.poll(fit).toBe('cover');
+});
+
+test('the player menu pins a video quality and reloads the channel with its bitrate range', async ({ page }) => {
+  // The webOS native path is the one that hands the range to the TV.
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'Web0S Chrome/53.0' });
+    document.addEventListener('error', (event) => {
+      if (event.isTrusted && event.target instanceof HTMLMediaElement) event.stopImmediatePropagation();
+    }, true);
+  });
+  await routePlaylist(page);
+  await routeLiveManifest(page);
+  await page.route('**/one.m3u8', (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/vnd.apple.mpegurl',
+    body: [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=854x480',
+      'http://host/v480.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720',
+      'http://host/v720.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080',
+      'http://host/v1080.m3u8',
+    ].join('\n'),
+  }));
+  await neuterVideo(page);
+  await seedPlaylist(page);
+  await page.goto('/');
+  await liveLoaded(page);
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#view-player')).toBeVisible();
+  const sourceType = () => page.locator('#video-player source').evaluate(
+    element => decodeURIComponent(element.getAttribute('type') ?? ''));
+  await expect.poll(sourceType).toBe('application/vnd.apple.mpegurl');
+
+  await page.keyboard.press('ArrowRight');
+  const menu = page.locator('#player-menu');
+  await expect(menu).toHaveClass(/visible/);
+  const row = menu.locator('[data-menu-action="__quality_open__"]');
+  await expect(row.locator('.menu-item-label')).toHaveText('Video Quality');
+  await expect(row.locator('.menu-item-value')).toHaveText('Auto');
+  for (let i = 0; i < 8 && !(await row.evaluate(element => element.classList.contains('focused'))); i++) {
+    await page.keyboard.press('ArrowDown');
+  }
+  await expect(row).toHaveClass(/focused/);
+  await page.keyboard.press('Enter');
+  await expect(menu.locator('.menu-header h2')).toHaveText('Video Quality');
+  await expect(menu.locator('.menu-item .menu-track-label')).toHaveText([
+    'Default · Auto', '1080p · 6 Mbps', '720p · 3 Mbps', '480p · 1.5 Mbps',
+  ]);
+  await expect(menu.locator('[data-key="quality:default"]')).toHaveClass(/focused/);
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await expect(menu.locator('[data-key="quality:3000000"]')).toHaveClass(/focused/);
+  await page.keyboard.press('Enter');
+
+  await expect(row.locator('.menu-item-value')).toHaveText('720p · 3 Mbps');
+  await expect.poll(sourceType).toBe('application/vnd.apple.mpegurl;mediaOption='
+    + '{"mediaTransportType":"HLS","option":{"adaptiveStreaming":{"bps":{"minimum":3000000,"maximum":3000000}}}}');
+});
+
 test('a number key tunes that channel directly from the player view', async ({ page }) => {
   await playFirstChannel(page, SEARCH_M3U);
 
@@ -1334,4 +1440,58 @@ test('the channel panel opened by pointer shows the far channel that is playing'
   // The ring follows the resting pointer, which sits over a row of this window.
   await expect(page.locator('.focused')).toHaveCount(1);
   await expect(sidebar.locator('.sidebar-ch-item.focused')).toHaveCount(1);
+});
+
+test('the info OSD puts its translate hint at the end of the title row, which truncates the title', async ({ page }) => {
+  await neuterVideo(page);
+  await routePlaylist(page, ['#EXTM3U', '#EXTINF:-1 tvg-id="ch1",Channel 1', 'http://host/a.m3u8'].join('\n'));
+  const title = `Program 1 ${'with a very long title '.repeat(6)}`.trim();
+  await page.route('**/epg.xml', route => route.fulfill({ status: 200, contentType: 'application/xml',
+    body: '<?xml version="1.0" encoding="UTF-8"?><tv><channel id="ch1"/>'
+      + `<programme channel="ch1" start="20240309120000 +0000" stop="20240309130000 +0000"><title>${title}</title><desc>Episode 1.</desc></programme>`
+      + '<programme channel="ch1" start="20240309130000 +0000" stop="20240309140000 +0000"><title>Program 2</title></programme></tv>' }));
+  await routeFakeAi(page, () => ({}));
+  // Program info comes back as tagged lines of plain text, which routeFakeAi would quote.
+  await page.route('http://ai.test/v1/chat/completions', route => route.request().method() === 'OPTIONS'
+    ? route.fallback()
+    : route.fulfill({ status: 200, headers: { 'access-control-allow-origin': '*' }, contentType: 'application/json',
+      body: JSON.stringify({ choices: [{ message: { content: '[T1] Programm 1\n[D1] Folge 1.' } }] }) }));
+  await pinClock(page, new Date('2024-03-09T12:10:00Z'));
+  await page.addInitScript(() => {
+    localStorage.setItem('iptv_playlists', JSON.stringify([{ id: 'p1', name: 'P', url: 'http://host/playlist.m3u' }]));
+    localStorage.setItem('iptv_manual_epg_sources', JSON.stringify([{ url: 'http://host/epg.xml', playlistIds: [] }]));
+    localStorage.setItem('iptv_locale', JSON.stringify('de'));
+    localStorage.setItem('iptv_text_size', JSON.stringify('150'));
+  });
+  await page.goto('/');
+  await liveLoaded(page);
+  await page.keyboard.press('Enter');
+  const row = page.locator('#player-osd .osd-programme-title');
+  const hint = row.locator('[data-osd-translate]');
+  await expect(hint).toHaveText('Sendungsinfos mit KI übersetzen');
+
+  const layout = () => row.evaluate((el) => {
+    const text = el.querySelector<HTMLElement>('.osd-programme-title-text')!;
+    const box = el.getBoundingClientRect();
+    const hintBox = el.querySelector('.osd-translate')!.getBoundingClientRect();
+    const textBox = text.getBoundingClientRect();
+    return {
+      hintAtEnd: Math.abs(box.right - hintBox.right) < 1,
+      // Centered on the title line, without making the row taller than the title.
+      hintOnRow: Math.abs((hintBox.top + hintBox.bottom) / 2 - (textBox.top + textBox.bottom) / 2) < 2
+        && Math.abs(box.height - textBox.height) < 1,
+      titleBeforeHint: textBox.right <= hintBox.left,
+      titleTruncated: text.scrollWidth > text.clientWidth && getComputedStyle(text).textOverflow === 'ellipsis',
+      rowFits: el.scrollWidth <= el.clientWidth,
+    };
+  });
+  const expected = { hintAtEnd: true, hintOnRow: true, titleBeforeHint: true, titleTruncated: true, rowFits: true };
+  expect(await layout()).toEqual(expected);
+
+  // Only the program airing now is translated: the Next line keeps its title.
+  await page.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 404, bubbles: true })));
+  await expect(row.locator('.osd-programme-title-text')).toHaveText('Programm 1');
+  await expect(hint).toHaveText('Original anzeigen');
+  await expect(page.locator('#player-osd .osd-next-title')).toContainText('Program 2');
+  expect({ ...await layout(), titleTruncated: true }).toEqual(expected);
 });

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, vi, type Mock } from 'vitest';
 
 const { state, playlistMock } = vi.hoisted(() => {
   const state = {
@@ -23,7 +23,7 @@ vi.mock('../utils/channel', async importOriginal => {
 
 import { ReminderService } from './reminder-service';
 import { StorageService } from './storage-service';
-import { channelKey, legacyChannelKey } from '../utils/channel';
+import { channelKey } from '../utils/channel';
 import { CONFIG } from '../config';
 import { setLocale } from '../i18n';
 import { ParentalControlService } from './parental-control';
@@ -56,6 +56,21 @@ describe('ReminderService store', () => {
     expect(ReminderService.has(keyA, 1000)).toBe(false);
   });
 
+  it('announces every change to the stored reminders', () => {
+    const listener = vi.fn();
+    const unsubscribe = ReminderService.onChange(listener);
+    const before = ReminderService.revision;
+    ReminderService.add(rem());
+    ReminderService.remove(keyA, 1000);
+    ReminderService.add(rem());
+    ReminderService.clearAll();
+    unsubscribe();
+    ReminderService.add(rem());
+
+    expect(listener).toHaveBeenCalledTimes(4);
+    expect(ReminderService.revision).toBe(before + 5);
+  });
+
   it('resolves a channelKey to its playlist index (-1 if gone)', () => {
     expect(ReminderService.resolveChannelIndex(keyA)).toBe(0);
     expect(ReminderService.resolveChannelIndex('nope')).toBe(-1);
@@ -72,29 +87,6 @@ describe('ReminderService store', () => {
 
     state.channels = many.slice(1) as never[];
     expect(ReminderService.resolveChannelIndex(target)).toBe(48);
-  });
-
-  it('resolves only unambiguous legacy channel keys', () => {
-    const legacy = legacyChannelKey(chan('http://host/a?id=1', 'A') as never);
-    state.channels = [chan('http://host/a?id=1', 'A')] as never[];
-    expect(ReminderService.resolveChannelIndex(legacy)).toBe(0);
-
-    state.channels = [...state.channels, chan('http://host/a?id=2', 'B')] as never[];
-    expect(ReminderService.resolveChannelIndex(legacy)).toBe(-1);
-  });
-
-  it('detects and removes the correct legacy reminder after query keys diverge', () => {
-    const first = chan('http://host/a?id=1', 'A');
-    const second = chan('http://host/a?id=2', 'B');
-    state.channels = [first, second] as never[];
-    const oldKey = legacyChannelKey(first as never);
-    ReminderService.add(rem({ channelKey: oldKey, channelName: 'A', startMs: 5000 }));
-
-    expect(ReminderService.has(channelKey(first as never), 5000)).toBe(true);
-    expect(ReminderService.has(channelKey(second as never), 5000)).toBe(false);
-
-    ReminderService.remove(channelKey(first as never), 5000);
-    expect(ReminderService.list()).toEqual([]);
   });
 
   it('dueNow returns only on-air, unanswered, resolvable reminders', () => {
@@ -200,15 +192,6 @@ describe('ReminderService store', () => {
     expect(ReminderService.list()).toHaveLength(0);
   });
 
-  it('backfills legacy reminder source ids before a source is disabled', () => {
-    state.channels = [chan('http://host/a', 'A', ['p1'])] as never[];
-    ReminderService.add(rem());
-
-    ReminderService.backfillSourceIds();
-
-    expect(ReminderService.list()[0].playlistIds).toEqual(['p1']);
-  });
-
   it('migrates reminder times when an EPG offset changes', () => {
     ReminderService.add(rem({
       startMs: 5_000_000,
@@ -276,11 +259,12 @@ describe('ReminderService store', () => {
 });
 
 describe('ReminderService scheduling', () => {
-  function mockLuna(): ReturnType<typeof vi.fn> & { failLast(): void } {
+  type LunaCall = (uri: string, options: { method: string; parameters: unknown }) => void;
+  function mockLuna(): Mock<LunaCall> & { failLast(): void } {
     const bridges: Array<{
       onservicecallback: ((message: string) => void) | null;
     }> = [];
-    const request = vi.fn() as ReturnType<typeof vi.fn> & { failLast(): void };
+    const request = Object.assign(vi.fn<LunaCall>(), { failLast: () => {} });
     class FakePalmServiceBridge {
       onservicecallback: ((message: string) => void) | null = null;
 
@@ -409,6 +393,31 @@ describe('ReminderService scheduling', () => {
       'event=reminder.cancel.failed',
       'reason=request_failed',
     );
+  });
+
+  it('updates the schedule even when a change listener throws', () => {
+    const request = mockLuna();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const later = vi.fn();
+    const unsubscribe = ReminderService.onChange(() => { throw new Error('boom'); });
+    const unsubscribeLater = ReminderService.onChange(later);
+    try {
+      ReminderService.add(rem({ startMs: 5000 }));
+      expect(request).toHaveBeenCalledTimes(1);
+      ReminderService.remove(keyA, 5000);
+      expect(request).toHaveBeenCalledWith('luna://com.webos.service.activitymanager',
+        expect.objectContaining({ method: 'cancel', parameters: { activityName: `iptvReminder-${keyA}-5000` } }));
+      expect(later).toHaveBeenCalledTimes(2);
+      expect(warn).toHaveBeenCalledWith(
+        '[Reminder]',
+        'Reminder listener failed',
+        'event=reminder.listener.failed',
+      );
+    } finally {
+      unsubscribe();
+      unsubscribeLater();
+    }
   });
 
   it('clears all reminders and cancels every activity', () => {

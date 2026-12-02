@@ -18,16 +18,18 @@ import {
   type XtreamCredentials,
   type XtreamLiveOutput,
 } from '../utils/xtream-url';
+import { catchupYieldsToArchive, clearDerivedCatchup } from '../utils/catchup-url';
 import {
   channelKey,
   channelExactStreamIdentity,
   channelExactStreamKey,
   channelStreamIdentity,
   channelStreamKey,
-  legacyChannelKey,
 } from '../utils/channel';
 import { createXtreamLiveStreamIdResolver } from '../utils/xtream-live-match';
+import type { SearchScript } from '../utils/transliterate';
 import {
+  preparedHaveScript,
   prepareSearchItem,
   rankPreparedTopK,
   type PreparedSearchItem,
@@ -189,8 +191,6 @@ class PlaylistServiceImpl {
   private derivedGroupsSize = -1;
   // Channels sharing a key (one URL with other headers or DRM), in order.
   private channelsByKey: Map<string, Channel[]> | null = null;
-  // Built on the first key miss; most boots never need it.
-  private channelByLegacyKey: Map<string, Channel | null> | null = null;
   private channelSearchIndex: PreparedSearchItem<Channel>[] = [];
   private channelSearchByPlaylist = new Map<string, PreparedSearchItem<Channel>[]>();
   private indexedChannels: Channel[] | null = null;
@@ -327,7 +327,6 @@ class PlaylistServiceImpl {
     this.groupsByPlaylist = new Map();
     this.groupKeyByDisplay = new Map();
     this.channelsByKey = null;
-    this.channelByLegacyKey = null;
     this.channelSearchIndex = [];
     this.channelSearchByPlaylist = new Map();
     this.indexedChannels = null;
@@ -461,7 +460,6 @@ class PlaylistServiceImpl {
     log.info('Cache hit:', this.allChannels.length, 'channels,', this.epgSources.length, 'epg sources');
     if (!adopted) this.applyCustomization();
     this.buildPlaylistTabs();
-    StorageService.migrateFavoriteKeys(this.channels);
     this.logLoadCompleted('cache', enabledIds.size, 0);
     return this.channels;
   }
@@ -897,7 +895,6 @@ class PlaylistServiceImpl {
     }
     if (!adopted) this.applyCustomization();
     this.buildPlaylistTabs();
-    StorageService.migrateFavoriteKeys(this.channels);
     log.info('Refresh complete:', allChannels.length, 'total channels,', epgSources.length, 'epg sources');
     this.logLoadCompleted('network', playlists.length, failedPlaylists);
     done();
@@ -940,14 +937,26 @@ class PlaylistServiceImpl {
     const archived = new Map(streams
       .filter(stream => stream.archive)
       .map(stream => [stream.streamId, stream]));
-    if (!archived.size) return 0;
-
-    const clock = await client.getServerClock();
+    // Nothing to stamp, and nothing that yields to the archive to take back.
+    if (!archived.size && !channels.some(catchupYieldsToArchive)) return 0;
     const knownIds = new Set(streams.map(stream => stream.streamId));
     const resolveLiveStreamId = createXtreamLiveStreamIdResolver(
       streams,
       credentials.baseUrl,
     );
+    if (!archived.size) {
+      let cleared = 0;
+      for (const channel of channels) {
+        if (catchupYieldsToArchive(channel) && knownIds.has(resolveLiveStreamId(channel.url))) {
+          clearDerivedCatchup(channel);
+          cleared++;
+        }
+      }
+      // A change makes the caller write these channels, not the worker's copy.
+      return cleared;
+    }
+
+    const clock = await client.getServerClock();
     let enabled = 0;
     let unmatched = 0;
     let changed = 0;
@@ -958,12 +967,18 @@ class PlaylistServiceImpl {
       const stream = archived.get(streamId);
       if (!stream) {
         if (!streamId) unmatched++;
+        else if (catchupYieldsToArchive(channel) && knownIds.has(streamId)) {
+          clearDerivedCatchup(channel);
+          changed++;
+        }
         continue;
       }
       changed++;
       channel.catchupStreamId = streamId;
       channel.catchupAccountId = accountId;
-      if (!channel.catchupSource) {
+      if (!channel.catchupSource || catchupYieldsToArchive(channel)) {
+        delete channel.catchupDerived;
+        delete channel.catchupInherited;
         channel.catchup = 'xtream';
         channel.catchupSource = xtreamCatchupSource(credentials, streamId, output);
         channel.catchupDays = stream.archiveDurationDays;
@@ -1041,7 +1056,6 @@ class PlaylistServiceImpl {
         this.appendIndexed(this.channelsByKey, channelKey(this.channels[i]), this.channels[i]);
       }
     }
-    this.channelByLegacyKey = null;
     this.indexDerived(from);
     this.publishDerivedIndexes();
     return true;
@@ -1169,7 +1183,6 @@ class PlaylistServiceImpl {
     this.derivedSole = undefined;
     this.derivedGroupsSize = -1;
     this.channelsByKey = null;
-    this.channelByLegacyKey = null;
     this.channelSearchIndex = [];
     this.channelSearchByPlaylist = new Map();
     this.searchIndexedChannels = null;
@@ -1272,21 +1285,6 @@ class PlaylistServiceImpl {
     return index;
   }
 
-  private legacyKeyIndex(): Map<string, Channel | null> {
-    if (this.channelByLegacyKey) return this.channelByLegacyKey;
-    const index = new Map<string, Channel | null>();
-    for (const ch of this.channels) {
-      // A legacy key is ambiguous only across different streams, not across
-      // entries that share one channelKey.
-      const legacyKey = legacyChannelKey(ch);
-      const legacy = index.get(legacyKey);
-      if (legacy === undefined) index.set(legacyKey, ch);
-      else if (legacy && channelKey(legacy) !== channelKey(ch)) index.set(legacyKey, null);
-    }
-    this.channelByLegacyKey = index;
-    return index;
-  }
-
   private appendIndexed<T>(map: Map<string, T[]>, key: string, channel: T): void {
     const existing = map.get(key);
     if (existing) existing.push(channel);
@@ -1373,17 +1371,26 @@ class PlaylistServiceImpl {
       : this.channelsByGroup.get(sourceGroup)?.length ?? 0;
   }
 
+  /** Whether the searched channel fields use a script, as the search worker checks them. */
+  localSearchHasScript(script: SearchScript): boolean {
+    this.ensureLocalSearchIndexes();
+    return preparedHaveScript(this.channelSearchIndex, script);
+  }
+
   searchLocalRanked(
     query: string,
     limit: number,
     playlist?: string,
+    fuzzyFill?: number,
+    multilingual = false,
+    strict = false,
   ): RankedSearchResult<Channel> {
-    if (!query.trim()) return { items: [], hasMore: false };
+    if (!query.trim()) return { items: [] };
     this.ensureLocalSearchIndexes();
     const index = playlist
       ? this.channelSearchByPlaylist.get(playlist) ?? []
       : this.channelSearchIndex;
-    return rankPreparedTopK(index, query, limit);
+    return rankPreparedTopK(index, query, limit, fuzzyFill, multilingual, strict);
   }
 
   getPlaylistIdsForGroup(group: ChannelGroupId): string[] {
@@ -1414,6 +1421,16 @@ class PlaylistServiceImpl {
     return this.indexMap.get(channel) ?? -1;
   }
 
+  /** The indexes of every channel carrying this per-stream key. */
+  indicesOfKey(key: string): number[] {
+    const indices: number[] = [];
+    for (const channel of this.keyIndex().get(key) ?? []) {
+      const index = this.indexOf(channel);
+      if (index >= 0) indices.push(index);
+    }
+    return indices;
+  }
+
   /** `exactStream` (a channelExactStreamIdentity) picks the entry among
    *  copies that differ only by a token, such as one channel on two accounts;
    *  `stream` (a channelStreamIdentity) picks the entry among channels
@@ -1434,8 +1451,7 @@ class PlaylistServiceImpl {
       ? same.filter(channel => channelExactStreamIdentity(channel) === exactStream)
       : [];
     const pick = (list: Channel[]) => (prefer && list.find(prefer)) || list[0];
-    const channel = pick(exact) ?? pick(same) ?? pick(shared)
-      ?? this.legacyKeyIndex().get(key);
+    const channel = pick(exact) ?? pick(same) ?? pick(shared);
     if (!channel) return null;
     const channelIndex = this.indexOf(channel);
     return channelIndex < 0 ? null : { channel, channelIndex };
@@ -1468,46 +1484,32 @@ class PlaylistServiceImpl {
   /** The saved stream (a channelStreamKey) picks its entry among channels
    *  sharing the key, and the saved exact stream (a channelExactStreamKey),
    *  else the saved index, picks among copies that differ only by a token;
-   *  without a stream the first entry plays. A legacy key shared by
-   *  different streams stays ambiguous. */
+   *  without a stream the first entry plays. */
   resolveLastChannelIndex(last: LastChannel | null): number {
-    const legacyIndex = last ? last.index : 0;
+    const savedIndex = last ? last.index : 0;
     const stableKey = last?.key ?? '';
     const streamKey = last?.stream ?? '';
     const exactKey = last?.exact ?? '';
-    if (!stableKey) return legacyIndex;
+    if (!stableKey) return savedIndex;
     const matches = (channel: Channel | undefined) => !!channel
       && channelKey(channel) === stableKey
       && (!streamKey || channelStreamKey(channel) === streamKey);
     let first = -1;
     let stream = -1;
-    let legacy = -1;
-    let legacyKey = '';
-    let legacyAmbiguous = false;
     for (let i = 0; i < this.channels.length; i++) {
       const channel = this.channels[i];
-      const key = channelKey(channel);
-      if (key === stableKey) {
-        if (matches(channel)) {
-          if (exactKey && channelExactStreamKey(channel) === exactKey) return i;
-          if (stream < 0) stream = i;
-        }
-        if (first < 0) first = i;
-      } else if (legacyChannelKey(channel) === stableKey) {
-        if (legacy < 0) {
-          legacy = i;
-          legacyKey = key;
-        } else if (key !== legacyKey) {
-          legacyAmbiguous = true;
-        }
+      if (channelKey(channel) !== stableKey) continue;
+      if (matches(channel)) {
+        if (exactKey && channelExactStreamKey(channel) === exactKey) return i;
+        if (stream < 0) stream = i;
       }
+      if (first < 0) first = i;
     }
     if (stream >= 0) {
       // Token rotated on every copy: the saved index still tells them apart.
-      return streamKey && matches(this.channels[legacyIndex]) ? legacyIndex : stream;
+      return streamKey && matches(this.channels[savedIndex]) ? savedIndex : stream;
     }
-    if (first >= 0) return first;
-    return legacyAmbiguous ? -1 : legacy;
+    return first;
   }
 }
 

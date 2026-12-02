@@ -1,15 +1,17 @@
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { gzipSync, strToU8 } from 'fflate';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { LegacyAbortController } from '../test/legacy-fetch';
+import { faultFetch } from '../test/fault-fetch';
 import { fetchAndParseXMLTVInWorker } from './xmltv-loader';
 import { writeHeldValue } from '../workers/held-values';
 import {
   isPackedEpg,
-  PACKED_EPG_FORMAT,
   unpackEpg,
   type PackedEpg,
 } from '../services/epg-cache-codec';
+import { PACKED_EPG_FORMAT } from '../services/idb-schema';
 import type { XMLTVWorkerChunk, XMLTVWorkerRequest, XMLTVWorkerResponse } from '../workers/tasks';
 import type { ParsedEpg } from '../types';
 
@@ -28,7 +30,9 @@ function responseInChunks(bytes: Uint8Array, chunkSize: number): Response {
 }
 
 function packedFrom(chunks: XMLTVWorkerChunk[]): PackedEpg {
-  const packed: PackedEpg = { format: PACKED_EPG_FORMAT, meta: {}, channels: [], programmes: [] };
+  const packed: Required<PackedEpg> = {
+    format: PACKED_EPG_FORMAT, meta: {}, channels: [], programmes: [], catchupIds: [],
+  };
   for (const chunk of chunks) {
     if (chunk.kind === 'guide') packed[chunk.part].push(...chunk.blocks);
   }
@@ -67,6 +71,20 @@ describe('fetchAndParseXMLTV', () => {
 
     expect(guide.channels.ch1.name).toBe('Alpha é');
     expect(guide.programmes.ch1[0].title).toBe('Bravo é');
+  });
+
+  it('carries program catch-up ids to the page', async () => {
+    const xml = `<tv><programme channel="ch1" start="${start}" stop="${stop}" catchup-id="p1">`
+      + '<title>Bravo</title></programme></tv>';
+    vi.stubGlobal('fetch', vi.fn(async () => responseInChunks(strToU8(xml), 64)));
+
+    const { guide } = await load({
+      url: 'http://host/a',
+      timeout: 1000,
+      options: { nowMs: new Date('2026-08-14T19:30:00Z').getTime() },
+    });
+
+    expect(guide.programmes.ch1[0].catchupId).toBe('p1');
   });
 
   it('incrementally decompresses a gzip response', async () => {
@@ -228,7 +246,7 @@ describe('fetchAndParseXMLTV', () => {
       let value: unknown;
       await writeHeldValue(
         { token, timeoutMs: 1000, field: 'data', writes: [{ store: 's', value: { key: 'k' } }] },
-        async writes => { value = writes[0].value.data; },
+        async writes => { value = writes[0].value?.data; },
       );
       // The worker caches the guide packed, which the page reads back sliced.
       expect(isPackedEpg(value)).toBe(true);
@@ -297,6 +315,59 @@ describe('fetchAndParseXMLTV', () => {
     });
 
     expect(guide.channels.ch1.name).toBe('Alpha');
+  });
+
+  it('times out a body that stalls after its headers on webOS 4', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.stubGlobal('AbortController', LegacyAbortController);
+    vi.stubGlobal('fetch', faultFetch(() => ({ body: '<?xml version="1.0"?><tv><channel id="a"></channel></tv>', stallAfterBytes: 41 })));
+
+    const loading = fetchAndParseXMLTVInWorker({ url: 'http://host/a', timeout: 1000, options: {} }, () => undefined);
+    const assertion = expect(loading).rejects.toMatchObject({ details: { stage: 'read', reason: 'timeout' } });
+    await vi.advanceTimersByTimeAsync(1000);
+    await assertion;
+  });
+
+  it('times out a guide server that never answers', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.stubGlobal('fetch', faultFetch(() => ({ hang: true })));
+
+    const loading = fetchAndParseXMLTVInWorker({ url: 'http://host/a', timeout: 1000, options: {} }, () => undefined);
+    const assertion = expect(loading).rejects.toMatchObject({ details: { stage: 'fetch', reason: 'timeout' } });
+    await vi.advanceTimersByTimeAsync(1000);
+    await assertion;
+  });
+
+  it('fails a guide whose connection is cut partway through', async () => {
+    vi.stubGlobal('fetch', faultFetch(() => ({
+      body: '<?xml version="1.0"?><tv><channel id="a"><display-name>A</display-name></channel></tv>',
+      resetAfterBytes: 30,
+    })));
+
+    await expect(fetchAndParseXMLTVInWorker({ url: 'http://host/a', timeout: 30000, options: {} }, () => undefined))
+      .rejects.toMatchObject({ details: { stage: 'read', reason: 'exception', inputBytes: 30 } });
+  });
+
+  it('fails an unreachable guide host before reading anything', async () => {
+    vi.stubGlobal('fetch', faultFetch(() => ({ networkError: true })));
+
+    await expect(fetchAndParseXMLTVInWorker({ url: 'http://host/a', timeout: 30000, options: {} }, () => undefined))
+      .rejects.toMatchObject({ details: { stage: 'fetch', reason: 'exception', inputBytes: 0 } });
+  });
+
+  it('holds no cache copy of a guide that ends before its closing tag', async () => {
+    const programme = (h: number) => `<programme channel="a" start="${String(20240601000000 + h * 10000)} +0000" `
+      + `stop="${String(20240601000000 + (h + 1) * 10000)} +0000"><title>T</title></programme>`;
+    vi.stubGlobal('fetch', faultFetch(() => ({ body: `<?xml version="1.0"?><tv><channel id="a"/>${programme(11)}` })));
+
+    const result = await fetchAndParseXMLTVInWorker({
+      url: 'http://host/a', timeout: 30000, options: { nowMs: Date.UTC(2024, 5, 1, 12) }, holdForCache: true,
+    }, () => undefined);
+
+    expect(result.stats).toMatchObject({ incomplete: true, programmesKept: 1 });
+    expect(result.held).toBeUndefined();
   });
 
   it('logs a structured failure without committing a partial result', async () => {

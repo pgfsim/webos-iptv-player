@@ -7,10 +7,9 @@ const { storageMock, cacheMock, fetchTextMock, heldReleaseMock } = vi.hoisted(()
   storageMock: {
     getPlaylists: vi.fn(),
     getFavorites: vi.fn(() => [] as string[]),
-    migrateFavoriteKeys: vi.fn(),
     getShowHiddenChannels: vi.fn(() => false),
     getHideArabic: vi.fn(() => false),
-    getChannelCustomization: vi.fn(() => null),
+    getChannelCustomization: vi.fn((): ChannelCustomization | null => null),
     getPlaylistRefreshIntervalMs: vi.fn(() => 6 * 60 * 60 * 1000),
     setChannelCustomization: vi.fn(),
     clearChannelCustomization: vi.fn(),
@@ -157,7 +156,6 @@ import {
   channelKey,
   channelStreamIdentity,
   channelStreamKey,
-  legacyChannelKey,
 } from '../utils/channel';
 import { ChannelCustomizationService } from './channel-customization';
 import { heldRecord } from './held-records';
@@ -301,7 +299,7 @@ describe('PlaylistService.refresh', () => {
   });
 
   it('reports cumulative channel-loading progress across sources', async () => {
-    const progress: Parameters<typeof PlaylistService.refresh>[0] extends
+    const progress: NonNullable<Parameters<typeof PlaylistService.refresh>[0]> extends
       ((value: infer Value) => void) ? Value[] : never = [];
 
     await PlaylistService.refresh(value => progress.push(value));
@@ -1030,6 +1028,96 @@ http://host/series/u1/p1/301.mkv`);
     expect(heldReleaseMock).not.toHaveBeenCalled();
   });
 
+  it('lets the Xtream archive decide catch-up implied only by archive days', async () => {
+    archivedFeed();
+    const stream = (streamId: string, archive: boolean) => ({
+      streamId, name: streamId, icon: '', epgChannelId: '', categoryId: 'c1', categoryIds: ['c1'],
+      directSource: '', archive, archiveDurationDays: archive ? 4 : 0,
+    });
+    const derived = (streamId: string): Channel => ({
+      id: streamId, name: streamId, logo: '', group: '', extras: null, playlistIds: [],
+      url: `http://host/live/u1/p1/${streamId}.ts`,
+      catchup: 'xtream',
+      catchupSource: `http://host/timeshift/u1/p1/{duration}/{start}/${streamId}.ts`,
+      catchupDays: 3,
+      catchupStreamId: streamId,
+      catchupDerived: true,
+    });
+    const channels = [derived('101'), derived('102')];
+    const apply = (PlaylistService as unknown as {
+      applyXtreamCatchup(...args: unknown[]): Promise<number>;
+    }).applyXtreamCatchup.bind(PlaylistService);
+    const credentials = { baseUrl: 'http://host', username: 'u1', password: 'p1' };
+
+    await apply(channels, credentials, 'a1', 'm3u8', [stream('101', true), stream('102', false)]);
+
+    expect(channels[0]).toMatchObject({
+      catchup: 'xtream',
+      catchupSource: 'http://host/timeshift/u1/p1/{duration}/{start}/101.m3u8',
+      catchupDays: 4,
+      catchupAccountId: 'a1',
+    });
+    expect(channels[1]).toMatchObject({ catchup: '', catchupSource: '', catchupDays: 0 });
+
+    const lone = [derived('102')];
+    // Changed, so the page writes these channels rather than the worker's copy.
+    expect(await apply(lone, credentials, 'a1', 'm3u8', [stream('102', false)])).toBe(1);
+    expect(lone[0]).toMatchObject({ catchup: '', catchupSource: '' });
+  });
+
+  it('lets the Xtream archive replace catch-up a channel took from the playlist header', async () => {
+    archivedFeed();
+    const stream = (streamId: string, archive: boolean) => ({
+      streamId, name: streamId, icon: '', epgChannelId: '', categoryId: 'c1', categoryIds: ['c1'],
+      directSource: '', archive, archiveDurationDays: archive ? 4 : 0,
+    });
+    const channel = (streamId: string, inherited: boolean): Channel => ({
+      id: streamId, name: streamId, logo: '', group: '', extras: null, playlistIds: [],
+      url: `http://host/live/u1/p1/${streamId}.ts`,
+      catchup: 'append',
+      catchupSource: '?utc={utc}',
+      catchupDays: 3,
+      ...(inherited ? { catchupInherited: true } : {}),
+    });
+    const channels = [channel('101', true), channel('102', true), channel('103', false)];
+    const apply = (PlaylistService as unknown as {
+      applyXtreamCatchup(...args: unknown[]): Promise<number>;
+    }).applyXtreamCatchup.bind(PlaylistService);
+
+    await apply(channels, { baseUrl: 'http://host', username: 'u1', password: 'p1' }, 'a1', 'm3u8',
+      [stream('101', true), stream('102', false), stream('103', false)]);
+
+    expect(channels[0]).toMatchObject({ catchup: 'xtream', catchupDays: 4, catchupAccountId: 'a1' });
+    expect(channels[0].catchupInherited).toBeUndefined();
+    expect(channels[1]).toMatchObject({ catchup: '', catchupSource: '', catchupDays: 0 });
+    // The channel's own attribute stays.
+    expect(channels[2]).toMatchObject({ catchup: 'append', catchupSource: '?utc={utc}', catchupDays: 3 });
+  });
+
+  it('does not look at each channel when an account has no archive and nothing to take back', async () => {
+    archivedFeed();
+    let urlReads = 0;
+    const plain = Array.from({ length: 50 }, (_, i): Channel => {
+      const ch = {
+        id: `c${String(i)}`, name: `C${String(i)}`, logo: '', group: '', extras: null, playlistIds: [],
+        catchup: '', catchupSource: '', catchupDays: 0,
+      } as unknown as Channel;
+      Object.defineProperty(ch, 'url', { get: () => { urlReads++; return `http://host/live/u1/p1/${String(i)}.ts`; } });
+      return ch;
+    });
+    const apply = (PlaylistService as unknown as {
+      applyXtreamCatchup(...args: unknown[]): Promise<number>;
+    }).applyXtreamCatchup.bind(PlaylistService);
+    const stream = {
+      streamId: '1', name: '1', icon: '', epgChannelId: '', categoryId: 'c1', categoryIds: ['c1'],
+      directSource: '', archive: false, archiveDurationDays: 0,
+    };
+
+    expect(await apply(plain, { baseUrl: 'http://host', username: 'u1', password: 'p1' }, 'a1', 'ts', [stream]))
+      .toBe(0);
+    expect(urlReads).toBe(0);
+  });
+
   it('lets the worker drop its channels once catch-up matching fails', async () => {
     fetchTextMock.mockImplementation((url: string) => {
       if (url.includes('action=get_live_streams')) return Promise.reject(new Error('down'));
@@ -1078,7 +1166,6 @@ http://host/series/u1/p1/301.mkv`);
       catchupTimeZone: 'Etc/GMT-2',
       catchupTimeOffsetMinutes: 120,
     });
-    expect(channels[0].catchupSources).toBeUndefined();
     expect(channels[1].catchupSource).toBe('');
   });
 
@@ -1919,14 +2006,6 @@ describe('PlaylistService.resolveChannelKey', () => {
       inG1, 'gone')?.channel).toBe(copyA);
   });
 
-  it('resolves a legacy key that only channels sharing one key carry', () => {
-    const first = channel({ url: 'http://host/b?id=1' });
-    const second = channel({ url: 'http://host/b?id=1', httpHeaders: { Referer: 'http://host/r' } });
-    PlaylistService.channels = [first, second];
-    expect(legacyChannelKey(first)).not.toBe(channelKey(first));
-
-    expect(PlaylistService.resolveChannelKey(legacyChannelKey(first))?.channel).toBe(first);
-  });
 });
 
 function localSearchResults(query: string, playlist?: string): Channel[] {
@@ -1949,6 +2028,12 @@ describe('PlaylistService.searchLocalRanked', () => {
   it('matches channel names case-insensitively, spanning all groups/playlists', () => {
     expect(localSearchResults('A').map(c => c.name)).toEqual(['Alpha', 'Bravo', 'Charlie']);
     expect(localSearchResults('char').map(c => c.name)).toEqual(['Charlie']);
+  });
+
+  it('finds a script in any searched field, also after the list grows in place', () => {
+    expect(PlaylistService.localSearchHasScript('cyrillic')).toBe(false);
+    PlaylistService.channels.push(channel({ name: 'Delta', group: 'Шорка', playlistIds: ['P1'] }));
+    expect(PlaylistService.localSearchHasScript('cyrillic')).toBe(true);
   });
 
   it('builds the local fallback index only when search is used', () => {
@@ -2193,17 +2278,6 @@ describe('PlaylistService customization', () => {
     expect(PlaylistService.resolveLastChannelIndex({ index: 1, key, stream, exact: 'gone' })).toBe(1);
     expect(PlaylistService.resolveLastChannelIndex({ index: 1, key, stream })).toBe(1);
     expect(PlaylistService.resolveLastChannelIndex({ index: 5, key, stream, exact: 'gone' })).toBe(0);
-  });
-
-  it('does not use an ambiguous legacy autoplay key', () => {
-    PlaylistService.channels = [
-      channel({ url: 'http://host/stream?id=1' }),
-      channel({ url: 'http://host/stream?id=2' }),
-    ];
-
-    expect(PlaylistService.resolveLastChannelIndex({
-      index: 0, key: legacyChannelKey(PlaylistService.channels[1]),
-    })).toBe(-1);
   });
 
   it('keeps empty custom groups in global navigation only', async () => {

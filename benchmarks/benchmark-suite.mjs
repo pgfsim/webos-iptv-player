@@ -10,7 +10,6 @@ import { formatUrlHost, resolveLocalAddress } from './benchmark-shared.mjs';
 // functions must stay self-contained and must not close over Node APIs.
 
 export async function installBenchmarkFixture(options) {
-    const directStorage = options.directStorage === true;
     const openDb = () => new Promise((resolve, reject) => {
       const request = indexedDB.open('iptv');
       request.onupgradeneeded = () => {
@@ -44,7 +43,6 @@ export async function installBenchmarkFixture(options) {
       value,
       expiresAt = Date.now() + 6 * 60 * 60 * 1000,
     ) => {
-      if (!directStorage) return value;
       const timestamp = typeof value.timestamp === 'number' ? value.timestamp : Date.now();
       const record = {
         ...value,
@@ -81,11 +79,15 @@ export async function installBenchmarkFixture(options) {
       if (key !== null) backup[key] = localStorage.getItem(key);
     }
     let playlistCache = null;
+    let playlistChunks = null;
     if (db.objectStoreNames.contains('playlist-cache')) {
       const playlistTx = db.transaction('playlist-cache', 'readonly');
-      playlistCache = await requestValue(
-        playlistTx.objectStore('playlist-cache').get('combined-v4'),
-      ) || null;
+      const playlistStore = playlistTx.objectStore('playlist-cache');
+      [playlistCache, playlistChunks] = await Promise.all([
+        requestValue(playlistStore.get('combined-v5')),
+        requestValue(playlistStore.getAll(IDBKeyRange.bound('combined-v5#', 'combined-v5#\uffff'))),
+      ]);
+      playlistCache = playlistCache || null;
     }
     let cacheMeta = null;
     if (db.objectStoreNames.contains('cache-meta')) {
@@ -122,6 +124,7 @@ export async function installBenchmarkFixture(options) {
       data: {
         localStorage: backup,
         playlistCache,
+        playlistChunks,
         cacheMeta,
         recentlyWatched,
         playbackProgress,
@@ -164,10 +167,8 @@ export async function installBenchmarkFixture(options) {
 
     let firstUrl = 'http://host/0';
     try {
-      const cached = JSON.parse(backup.iptv_cached_playlist || 'null');
-      firstUrl = cached && cached.channels && cached.channels[0]
-        ? cached.channels[0].url || firstUrl
-        : firstUrl;
+      const first = playlistChunks && playlistChunks[0] && playlistChunks[0].channels[0];
+      firstUrl = (first && first.url) || firstUrl;
     } catch {
       // Keep the synthetic fallback.
     }
@@ -241,16 +242,6 @@ export async function installBenchmarkFixture(options) {
         playlistIds: [options.accountId],
         kind: 'm3u',
     }];
-    if (!directStorage) {
-      localStorage.setItem('iptv_cached_playlist', JSON.stringify({
-        version: 2,
-        channels,
-        epgSources,
-        timestamp: Date.now(),
-      }));
-      localStorage.setItem('iptv_recently_watched_live', JSON.stringify(recentLive));
-      localStorage.setItem('iptv_catchup_progress', JSON.stringify(catchupProgress));
-    }
 
     const day = new Date();
     day.setHours(0, 0, 0, 0);
@@ -317,17 +308,12 @@ export async function installBenchmarkFixture(options) {
     const fixtureStores = [
       'epg-cache',
       'catalog-cache',
+      'playlist-cache',
+      'playback-progress',
+      'recently-watched',
     ];
-    if (directStorage) {
-      fixtureStores.push(
-        'playlist-cache',
-        'playback-progress',
-        'recently-watched',
-        'user-meta',
-      );
-    }
     const fixtureTx = db.transaction(fixtureStores, 'readwrite');
-    // The app's packed guide format (`epg-packed-1`), as it writes the cache
+    // The app's packed guide format (`epg-packed-v2`), as it writes the cache
     // itself; a plain object guide would time a legacy read instead.
     const packBlocks = (entries, perBlock, weight) => {
       const blocks = [];
@@ -363,7 +349,7 @@ export async function installBenchmarkFixture(options) {
       url: options.epgUrl,
       timestamp: Date.now(),
       data: {
-        format: 'epg-packed-1',
+        format: 'epg-packed-v2',
         meta: { tzOffsetMinutes: null },
         channels: packBlocks(
           Object.keys(epgChannels).map((id) => [id, epgChannels[id].name, epgChannels[id].icon, null]),
@@ -377,22 +363,35 @@ export async function installBenchmarkFixture(options) {
         ),
       },
     }));
-    if (directStorage) {
-      fixtureTx.objectStore('playlist-cache').put(cacheRecord(
-        'playlist-cache',
-        'playlist',
-        {
-        key: 'combined-v4',
+    // The app's chunked playlist format: a head that counts the channels and
+    // chunk records of them (src/services/playlist-chunks.ts).
+    const playlistRecord = cacheRecord('playlist-cache', 'playlist', {
+      key: 'combined-v5',
+      timestamp: Date.now(),
+      data: {
+        sourceSignature: (sourceHash >>> 0).toString(16),
+        channels,
+        epgSources,
         timestamp: Date.now(),
-        data: {
-          sourceSignature: (sourceHash >>> 0).toString(16),
-          channels,
-          epgSources,
-          timestamp: Date.now(),
-        },
-        },
-      ));
+      },
+    });
+    const playlistStore = fixtureTx.objectStore('playlist-cache');
+    playlistStore.delete(IDBKeyRange.bound('combined-v5#', 'combined-v5#\uffff'));
+    let chunkCount = 0;
+    for (let start = 0; start < channels.length; chunkCount++) {
+      const end = start + (chunkCount ? 8000 : 2000);
+      playlistStore.put({
+        key: `combined-v5#${String(1000000 + chunkCount).slice(1)}`,
+        timestamp: playlistRecord.timestamp,
+        channels: channels.slice(start, end),
+      });
+      start = end;
     }
+    const { channels: _channels, ...playlistHead } = playlistRecord.data;
+    playlistStore.put({
+      ...playlistRecord,
+      data: { ...playlistHead, chunkCount, channelCount: channels.length },
+    });
     const catalog = fixtureTx.objectStore('catalog-cache');
     const put = (suffix, data) => catalog.put(cacheRecord('catalog-cache', 'catalog', {
       key: `${options.accountId}|${suffix}`,
@@ -400,91 +399,71 @@ export async function installBenchmarkFixture(options) {
       data,
     }));
     put('vod_categories', categories);
-    put('vod_streams-v2|13', movies);
+    put('vod_streams-v3|13', movies);
     put('vod_all', movies);
     put('series_categories', categories);
-    put('series-v2|13', series);
+    put('series-v3|13', series);
     put('series_all', series);
     put('series_info|s0', { seasons: [1], episodesBySeason: { 1: episodes } });
     for (let category = 7; category <= 12; category++) {
-      put(`vod_streams-v2|${String(category)}`, []);
-      put(`series-v2|${String(category)}`, []);
+      put(`vod_streams-v3|${String(category)}`, []);
+      put(`series-v3|${String(category)}`, []);
     }
-    if (directStorage) {
-      const progressStore = fixtureTx.objectStore('playback-progress');
-      for (const key of Object.keys(catchupProgress)) {
-        const entry = catchupProgress[key];
-        progressStore.put({
-          key: `catchup:${entry.channelKey}|${String(entry.progStart)}`,
-          value: entry,
-          updatedAt: entry.updatedAt,
-          expiresAt: entry.expiresAt,
-        });
-      }
-      const recentStore = fixtureTx.objectStore('recently-watched');
-      for (const entry of recentLive) {
-        recentStore.put({
-          key: `live:${entry.channelKey}`,
-          value: entry,
-          updatedAt: entry.updatedAt,
-        });
-      }
-      const userMeta = fixtureTx.objectStore('user-meta');
-      for (const key of [
-        'favorites',
-        'reminders',
-        'channel_custom',
-        'audio_prefs',
-        'subtitle_prefs',
-        'subtitle_offsets',
-        'resume',
-        'watchlist',
-        'online_sub_picks',
-        'catchup_progress',
-        'recently_watched_live',
-      ]) {
-        userMeta.put({ key: `migration:${key}`, migratedAt: Date.now() });
-      }
+    const progressStore = fixtureTx.objectStore('playback-progress');
+    for (const key of Object.keys(catchupProgress)) {
+      const entry = catchupProgress[key];
+      progressStore.put({
+        key: `catchup:${entry.channelKey}|${String(entry.progStart)}`,
+        value: entry,
+        updatedAt: entry.updatedAt,
+        expiresAt: entry.expiresAt,
+      });
+    }
+    const recentStore = fixtureTx.objectStore('recently-watched');
+    for (const entry of recentLive) {
+      recentStore.put({
+        key: `live:${entry.channelKey}`,
+        value: entry,
+        updatedAt: entry.updatedAt,
+      });
     }
     await transactionDone(fixtureTx);
 
-    if (directStorage) {
-      const usage = {
-        playlist: { bytes: 0, entries: 0 },
-        epg: { bytes: 0, entries: 0 },
-        catalog: { bytes: 0, entries: 0 },
-        subtitle: { bytes: 0, entries: 0 },
-      };
-      for (const { record } of cacheEntries) {
-        usage[record.cacheCategory].bytes += record.byteSize;
-        usage[record.cacheCategory].entries++;
-      }
-      const total = Object.keys(usage).reduce((sum, category) => ({
-        bytes: sum.bytes + usage[category].bytes,
-        entries: sum.entries + usage[category].entries,
-      }), { bytes: 0, entries: 0 });
-      const metaTx = db.transaction('cache-meta', 'readwrite');
-      const meta = metaTx.objectStore('cache-meta');
-      const now = Date.now();
-      for (const category of Object.keys(usage)) {
-        meta.put({ category, ...usage[category], updatedAt: now });
-      }
-      meta.put({ category: 'total', ...total, updatedAt: now });
-      for (const { store, record } of cacheEntries) {
-        const key = store === 'epg-cache' ? record.url : record.key;
-        meta.put({
-          category: `entry:${store}:${String(key)}`,
-          cacheCategory: record.cacheCategory,
-          store,
-          key,
-          byteSize: record.byteSize,
-          expiresAt: record.expiresAt,
-          lastAccessedAt: record.lastAccessedAt,
-        });
-      }
-      meta.put({ category: 'entry-index', version: 1, updatedAt: now });
-      await transactionDone(metaTx);
+    const usage = {
+      playlist: { bytes: 0, entries: 0 },
+      epg: { bytes: 0, entries: 0 },
+      catalog: { bytes: 0, entries: 0 },
+      subtitle: { bytes: 0, entries: 0 },
+    };
+    for (const { record } of cacheEntries) {
+      usage[record.cacheCategory].bytes += record.byteSize;
+      usage[record.cacheCategory].entries++;
     }
+    const total = Object.keys(usage).reduce((sum, category) => ({
+      bytes: sum.bytes + usage[category].bytes,
+      entries: sum.entries + usage[category].entries,
+    }), { bytes: 0, entries: 0 });
+    const metaTx = db.transaction('cache-meta', 'readwrite');
+    const meta = metaTx.objectStore('cache-meta');
+    const now = Date.now();
+    for (const category of Object.keys(usage)) {
+      meta.put({ category, ...usage[category], updatedAt: now });
+    }
+    meta.put({ category: 'total', ...total, updatedAt: now });
+    for (const { store, record } of cacheEntries) {
+      const key = store === 'epg-cache' ? record.url : record.key;
+      meta.put({
+        category: `entry:${store}:${String(key)}`,
+        cacheCategory: record.cacheCategory,
+        store,
+        key,
+        byteSize: record.byteSize,
+        expiresAt: record.expiresAt,
+        lastAccessedAt: record.lastAccessedAt,
+      });
+    }
+    meta.put({ category: 'entry-index', version: 1, updatedAt: now });
+    await transactionDone(metaTx);
     db.close();
     return { channels: channels.length };
 }
@@ -792,12 +771,11 @@ export async function cleanupBenchmarkFixture(options) {
     if (cleanupStores.indexOf('playlist-cache') >= 0) {
       const playlist = cleanupTx.objectStore('playlist-cache');
       const savedPlaylist = backupEntry?.data?.playlistCache;
-      // A newer app stores the channels as chunk records beside the head.
-      if (typeof IDBKeyRange !== 'undefined') {
-        playlist.delete(IDBKeyRange.bound('combined-v4#', 'combined-v4#\uffff'));
-      }
+      playlist.delete(IDBKeyRange.bound('combined-v5#', 'combined-v5#\uffff'));
       if (savedPlaylist) playlist.put(savedPlaylist);
-      else playlist.delete('combined-v4');
+      else playlist.delete('combined-v5');
+      const savedChunks = backupEntry?.data?.playlistChunks;
+      if (Array.isArray(savedChunks)) for (const chunk of savedChunks) playlist.put(chunk);
     }
     if (cleanupStores.indexOf('parental-control') >= 0
         && backupEntry?.data && 'parentalConfig' in backupEntry.data) {
@@ -1084,7 +1062,6 @@ export function runXMLTVCatalogPass(options) {
 export async function runXMLTVPipelineTimingBenchmark(options) {
     const api = window.__IPTV_BENCHMARK__;
     if (!api) throw new Error('Parser benchmark bundle was not installed');
-    const load = options.buffered ? api.loadXMLTVBuffered : api.loadXMLTV;
     let active = true;
     let frameRequest = 0;
     let previousFrame = performance.now();
@@ -1097,7 +1074,7 @@ export async function runXMLTVPipelineTimingBenchmark(options) {
     frameRequest = requestAnimationFrame(observeFrame);
     let result;
     try {
-      result = await load.call(api, options.url, {
+      result = await api.loadXMLTV(options.url, {
         channelIds: options.channelIds,
         channelNames: options.channelNames,
         retainChannelCatalog: true,
@@ -1121,8 +1098,7 @@ export function startXMLTVPipelineMemoryBenchmark(options) {
     const api = window.__IPTV_BENCHMARK__;
     if (!api) throw new Error('Parser benchmark bundle was not installed');
     window.__IPTV_PIPELINE_MEMORY__ = { done: false, result: null, error: null };
-    const profile = options.buffered ? api.profileXMLTVBuffered : api.profileXMLTV;
-    void profile.call(api, options.url, {
+    void api.profileXMLTV(options.url, {
       channelIds: options.channelIds,
       channelNames: options.channelNames,
       retainChannelCatalog: true,
@@ -1236,23 +1212,16 @@ export async function measureXMLTVPipelineBenchmark(options, io) {
   const mib = (bytes) => Math.round(bytes / 1_048_576 * 100) / 100;
   await io.evaluate(releaseXMLTVPipelineBenchmark);
   await io.collectGarbage();
-  let workerTerminatedAfterIdle;
-  if (!options.buffered) {
-    await io.delay(1100);
-    workerTerminatedAfterIdle = !(await io.evaluate(inspectXMLTVWorkerRunning));
-    if (!workerTerminatedAfterIdle) {
-      throw new Error('XMLTV worker remained active after its idle timeout');
-    }
+  await io.delay(1100);
+  const workerTerminatedAfterIdle = !(await io.evaluate(inspectXMLTVWorkerRunning));
+  if (!workerTerminatedAfterIdle) {
+    throw new Error('XMLTV worker remained active after its idle timeout');
   }
   return {
     ...timed,
-    memoryScope: options.buffered
-      ? 'page heap; includes buffered parse and retained result'
-      : 'page heap; excludes worker transient heap, includes cloned retained result',
-    transientParseHeapIncluded: options.buffered === true,
-    ...(workerTerminatedAfterIdle === undefined
-      ? {}
-      : { workerTerminatedAfterIdle }),
+    memoryScope: 'page heap; excludes worker transient heap, includes cloned retained result',
+    transientParseHeapIncluded: false,
+    workerTerminatedAfterIdle,
     compressedBytes: options.compressedBytes,
     uncompressedBytes: options.uncompressedBytes,
     samples: memorySamples.length,
@@ -1269,16 +1238,6 @@ export async function measureXMLTVPipelineBenchmark(options, io) {
       ...memorySamples.map(sample => sample.backingStorageSize || 0),
     )),
     ...processMemory,
-  };
-}
-
-export async function measureXMLTVPipelineComparison(options, io) {
-  return {
-    buffered: await measureXMLTVPipelineBenchmark(
-      { ...options, buffered: true },
-      io,
-    ),
-    streaming: await measureXMLTVPipelineBenchmark(options, io),
   };
 }
 
@@ -1399,7 +1358,7 @@ export async function startTvRendererRssSampler(appId, intervalMs = 10) {
   };
 }
 
-export async function measureHostedXMLTVPipelineComparison(options, io) {
+export async function measureHostedXMLTVPipelineBenchmark(options, io) {
   const fixture = buildXMLTVPipelineFixture(options.scale);
   const compressed = gzipSync(Buffer.from(fixture.text));
   const server = await startXMLTVBenchmarkServer(
@@ -1419,7 +1378,7 @@ export async function measureHostedXMLTVPipelineComparison(options, io) {
       ...io,
       startProcessMemorySampling: () => startTvRendererRssSampler(options.appId),
     };
-    return await measureXMLTVPipelineComparison(benchmarkOptions, benchmarkIo);
+    return await measureXMLTVPipelineBenchmark(benchmarkOptions, benchmarkIo);
   } finally {
     await server.close();
   }
@@ -1503,31 +1462,26 @@ export async function installUniqueGroupFixture(scale) {
   });
   const tx = db.transaction('playlist-cache', 'readwrite');
   const store = tx.objectStore('playlist-cache');
-  // A newer app may have moved the fixture's channels into chunk records;
-  // join them back, and the rewrite below stores one record again.
-  const [cached, chunks] = await Promise.all(['combined-v4',
-    IDBKeyRange.bound('combined-v4#', 'combined-v4#\uffff')].map((key, index) =>
+  // The head counts the channels; chunk records carry them.
+  const [cached, chunks] = await Promise.all(['combined-v5',
+    IDBKeyRange.bound('combined-v5#', 'combined-v5#\uffff')].map((key, index) =>
     new Promise((resolve, reject) => {
       const request = index ? store.getAll(key) : store.get(key);
       request.onerror = () => reject(request.error);
       request.onsuccess = () => resolve(request.result);
     })));
-  if (cached && cached.data && !Array.isArray(cached.data.channels) && chunks.length) {
-    const { chunkCount: _chunks, channelCount: _count, ...data } = cached.data;
-    cached.data = { ...data, channels: [].concat(...chunks.map(chunk => chunk.channels)) };
-  }
-  store.delete(IDBKeyRange.bound('combined-v4#', 'combined-v4#\uffff'));
-  if (!cached || !cached.data || !Array.isArray(cached.data.channels)
-      || cached.data.channels.length !== scale) {
+  const channels = cached && cached.data && cached.data.chunkCount === chunks.length
+    ? [].concat(...chunks.map(chunk => chunk.channels))
+    : [];
+  if (!channels.length || channels.length !== cached.data.channelCount
+      || channels.length !== scale) {
     db.close();
     throw new Error('Cannot install unique groups without the channel fixture');
   }
-  for (let index = 0; index < cached.data.channels.length; index++) {
-    cached.data.channels[index].group = `Group ${String(index)}`;
+  for (let index = 0; index < channels.length; index++) {
+    channels[index].group = `Group ${String(index)}`;
   }
-  cached.byteSize = 0;
-  cached.byteSize = new TextEncoder().encode(JSON.stringify(cached)).byteLength;
-  store.put(cached);
+  for (const chunk of chunks) store.put(chunk);
   await new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
@@ -1535,8 +1489,8 @@ export async function installUniqueGroupFixture(scale) {
   });
   db.close();
   return {
-    channels: cached.data.channels.length,
-    groups: cached.data.channels.length,
+    channels: channels.length,
+    groups: channels.length,
   };
 }
 
@@ -1568,27 +1522,22 @@ export async function installM3USearchFixture() {
   });
   const tx = db.transaction('playlist-cache', 'readwrite');
   const store = tx.objectStore('playlist-cache');
-  // A newer app may have moved the fixture's channels into chunk records;
-  // join them back, and the rewrite below stores one record again.
-  const [cached, chunks] = await Promise.all(['combined-v4',
-    IDBKeyRange.bound('combined-v4#', 'combined-v4#\uffff')].map((key, index) =>
+  // The head counts the channels; chunk records carry them.
+  const [cached, chunks] = await Promise.all(['combined-v5',
+    IDBKeyRange.bound('combined-v5#', 'combined-v5#\uffff')].map((key, index) =>
     new Promise((resolve, reject) => {
       const request = index ? store.getAll(key) : store.get(key);
       request.onerror = () => reject(request.error);
       request.onsuccess = () => resolve(request.result);
     })));
-  if (cached && cached.data && !Array.isArray(cached.data.channels) && chunks.length) {
-    const { chunkCount: _chunks, channelCount: _count, ...data } = cached.data;
-    cached.data = { ...data, channels: [].concat(...chunks.map(chunk => chunk.channels)) };
-  }
-  store.delete(IDBKeyRange.bound('combined-v4#', 'combined-v4#\uffff'));
-  if (!cached || !cached.data || !Array.isArray(cached.data.channels)) {
+  const channels = cached && cached.data && cached.data.chunkCount === chunks.length
+    ? [].concat(...chunks.map(chunk => chunk.channels))
+    : [];
+  if (!channels.length || channels.length !== cached.data.channelCount) {
     db.close();
     throw new Error('M3U Search benchmark requires a cached playlist fixture');
   }
   cached.data.sourceSignature = sourceSignature;
-  cached.byteSize = 0;
-  cached.byteSize = new TextEncoder().encode(JSON.stringify(cached)).byteLength;
   store.put(cached);
   await new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
@@ -1865,7 +1814,7 @@ export async function runM3USearchBenchmark(options) {
   input.dispatchEvent(new Event('input', { bubbles: true }));
   await waitForSearchQuery('rarechannelneedle');
   const sparseSearch = {
-    channels: document.querySelectorAll('.search-channel-row').length,
+    channels: document.querySelectorAll('.search-channel-tile').length,
     programs: 0,
   };
   input.value = 'rareprogramneedle';
@@ -1881,7 +1830,7 @@ export async function runM3USearchBenchmark(options) {
     indexBuildWarm,
     open: distribution(openValues),
     queries,
-    renderedChannels: document.querySelectorAll('.search-channel-row').length,
+    renderedChannels: document.querySelectorAll('.search-channel-tile').length,
     renderedPrograms: document.querySelectorAll('.search-program-row').length,
     sparseSearch,
     renderedCatalogSections: document.querySelectorAll(
@@ -2022,6 +1971,334 @@ export async function runGroupBenchmark(options) {
   await waitFor('#view-channels:not(.hidden)');
 
   return { channelList, sidebar, epg };
+}
+
+// The Timeline needs programmes around the present on every row, which the
+// main guide lacks: it times only one channel's day and a channel's three
+// dates. This swaps in a timeline-shaped guide for the same 50,000 channels,
+// matched by id or name: programmes from two hours before the present half
+// hour to six after on every channel, lasting 30, 60, 90, or 120 minutes,
+// and on the first rows 30-minute programmes from 18 hours before to 22
+// after, so the window pages through filled rows. It returns the original
+// record for restoreGuideTimelineFixture.
+export async function installGuideTimelineFixture(options) {
+  const halfHour = 30 * 60_000;
+  const present = Math.floor(Date.now() / halfHour) * halfHour;
+  const pagingRows = 32;
+  const db = await new Promise((resolve, reject) => {
+    const request = indexedDB.open('iptv');
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => resolve(request.result);
+  });
+  const requestValue = (request) => new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const readTx = db.transaction(['playlist-cache', 'epg-cache'], 'readonly');
+  const playlistStore = readTx.objectStore('playlist-cache');
+  const [cached, chunks, original] = await Promise.all([
+    requestValue(playlistStore.get('combined-v5')),
+    requestValue(playlistStore.getAll(IDBKeyRange.bound('combined-v5#', 'combined-v5#\uffff'))),
+    requestValue(readTx.objectStore('epg-cache').get(options.epgUrl)),
+  ]);
+  const channels = cached && cached.data && cached.data.chunkCount === chunks.length
+    ? [].concat(...chunks.map(chunk => chunk.channels))
+    : [];
+  if (!channels.length || channels.length !== cached.data.channelCount || !original) {
+    db.close();
+    throw new Error('The Timeline guide needs the channel and guide fixtures');
+  }
+  const packBlocks = (entries, perBlock, weight) => {
+    const blocks = [];
+    let block = [];
+    let count = 0;
+    for (const entry of entries) {
+      block.push(...entry);
+      count += weight(entry);
+      if (count >= perBlock) {
+        blocks.push(JSON.stringify(block));
+        block = [];
+        count = 0;
+      }
+    }
+    if (block.length) blocks.push(JSON.stringify(block));
+    return blocks;
+  };
+  const guideChannels = [];
+  const guideProgrammes = [];
+  let programmes = 0;
+  channels.forEach((channel, index) => {
+    const id = channel.id || `tl-${String(index)}`;
+    guideChannels.push([id, channel.name, '', null]);
+    const paging = index < pagingRows;
+    const length = paging ? halfHour : halfHour * (1 + (index % 4));
+    const from = paging ? present - 36 * halfHour : present - 4 * halfHour;
+    const to = paging ? present + 44 * halfHour : present + 12 * halfHour;
+    const flat = [];
+    for (let start = from, slot = 0; start < to; start += length, slot++) {
+      flat.push(
+        start,
+        start + length,
+        `Show ${String(index)}-${String(slot)}`,
+        `Synthetic episode ${String(slot)}`,
+        '',
+        '',
+      );
+      programmes++;
+    }
+    guideProgrammes.push([id, flat]);
+  });
+  const timestamp = Date.now();
+  const tx = db.transaction('epg-cache', 'readwrite');
+  tx.objectStore('epg-cache').put({
+    ...original,
+    timestamp,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    lastAccessedAt: timestamp,
+    data: {
+      format: original.data.format,
+      meta: original.data.meta,
+      channels: packBlocks(guideChannels, 500, () => 1),
+      programmes: packBlocks(guideProgrammes, 500, (entry) => entry[1].length / 6),
+    },
+  });
+  await new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+  db.close();
+  localStorage.setItem('iptv_guide_layout', JSON.stringify('timeline'));
+  return { original, channels: channels.length, programmes };
+}
+
+export async function restoreGuideTimelineFixture(original) {
+  localStorage.removeItem('iptv_guide_layout');
+  const db = await new Promise((resolve, reject) => {
+    const request = indexedDB.open('iptv');
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => resolve(request.result);
+  });
+  const tx = db.transaction('epg-cache', 'readwrite');
+  tx.objectStore('epg-cache').put(original);
+  await new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+  db.close();
+}
+
+// Expects Live shown over installGuideTimelineFixture. Every sample checks
+// that its key did what it is filed under: a row move, a scroll of the rows,
+// a programme move within the page, a page turn, a page of rows, or a return
+// to the present page.
+export async function runGuideTimelineBenchmark(options) {
+  const round = (value) => Math.round(value * 10) / 10;
+  const distribution = (values) => {
+    const sorted = values.slice().sort((a, b) => a - b);
+    const sum = values.reduce((total, value) => total + value, 0);
+    return {
+      p50: round(sorted[Math.floor(sorted.length * 0.5)] || 0),
+      p95: round(sorted[Math.min(
+        sorted.length - 1,
+        Math.floor(sorted.length * 0.95),
+      )] || 0),
+      max: round(sorted[sorted.length - 1] || 0),
+      mean: round(sum / Math.max(1, values.length)),
+    };
+  };
+  const waitFor = async (selector, timeout = 30_000) => {
+    const started = Date.now();
+    while (Date.now() - started < timeout) {
+      const element = document.querySelector(selector);
+      if (element && !element.classList.contains('hidden')) return element;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(`Timed out waiting for ${selector}`);
+  };
+  const key = (name, code) => {
+    document.dispatchEvent(new KeyboardEvent('keydown', {
+      key: name,
+      keyCode: code,
+      bubbles: true,
+    }));
+  };
+  const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+  const KEYS = {
+    down: ['ArrowDown', 40],
+    up: ['ArrowUp', 38],
+    left: ['ArrowLeft', 37],
+    right: ['ArrowRight', 39],
+    channelDown: ['PageDown', 34],
+    channelUp: ['PageUp', 33],
+    red: ['', 403],
+  };
+  const press = async (move) => {
+    key(...KEYS[move]);
+    await frame();
+  };
+  const state = () => {
+    const ring = document.querySelector('#view-epg .epg-tl-focus')?.getBoundingClientRect();
+    return {
+      x: ring ? Math.round(ring.left) : NaN,
+      y: ring ? Math.round(ring.top) : NaN,
+      row: document.querySelector('#view-epg .tl-name.is-focused')?.textContent || '',
+      page: Array.from(
+        document.querySelectorAll('#view-epg .tl-ruler-day, #view-epg .tl-ruler-label'),
+        (label) => label.textContent,
+      ).join('|'),
+    };
+  };
+  const did = {
+    row: (a, b) => a.y !== b.y && a.row !== b.row && a.page === b.page,
+    scroll: (a, b) => a.y === b.y && a.row !== b.row && a.page === b.page,
+    cell: (a, b) => a.x !== b.x && a.y === b.y && a.row === b.row && a.page === b.page,
+    page: (a, b) => a.page !== b.page && a.row === b.row,
+    rows: (a, b) => a.row !== b.row && a.page === b.page,
+    now: (a, b) => a.page !== b.page && a.row === b.row,
+  };
+  // `moves` names each sample's key; `prepare` runs unmeasured before it.
+  const measure = async (label, moves, kind, prepare) => {
+    const handlerValues = [];
+    const frameValues = [];
+    for (let index = 0; index < moves.length; index++) {
+      if (prepare) await prepare();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const before = state();
+      const started = performance.now();
+      key(...KEYS[moves[index]]);
+      handlerValues.push(performance.now() - started);
+      await new Promise((resolve) => requestAnimationFrame(() => {
+        frameValues.push(performance.now() - started);
+        resolve();
+      }));
+      const after = state();
+      if (!did[kind](before, after)) {
+        throw new Error(
+          `Timeline ${label} sample ${String(index + 1)} (${moves[index]}) did not `
+            + `${kind}: ${JSON.stringify({ before, after })}`,
+        );
+      }
+    }
+    return {
+      ...distribution(handlerValues),
+      frame: distribution(frameValues),
+      framesOver50Ms: frameValues.filter(value => value > 50).length,
+    };
+  };
+  // Presses `move` unmeasured until one does `kind`.
+  const pressUntil = async (move, kind, limit = 50) => {
+    for (let index = 0; index < limit; index++) {
+      const before = state();
+      await press(move);
+      if (did[kind](before, state())) return;
+    }
+    throw new Error(`Timeline ${move} never did ${kind}`);
+  };
+  const samples = (moves) =>
+    Array.from({ length: options.keySamples }, (_, index) => moves[index % moves.length]);
+
+  const longTasks = [];
+  let observer = null;
+  if (typeof PerformanceObserver !== 'undefined') {
+    try {
+      observer = new PerformanceObserver((list) => {
+        list.getEntries().forEach((entry) => longTasks.push({
+          startTime: entry.startTime,
+          duration: entry.duration,
+        }));
+      });
+      observer.observe({ entryTypes: ['longtask'] });
+    } catch {
+      observer = null;
+    }
+  }
+  const started = performance.now();
+  key(...KEYS.red);
+  await waitFor('#view-epg .tl-row');
+  const openMs = round(performance.now() - started);
+  await frame();
+  const finished = performance.now();
+  const firstFrameMs = round(finished - started);
+  if (observer) {
+    observer.takeRecords().forEach((entry) => longTasks.push({
+      startTime: entry.startTime,
+      duration: entry.duration,
+    }));
+    observer.disconnect();
+  }
+  const openTasks = longTasks.filter(entry =>
+    entry.startTime < finished && entry.startTime + entry.duration > started);
+  const maxLongTaskMs = round(openTasks.length
+    ? Math.max(...openTasks.map(entry => entry.duration))
+    : 0);
+  if (!document.querySelector('#view-epg .epg-view--timeline')) {
+    throw new Error('The Guide did not open in the Timeline layout');
+  }
+  if (!document.querySelector('#view-epg .tl-cell')) {
+    throw new Error('The Timeline opened without programmes');
+  }
+  const openedOn = state().row;
+
+  const rowsInPage = await measure('row', samples(['down', 'up']), 'row');
+  const cellsInPage = await measure('programme', samples(['right', 'left']), 'cell');
+  await pressUntil('right', 'page');
+  const pageRight = await measure('page right', samples(['right']), 'page');
+  // Left turns the present page back first; on a later page it is harmless.
+  const now = await measure('now', samples(['red']), 'now', () => press('left'));
+  const pageLeft = await measure('page left', samples(['left']), 'page');
+  await press('red');
+  await pressUntil('down', 'scroll');
+  const scrollDown = await measure('scroll down', samples(['down']), 'scroll');
+  for (let index = 0; index < 3; index++) await press('down');
+  await pressUntil('up', 'scroll');
+  const scrollUp = await measure('scroll up', samples(['up']), 'scroll');
+  const channelDown = await measure('channel down', samples(['channelDown']), 'rows');
+  const channelUp = await measure('channel up', samples(['channelUp']), 'rows');
+
+  const surface = document.querySelector('#view-epg .epg-tl-surface');
+  const rows = surface ? Array.from(surface.querySelectorAll('.tl-row')) : [];
+  const count = document.querySelector('#view-epg .epg-tl-count')?.textContent || '';
+  const report = {
+    openMs,
+    firstFrameMs,
+    maxLongTaskMs,
+    openedOn,
+    channels: Number(count.replace(/\D/g, '')),
+    rendered: rows.length,
+    shownRows: rows.filter(row => row.style.visibility !== 'hidden').length,
+    cells: surface ? surface.querySelectorAll('.tl-cell').length : 0,
+    nodes: document.getElementById('view-epg').getElementsByTagName('*').length,
+    rows: { inPage: rowsInPage, scrollDown, scrollUp },
+    programmes: { inPage: cellsInPage, pageRight, pageLeft },
+    channelDown,
+    channelUp,
+    now,
+  };
+  key('Backspace', 461);
+  await waitFor('#view-channels:not(.hidden)');
+  return report;
+}
+
+export function assertGuideTimelineBenchmark(report, scale) {
+  if (report.channels !== scale) {
+    throw new Error(`Timeline counted ${String(report.channels)} channels; expected ${String(scale)}`);
+  }
+  if (report.openedOn !== 'Channel 0') {
+    throw new Error(`Timeline opened on ${report.openedOn}; expected Channel 0`);
+  }
+  // About nine rows show at 1080p; the pool keeps one more on each side.
+  if (!(report.shownRows > 0 && report.rendered < 30)) {
+    throw new Error(`Timeline mounted ${String(report.rendered)} rows; expected 1-29`);
+  }
+  if (!(report.cells > report.shownRows && report.cells < 400)) {
+    throw new Error(`Timeline mounted ${String(report.cells)} cells; expected 1 per row, under 400`);
+  }
+  if (!(report.nodes > 0 && report.nodes < 3000)) {
+    throw new Error(`The Timeline Guide holds ${String(report.nodes)} nodes; expected under 3000`);
+  }
 }
 
 // Expects the Parental Controls manager open on the Live source. VOD category
@@ -3006,7 +3283,7 @@ export async function runBenchmarkSuites(options) {
     await waitForSearchQuery('rarechannelneedle');
     const sparseCounts = {
       channels: document.querySelectorAll(
-        '#view-search .search-channel-row, #view-search .search-channel-tile',
+        '#view-search .search-channel-tile',
       ).length,
       movies: 0,
       programs: 0,
@@ -3268,14 +3545,9 @@ export function assertBenchmarkScale(report, scale, options = {}) {
   closeTo(report.sidebar.totalSize, scale * 88);
   closeTo(report.epg.channelTotalSize, scale * 72);
   closeTo(report.epg.programTotalSize, scale * 80, 2048);
-  // An older build also lists the fixture's six empty movie categories, so a
-  // run measuring one warns instead of failing.
-  const categoryExtent = parseFloat(String(report.movies.categoryTotalSize).replace(/_/g, ''));
-  if (Math.abs(categoryExtent - scale * 320) <= 32) {
-    console.warn(`Warning: Movies category extent ${String(categoryExtent)}px includes the empty categories; expected ${String((scale - 6) * 320)}px`);
-  } else {
-    closeTo(report.movies.categoryTotalSize, (scale - 6) * 320, 32);
-  }
+  // Every category is a tile: once a rail is missing, All Categories is the
+  // complete index of the catalog, empty categories included.
+  closeTo(report.movies.categoryTotalSize, scale * 320, 32);
   closeTo(report.movies.totalSize, Math.ceil(scale / 7) * 395, 32);
   closeTo(report.series.totalSize, Math.ceil(scale / 7) * 395, 32);
   closeTo(report.series.episodes.totalSize, scale * 138);

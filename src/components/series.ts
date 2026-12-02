@@ -1,11 +1,14 @@
+import { syncTabBarOverArt } from './tab-bar';
 import type { Action, PlaylistEntry, SeriesCategory, SeriesItem, SeriesInfo, Episode, ResumeEntry, ResumeKind, SearchMeta, VodPlayback, VodQueueItem, WatchlistEntry } from '../types';
 import { html, raw, Safe } from '../utils/dom';
 import { morph } from '../utils/morph';
 import { StorageService } from '../services/storage-service';
 import { loadSeriesCategories, loadSeries, loadSeriesInfo } from '../services/xtream-catalog';
 import { xtreamEpisodeUrl, type XtreamCredentials } from '../utils/xtream-url';
-import { CatalogView, type CatalogHandlers, type CollectionKind, type CollectionEntry } from './catalog-view';
-import { PLAY_ICON, REMOVE_ICON, watchlistIcon } from './icons';
+import { CatalogView, type CatalogHandlers, type CollectionKind, type CollectionEntry, type TranslationTarget } from './catalog-view';
+import { programDescription, programTitleLabel, programView, ProgramTranslation, type TranslationSource } from './program-translation';
+import type { ProgramText } from '../services/epg-translation';
+import { CHECK_ICON, HIDE_ICON, PLAY_ICON, REMOVE_ICON, watchlistIcon } from './icons';
 import { showToast } from './toast';
 import { t, tp } from '../i18n';
 import { VirtualList } from '../utils/virtual-list';
@@ -43,8 +46,11 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
   private detailLoading = false;
   private episodeFocusIndex = 0;
   private episodeSource: Episode[] | null = null;
+  private watchedEpisodes = new Set<string>();
+  private episodeList: { info: SeriesInfo; episodes: Episode[] } | null = null;
   private measuredEpisodes = new Set<number>();
   private detailController: AbortController | null = null;
+  private episodeViewport = EPISODE_VIEWPORT_FALLBACK;
   private readonly episodeVirtualizer = new VirtualList({
     overscan: EPISODE_OVERSCAN,
     fallbackViewportSize: EPISODE_VIEWPORT_FALLBACK,
@@ -73,7 +79,10 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
   protected itemId(s: SeriesItem): string { return s.seriesId; }
   protected itemName(s: SeriesItem): string { return s.name; }
   protected itemPoster(s: SeriesItem): string { return s.poster; }
+  protected itemBackdrop(s: SeriesItem): string { return s.backdrop ?? ''; }
   protected itemCategoryId(s: SeriesItem): string { return s.categoryId; }
+  protected withCategoryId(s: SeriesItem, categoryId: string): SeriesItem { return { ...s, categoryId }; }
+  protected itemGenre(s: SeriesItem): string { return s.genre ?? ''; }
   protected clearDetail(): void {
     this.detailController?.abort();
     this.detailController = null;
@@ -183,6 +192,28 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
   }
 
   protected selectExtra(el: HTMLElement): boolean {
+    if (el.dataset.action === 'watched') {
+      this.markEpisodes(this.allEpisodes(), !this.seriesWatched());
+      showToast(t(this.seriesWatched() ? 'catalog.markedWatched' : 'catalog.markedNotWatched'));
+      return true;
+    }
+    if (el.dataset.action === 'season-watched') {
+      const episodes = this.selectedEpisodes();
+      const watched = !this.allWatched(episodes);
+      this.markEpisodes(episodes, watched);
+      showToast(t(watched ? 'catalog.seasonMarkedWatched' : 'catalog.seasonMarkedNotWatched'));
+      return true;
+    }
+    if (el.dataset.episodeMark !== undefined) {
+      this.toggleEpisode(el.dataset.episodeMark);
+      return true;
+    }
+    if (el.dataset.action === 'hide' && this.currentSeries) {
+      const on = this.toggleMark('hidden', this.currentSeries);
+      showToast(t(on ? 'catalog.titleHidden' : 'catalog.titleUnhidden'));
+      this.renderDetail();
+      return true;
+    }
     if (el.dataset.action === 'watchlist') { this.toggleWatchlist(); return true; }
     if (el.dataset.action === 'resume') { this.resumeSeries(); return true; }
     if (el.dataset.action === 'remove-resume') { this.removeSeriesResume(); return true; }
@@ -190,6 +221,87 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
     if (el.dataset.season !== undefined) { this.selectSeason(Number(el.dataset.season)); return true; }
     if (el.dataset.episodeId !== undefined) { this.playEpisode(el.dataset.episodeId); return true; }
     return false;
+  }
+
+  protected refreshMarks(): void {
+    super.refreshMarks();
+    this.watchedEpisodes = this.account
+      ? StorageService.catalogMarkIds(this.account.id, 'episode', 'watched') : new Set<string>();
+    if (this.syncSeriesWatched()) super.refreshMarks();
+  }
+
+  // Green toggles the focused episode's watched mark, as it does a favorite.
+  protected handleExtraAction(action: Action): boolean {
+    if (action !== 'green' || this.mode !== 'detail') return false;
+    const ep = this.episodeOfKey(this.focusedKey());
+    if (!ep) return false;
+    this.toggleEpisode(ep.id);
+    return true;
+  }
+
+  private allEpisodes(): Episode[] {
+    const info = this.currentInfo;
+    if (!info) return [];
+    if (this.episodeList?.info !== info) {
+      const episodes: Episode[] = [];
+      for (const season of info.seasons) {
+        for (const ep of info.episodesBySeason[season] ?? []) episodes.push(ep);
+      }
+      this.episodeList = { info, episodes };
+    }
+    return this.episodeList.episodes;
+  }
+
+  private allWatched(episodes: Episode[]): boolean {
+    return episodes.length > 0 && episodes.every(ep => this.watchedEpisodes.has(ep.id));
+  }
+
+  private seriesWatched(): boolean {
+    return !!this.currentSeries && this.watchedIds.has(this.currentSeries.seriesId);
+  }
+
+  private toggleEpisode(episodeId: string): void {
+    const ep = this.findEpisode(episodeId);
+    if (!ep) return;
+    const watched = !this.watchedEpisodes.has(ep.id);
+    this.markEpisodes([ep], watched);
+    showToast(t(watched ? 'catalog.markedWatched' : 'catalog.markedNotWatched'));
+  }
+
+  // Marking watched also drops the episodes' places in Continue Watching.
+  private markEpisodes(episodes: Episode[], watched: boolean): void {
+    const account = this.account;
+    if (!account || !episodes.length) return;
+    const ids = episodes.map(ep => ep.id);
+    StorageService.setCatalogMarks(account.id, 'episode', ids, { watched });
+    if (watched) {
+      // From storage: Continue Watching leaves out a hidden series' places.
+      const marked = new Set(ids);
+      for (const entry of StorageService.getResumeList(account.id)) {
+        if (entry.kind === 'episode' && marked.has(entry.itemId)) {
+          StorageService.clearResume(account.id, 'episode', entry.itemId);
+        }
+      }
+      this.refreshResume();
+    }
+    this.refreshMarks();
+    this.renderDetail();
+  }
+
+  // A series counts as watched while every episode it lists is: a new
+  // episode makes it unwatched again, the last one watched makes it watched.
+  // True when it changed the series' mark.
+  private syncSeriesWatched(): boolean {
+    const account = this.account;
+    const series = this.currentSeries;
+    const episodes = this.allEpisodes();
+    // An account switch refreshes marks before it drops the last account's detail.
+    if (!account || !series || series.accountId !== account.id || this.mode !== 'detail'
+        || this.detailLoading || !episodes.length) return false;
+    const watched = this.allWatched(episodes);
+    if (watched === this.watchedIds.has(series.seriesId)) return false;
+    StorageService.setCatalogMark(account.id, 'series', series.seriesId, { watched });
+    return true;
   }
 
   private toggleWatchlist(): void {
@@ -238,6 +350,7 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
       const resumed = this.seriesResume(series.seriesId);
       const resumedSeason = resumed ? this.findEpisode(resumed.itemId)?.season : undefined;
       this.selectedSeason = resumedSeason ?? this.currentInfo?.seasons[0] ?? 0;
+      this.refreshMarks();
       this.renderDetail();
     }
   }
@@ -266,6 +379,7 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
   }
 
   private playSeriesEpisode(req: Omit<VodPlayback, 'onBack'>): void {
+    ProgramTranslation.release(this);
     const series = this.currentSeries;
     this.placeBeforePlay = series ? this.seriesResume(series.seriesId) : null;
     this.handlers.onPlayVod(req);
@@ -306,7 +420,12 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
       categoryId: series.categoryId,
       parentalItemId: series.seriesId,
       subtitles: ep.subtitles,
-      searchMeta: { season: ep.season, episode: ep.episode },
+      searchMeta: {
+        season: ep.season,
+        episode: ep.episode,
+        imdbId: this.currentInfo?.imdbId || undefined,
+        tmdbId: this.currentInfo?.tmdbId || undefined,
+      },
       episodeTitle: ep.title || undefined,
       watchlistOwner: {
         kind: 'series', itemId: series.seriesId, name: series.name,
@@ -424,8 +543,43 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
     `;
   }
 
-  private episodeRow(accountId: string, ep: Episode): Safe {
+  private seriesSource(): TranslationSource | null {
+    const series = this.currentSeries;
+    return series ? this.translationSource(series.categoryId, series.seriesId, series.name) : null;
+  }
+
+  // The series' own text once its info has come, or failed to: then its name alone.
+  private seriesText(): ProgramText | null {
+    const series = this.currentSeries;
+    return series && !this.detailLoading ? { title: series.name, description: this.currentInfo?.plot ?? '' } : null;
+  }
+
+  protected translationHeader(): TranslationTarget | null {
+    const source = this.seriesSource();
+    const text = this.seriesText();
+    return source && text ? { source, text } : null;
+  }
+
+  // The series' own text and the episodes on screen.
+  protected override translationTargets(): TranslationTarget[] {
+    const targets = super.translationTargets();
+    const source = this.seriesSource();
+    if (!source || this.detailLoading) return targets;
+    const episodes = this.selectedEpisodes();
+    const range = this.episodeVirtualizer.getVisibleRange(episodes.length, this.episodeViewport);
+    for (const ep of episodes.slice(range.start, range.end)) targets.push({ source, text: episodeText(ep) });
+    return targets;
+  }
+
+  // A translated plot may take another line, so the shown rows are measured again.
+  protected override onTranslationChanged(): void {
+    this.measuredEpisodes.clear();
+    this.renderDetail(false);
+  }
+
+  private episodeRow(accountId: string, ep: Episode, source: TranslationSource | null): Safe {
     const saved = StorageService.getResume(accountId, 'episode', ep.id);
+    const view = programView(source, episodeText(ep));
     const mins = ep.durationSecs > 0 ? t('catalog.minutes', { count: Math.floor(ep.durationSecs / 60) }) : '';
     return html`
       <div class="episode-row" data-focusable data-key="ep:${ep.id}" data-episode-id="${ep.id}">
@@ -433,15 +587,29 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
         <div class="episode-body">
           <div class="episode-title">
             <span class="episode-num">E${ep.episode}</span>
-            <span class="episode-name">${ep.title}</span>
-            ${saved && saved.position > 0 ? html`<span class="episode-resume">${t('common.resume')}</span>` : ''}
+            <span class="episode-name">${view.title}</span>${programTitleLabel(view)}
+            ${saved && saved.position > 0 ? html`<span class="episode-resume">${t('common.resume')}</span>`
+              : this.watchedEpisodes.has(ep.id)
+                ? html`<span class="episode-watched">${t('catalog.watched')}</span>` : ''}
           </div>
           ${mins ? html`<div class="episode-meta">${mins}</div>` : ''}
-          ${ep.plot ? html`<p class="episode-plot">${ep.plot}</p>` : ''}
+          ${programDescription('episode-plot', view)}
         </div>
       </div>
     `;
   }
+
+  private episodeMark(ep: Episode): Safe {
+    const watched = this.watchedEpisodes.has(ep.id);
+    const label = t(watched ? 'catalog.markNotWatched' : 'catalog.markWatched');
+    return html`
+      <button class="episode-mark ${watched ? 'watched' : ''}" data-focusable data-key="ep-mark:${ep.id}"
+              data-episode-mark="${ep.id}" title="${label}" aria-label="${label}">${raw(CHECK_ICON)}</button>
+    `;
+  }
+
+  // Art that loads later must not pull the episode list back to the focus.
+  protected override onArtSettled(): void { this.renderDetail(false); }
 
   protected renderDetail(restoreFocus = true): void {
     const series = this.currentSeries;
@@ -449,6 +617,10 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
     if (!series || !a) return;
     const info = this.currentInfo;
     const episodes = info ? (info.episodesBySeason[this.selectedSeason] ?? []) : [];
+    const seriesWatched = this.seriesWatched();
+    const source = this.seriesSource();
+    const view = programView(source, { title: series.name, description: info?.plot ?? '' });
+    const seasonWatched = this.allWatched(episodes);
     const poster = info?.poster || series.poster;
     const year = info?.year ? String(info.year) : '';
     const mins = info && info.episodeRunTimeMins > 0
@@ -464,6 +636,7 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
     }
     const focusedKey = this.focusedKey();
     const watchlisted = StorageService.isWatchlisted(a.id, 'series', series.seriesId);
+    const hidden = this.hiddenIds.has(series.seriesId);
     const resumed = this.seriesResume(series.seriesId);
     const resumedCode = resumed ? resumeEpisodeCode(resumed) : '';
     const previousScroller = this.layer('detail').querySelector<HTMLElement>('.series-detail');
@@ -475,6 +648,7 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
       this.episodeVirtualizer.setScrollOffset(previousScroller.scrollTop);
     }
     const episodeViewport = previousScroller?.clientHeight || EPISODE_VIEWPORT_FALLBACK;
+    this.episodeViewport = episodeViewport;
     const focusedEpisodeIndex = focusedKey === null ? -1 : this.episodeIndexOf(focusedKey);
     if (restoreFocus && focusedEpisodeIndex >= 0) this.episodeFocusIndex = focusedEpisodeIndex;
     this.episodeFocusIndex = Math.max(0, Math.min(this.episodeFocusIndex, episodes.length - 1));
@@ -483,32 +657,41 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
     }
     const episodeRange = this.episodeVirtualizer.getRange(episodes.length, episodeViewport);
 
+    const art = this.detailArt(`${a.id}|${series.seriesId}`, poster,
+      this.titleBackdrop(a.id, series.seriesId, info?.backdrop, series.backdrop), this.detailLoading);
+
+    // The backdrop sits outside the scroller, so the episodes scroll over it;
+    // the poster card scrolls away with the header.
     morph(this.layer('detail'), html`
-      <div class="catalog-view series-detail" data-nav-container>
+      ${this.detailBackdrop(art)}
+      <div class="catalog-view series-detail" data-key="detail-scroller" data-nav-container>
+        ${this.detailPoster(art)}
         <div class="series-detail-head">
-          <div class="detail-poster-wrap series-detail-poster">${this.posterCell(series.name, poster)}</div>
           <div class="detail-body">
-            <h1 class="detail-title">${series.name}</h1>
+            <h1 class="detail-title">${view.title}</h1>
+            ${this.titleLabel(view)}
             ${meta.length ? html`<div class="detail-meta">${meta.join('  ·  ')}</div>` : ''}
-            ${info?.plot ? html`<p class="detail-plot">${info.plot}</p>` : ''}
+            ${programDescription('detail-plot', view)}
             ${info?.cast ? html`<div class="detail-cast"><span class="detail-label">${t('catalog.cast')}</span> ${info.cast}</div>` : ''}
             ${info?.director ? html`<div class="detail-cast"><span class="detail-label">${t('catalog.director')}</span> ${info.director}</div>` : ''}
-            <div class="detail-actions">
+            <div class="detail-actions" data-key="detail-actions" data-nav-container data-nav-straight data-nav-remember
+                 data-nav-leave-left="" data-nav-leave-right="" data-nav-leave-down=".series-season-btn.active">
               ${resumed ? html`
                 <button class="detail-btn detail-btn-primary" data-focusable data-key="resume" data-action="resume">
                   <span class="detail-btn-icon">${raw(PLAY_ICON)}</span><span>${
                     t(resumed.position > 0 ? 'common.resume' : 'catalog.play')}</span>
                   ${resumedCode ? html`<span class="detail-btn-code">${resumedCode}</span>` : ''}
+                  ${this.resumeBar(resumed.position, resumed.duration)}
                 </button>` : ''}
-              <button class="detail-btn" data-focusable data-key="watchlist" data-action="watchlist">
-                <span class="detail-btn-icon">${raw(watchlistIcon(watchlisted))}</span>
-                <span>${t(watchlisted ? 'catalog.removeWatchlist' : 'catalog.addWatchlist')}</span>
-              </button>
-              ${resumed ? html`
-                <button class="detail-btn detail-btn-danger" data-focusable data-key="remove-resume" data-action="remove-resume">
-                  <span class="detail-btn-icon">${raw(REMOVE_ICON)}</span>
-                  <span>${t('catalog.removeContinueWatching')}</span>
-                </button>` : ''}
+              ${this.detailIconRow('actions', [
+                this.detailIconButton('watchlist', watchlistIcon(watchlisted),
+                  t(watchlisted ? 'catalog.removeWatchlist' : 'catalog.addWatchlist'), watchlisted ? 'on' : ''),
+                this.allEpisodes().length ? this.detailIconButton('watched', CHECK_ICON,
+                  t(seriesWatched ? 'catalog.markNotWatched' : 'catalog.markWatched'), seriesWatched ? 'on' : '') : '',
+                this.detailIconButton('hide', HIDE_ICON, t(hidden ? 'catalog.unhide' : 'catalog.hide'), hidden ? 'on' : ''),
+                this.translateButton(source, this.seriesText()),
+                resumed ? this.detailIconButton('remove-resume', REMOVE_ICON, t('catalog.removeContinueWatching'), 'danger') : '',
+              ])}
             </div>
             ${this.detailLoading
               ? html`<p class="catalog-hint">${t('common.loading')}</p>`
@@ -517,17 +700,22 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
                 : info.seasons.length === 0
                   ? html`<p class="catalog-hint">${t('catalog.noEpisodes')}</p>`
                   : html`
-                  <div class="series-seasons">
+                  <div class="series-seasons" data-nav-container data-nav-straight data-nav-remember
+                       data-nav-leave-left="" data-nav-leave-right=""
+                       data-nav-leave-down=".series-episode-cell[data-episode-index='0'] .episode-row">
                     ${info.seasons.map((n) => html`
                       <button class="series-season-btn ${n === this.selectedSeason ? 'active' : ''}"
                               data-focusable data-key="season:${n}" data-season="${n}">${t('catalog.season', { number: n })}</button>
                     `)}
+                    ${episodes.length ? this.detailIconRow('season', [this.detailIconButton('season-watched', CHECK_ICON,
+                      t(seasonWatched ? 'catalog.markSeasonNotWatched' : 'catalog.markSeasonWatched'), seasonWatched ? 'on' : '')], false) : ''}
                   </div>
                 `}
           </div>
         </div>
         ${info && info.seasons.length > 0 ? html`
-          <div class="series-episodes">
+          <div class="series-episodes" data-nav-container data-nav-remember data-nav-leave-up=".series-season-btn.active"
+               data-nav-leave-left="" data-nav-leave-right="" data-nav-leave-down="">
             ${episodes.length === 0
               ? html`<p class="catalog-hint">${t('catalog.noSeasonEpisodes')}</p>`
               : html`
@@ -540,7 +728,8 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
                            data-key="episode-cell:${ep.id}"
                            data-episode-index="${index}"
                            style="top:${this.episodeVirtualizer.getItemOffset(index)}px">
-                        ${this.episodeRow(a.id, ep)}
+                        ${this.episodeRow(a.id, ep, source)}
+                        ${this.episodeMark(ep)}
                       </div>
                     `;
                   })}
@@ -550,6 +739,7 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
         ` : ''}
       </div>
     `);
+    syncTabBarOverArt();
     const measuredSizes = Array.from(
       this.layer('detail').querySelectorAll<HTMLElement>('.series-episode-cell'),
     ).map(cell => ({
@@ -579,7 +769,9 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
         this.instantEpisodeScroll,
       );
     }
+    this.refreshIconRows();
     if (restoreFocus) this.settleDetailFocus();
+    this.syncTranslation();
   }
 
   private selectedEpisodes(): Episode[] {
@@ -587,7 +779,13 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
   }
 
   private episodeIndexOf(key: string): number {
-    return this.selectedEpisodes().findIndex((ep) => `ep:${ep.id}` === key);
+    const id = key.indexOf('ep:') === 0 ? key.slice(3) : key.indexOf('ep-mark:') === 0 ? key.slice(8) : null;
+    return id === null ? -1 : this.selectedEpisodes().findIndex((ep) => ep.id === id);
+  }
+
+  private episodeOfKey(key: string | null): Episode | null {
+    const index = key === null ? -1 : this.episodeIndexOf(key);
+    return index < 0 ? null : this.selectedEpisodes()[index];
   }
 
   protected hasExtraKey(key: string): boolean {
@@ -616,8 +814,27 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
   }
 
   protected moveExtraFocus(action: Action): boolean {
-    if (this.mode !== 'detail' || (action !== 'up' && action !== 'down')) return false;
+    if (this.mode !== 'detail') return false;
     const key = this.focusedKey();
+    // A row is far wider than its mark, so geometry alone would pick the
+    // detail actions above over the mark beside it.
+    if (action === 'left' || action === 'right') {
+      const onMark = key !== null && key.indexOf('ep-mark:') === 0;
+      if (key === null || this.episodeIndexOf(key) < 0 || onMark !== (action === 'left')) return false;
+      const cell = this.current()?.closest<HTMLElement>('.series-episode-cell');
+      this.place(cell?.querySelector<HTMLElement>(onMark ? '.episode-row' : '.episode-mark') ?? null, 'key');
+      return true;
+    }
+    if (action !== 'up' && action !== 'down') return false;
+    // Down from the seasons enters at the first episode, which the list may
+    // have scrolled away; mount it so the seasons' leave rule finds it.
+    if (action === 'down' && this.current()?.closest('.series-seasons') && this.selectedEpisodes().length
+        && !this.layer('detail').querySelector('[data-episode-index="0"]')) {
+      const list = this.layer('detail').querySelector<HTMLElement>('.series-detail');
+      this.episodeVirtualizer.ensureVisible(0, list?.clientHeight || EPISODE_VIEWPORT_FALLBACK);
+      this.renderDetail(false);
+      return false;
+    }
     const current = key === null ? -1 : this.episodeIndexOf(key);
     if (current < 0) return false;
     const episodes = this.selectedEpisodes();
@@ -630,10 +847,10 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
       list?.clientHeight || EPISODE_VIEWPORT_FALLBACK,
     );
     this.renderDetail(false);
+    // Up and Down keep to the column, the rows or their watched marks.
+    const cell = this.layer('detail').querySelector<HTMLElement>(`[data-episode-index="${next}"]`);
     this.place(
-      this.layer('detail').querySelector<HTMLElement>(
-        `[data-episode-index="${next}"] [data-focusable]`,
-      ),
+      cell?.querySelector<HTMLElement>(key!.indexOf('ep-mark:') === 0 ? '.episode-mark' : '.episode-row') ?? null,
       'key',
     );
     return true;
@@ -654,9 +871,9 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
   }
 
   // Where the episode list starts inside the scrolling detail page, i.e. the
-  // header the virtualizer has to skip before item 0. Both share an
-  // offsetParent (the page is statically positioned), so the difference is the
-  // in-content distance and stays correct while the page is scrolled.
+  // header the virtualizer has to skip before item 0. The page is positioned,
+  // so it is the list's offsetParent and offsetTop is the in-content distance,
+  // which stays correct while the page is scrolled.
   private episodeListStart(
     scroller: HTMLElement | null,
     list: HTMLElement | null,
@@ -669,12 +886,19 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
   }
 }
 
+function episodeText(ep: Episode): ProgramText {
+  return { title: ep.title, description: ep.plot };
+}
+
 function resumeSearchMeta(entry: ResumeEntry): SearchMeta | undefined {
+  const ids: SearchMeta = {};
+  if (entry.imdbId) ids.imdbId = entry.imdbId;
+  if (entry.tmdbId) ids.tmdbId = entry.tmdbId;
   if (entry.season !== undefined && entry.episode !== undefined) {
-    return { season: entry.season, episode: entry.episode };
+    return { season: entry.season, episode: entry.episode, ...ids };
   }
   const label = EPISODE_LABEL.exec(entry.name);
-  return label ? { season: Number(label[2]), episode: Number(label[3]) } : undefined;
+  return label ? { season: Number(label[2]), episode: Number(label[3]), ...ids } : undefined;
 }
 
 function resumeEpisodeCode(entry: ResumeEntry): string {

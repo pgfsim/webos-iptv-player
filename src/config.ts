@@ -39,12 +39,21 @@ export const CONFIG = {
     // Longer than a native smooth reveal takes to bring its row in on a TV.
     REVEAL_SETTLE_MS: 800,
     EDGE_SCROLL_DWELL_MS: 400,
+    // A round detail action's name stays open this long after the pointer
+    // slips off it onto nothing, so a wobbling hand doesn't make it collapse.
+    ICON_NAME_HOLD_MS: 400,
+    // How long a round detail action's name takes to slide open (CSS matches).
+    ICON_NAME_SLIDE_MS: 200,
     EDGE_SCROLL_ZONE_PX: 64,
     // Edge scroll starts slow for precise stops and eases up to the top
     // speed over the ramp while the pointer stays on the same edge.
     EDGE_SCROLL_MIN_SPEED_PX_PER_SECOND: 600,
     EDGE_SCROLL_MAX_SPEED_PX_PER_SECOND: 2400,
     EDGE_SCROLL_RAMP_MS: 2500,
+    // The Guide's timeline edge-scrolls in steps, a row or a half hour,
+    // slow enough to stop on the one wanted, on the same ramp.
+    TIMELINE_EDGE_MIN_STEPS_PER_SECOND: 2,
+    TIMELINE_EDGE_MAX_STEPS_PER_SECOND: 8,
     // A track that reached its end under a resting pointer may still grow,
     // such as search results loading more: watch it this long to resume.
     EDGE_SCROLL_PARK_MS: 3000,
@@ -56,19 +65,28 @@ export const CONFIG = {
     DEFAULT_PLAYER_OSD_TIMEOUT_MS: 5000,
     BUFFER_LENGTH: 30,
     MANIFEST_TIMEOUT: 5000,
+    // Streams remembered per session as offering no variant choice, so a
+    // Video quality skips their master read.
+    NO_CHOICE_MEMORY: 500,
     MANIFEST_MAX_BYTES: 256 * 1024,
     // Long live SegmentTimelines need a larger budget so the parser receives
     // complete MPD XML.
     MPD_MAX_BYTES: 1024 * 1024,
     // A master or MPD the page was refused is read again through the bundled
-    // service, which may still be starting. DASH holds the Luna load for it,
-    // so its budget is shorter.
+    // service, which may still be starting. DASH, and HLS whose Video quality
+    // needs the variants, hold the Luna load for it, so their budget is shorter.
     MANIFEST_SERVICE_GRACE_MS: 3000,
     DASH_MANIFEST_SERVICE_TIMEOUT: 2500,
     DASH_MANIFEST_SERVICE_GRACE_MS: 500,
     // Opening a loopback proxy session; the first open may cold-start the service.
     PROXY_OPEN_TIMEOUT: 5000,
     PROXY_FIRST_OPEN_TIMEOUT: 8000,
+    // Longer than the service's own 5 s settingsservice wait, so its answer wins.
+    ASPECT_RATIO_TIMEOUT: 7000,
+    // Per load: retries of a videooutput write that found no connected media
+    // or failed.
+    ASPECT_RATIO_RETRY_MS: 1000,
+    ASPECT_RATIO_RETRIES: 3,
     // Under the service's 2-minute idle expiry, so a paused player keeps its session.
     PROXY_TOUCH_INTERVAL: 45000,
     // A channel with HTTP headers starts no further step after this long, so
@@ -84,7 +102,23 @@ export const CONFIG = {
     // full-width number does not feel stalled once it can no longer grow.
     DEFAULT_NUMBER_ENTRY_OSD_TIMEOUT_MS: 1200,
     CHANNEL_NUMBER_MAX_DIGITS: 4,  // fallback cap until the channel count is known
-    SEEK_STEP: 30,              // seconds per Left/Right press while seeking catch-up or live DVR
+    // Seconds per consecutive Left/Right press while seeking VOD, catch-up, or
+    // live DVR; the step grows the longer the user keeps pressing one way.
+    SEEK_STEPS: [10, 30, 60, 120, 300] as readonly number[], // seconds; one tier per SEEK_STEP_HOLD held
+    SEEK_STEP_HOLD: 500, // ms of one direction held before the step grows a tier
+    SEEK_MAX_STEP_FRACTION: 0.05, // a step never exceeds this share of the seekable span
+    SEEK_COMMIT_DELAY: 800, // ms after the last press before the accumulated seek is applied
+    // Keys stop a seek target short of the end, so a held Right never
+    // finishes a movie or drops a catch-up back to live.
+    SEEK_END_PAD: 2, // seconds
+    // A playlist channel naming a movie file seeks only below this length;
+    // a longer one is a live stream reporting a placeholder duration.
+    MOVIE_FILE_MAX_DURATION: 24 * 60 * 60, // seconds
+    MOVIE_FILE_RESUME_MAX_ITEMS: 50,       // resume points kept for playlist movie files
+    SEEK_PREVIEW_WIDTH: 320,    // px; the seek-bar preview frame (and the thumbnail size we ask servers for)
+    SEEK_PREVIEW_DEBOUNCE: 150, // ms between preview image requests while the target moves
+    SEEK_PREVIEW_FETCH_TIMEOUT: 8000, // ms for a thumbnail manifest or sidecar
+    SUBTITLE_FETCH_TIMEOUT: 10000, // ms for one self-rendered subtitle playlist or segment
     HLS_MAX_RECOVERIES: 3,      // bounded hls.js fatal-error retries before giving up → next channel
     STALL_POLL_MS: 2000,        // native stall watchdog: currentTime poll interval
     STALL_FREEZE_TICKS: 5,      // ~10s frozen before the first in-place reload
@@ -139,8 +173,14 @@ export const CONFIG = {
     MAX_RETAINED_PROGRAMMES: 120_000,
     // Visibility and mapping edits arrive one per keypress; coalesce them.
     CHANNEL_CHANGE_RELOAD_DELAY: 2000,
+    // AI program genres stopped by a channel or lock edit start over once edits pause this long.
+    GENRE_RESTART_DELAY_MS: 5000,
     // Longest stretch of reading the cached guide before input gets a turn.
     CACHE_DECODE_SLICE_MS: 16,
+    // A guide whose feed ended early is fetched again no sooner than this,
+    // unless forced: a feed that always ends early would otherwise reload on
+    // every Guide visit.
+    INCOMPLETE_RETRY_MS: 30 * 60 * 1000,
   },
 
   // Xtream Movies/Series catalog + resume tuning.
@@ -214,12 +254,20 @@ export const CONFIG = {
     PREWARM_READ_TIMEOUT_MS: 10_000,
     // Latest the background index build waits for an idle period.
     PREWARM_IDLE_TIMEOUT_MS: 5000,
-    INITIAL_RESULTS: 200,       // first ranked results published per group
-    EXPANSION_FACTOR: 5,        // grow retained results near a virtual window boundary
-    RESULT_CAP: 50_000,         // final per-group cap after progressive expansion
-    DELIVERED_KEEP_FACTOR: 4,   // record items kept per shown result before a new epoch
-    DELIVERED_KEEP_MIN: 2_000,  // record items always kept per group
+    RESULTS: 100,               // ranked results shown per group
+    // Fuzzy matches join a group's ranking while it has fewer direct matches.
+    FUZZY_FILL: 200,
+    DELIVERED_KEEP: 2_000,      // record items kept per group before a new epoch
     HISTORY_MAX_ENTRIES: 10,    // recent searches kept
+    // AI query expansion waits for typing to pause this long.
+    EXPANSION_DELAY_MS: 700,
+    EXPANSION_MAX: 6,           // AI alternatives kept per query
+  },
+
+  NETWORK: {
+    // A download times out when it makes no progress for its own timeout; this
+    // only bounds one that keeps trickling in.
+    DOWNLOAD_CAP_MS: 15 * 60 * 1000,
   },
 
   CHANNEL_HEALTH: {

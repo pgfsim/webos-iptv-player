@@ -1,4 +1,4 @@
-import type { Channel } from '../types';
+import type { Channel, VodQueueItem } from '../types';
 import { DRM_OPTION_KEYS } from '../services/drm-option-keys';
 
 // FNV-1a (32-bit) — fast, dependency-free, non-cryptographic. Good enough for a
@@ -66,7 +66,6 @@ export function channelIdentityUrl(ch: Channel): string {
 interface KeyMemo {
   identity: string;
   key?: string;
-  legacy?: string;
 }
 
 // Every boot keys each channel several times (customization, indexes, EPG);
@@ -81,14 +80,6 @@ function keyMemo(ch: Channel): KeyMemo {
     keyMemos.set(ch, memo);
   }
   return memo;
-}
-
-// TODO(cleanup, post-1.9.0): remove after the released query-stripped keys no
-// longer need migration or compatibility lookup.
-export function legacyChannelKey(ch: Channel): string {
-  const memo = keyMemo(ch);
-  if (memo.legacy === undefined) memo.legacy = fnv1a(memo.identity.split('#')[0].split('?')[0]);
-  return memo.legacy;
 }
 
 /** Stable per-stream identity used by all channel-scoped data. */
@@ -154,4 +145,21 @@ export function channelStreamKey(ch: Channel): string {
  *  differ only by a token, such as one channel on two accounts. */
 export function channelExactStreamKey(ch: Channel): string {
   return fnv1a(channelExactStreamIdentity(ch));
+}
+
+type PreferenceVod = Pick<VodQueueItem, 'accountId' | 'kind' | 'itemId' | 'watchlistOwner'>;
+
+// Keys per-stream playback choices (audio, subtitles, aspect ratio): the VOD
+// item when one plays, else the channel.
+export function playbackPreferenceKey(channel: Channel | null, vod: PreferenceVod | null): string {
+  if (vod) return `vod:${vod.accountId}:${vod.kind}:${vod.itemId}`;
+  return channel ? channelKey(channel) : '';
+}
+
+// One aspect-ratio choice covers every episode of a series.
+export function aspectPreferenceKey(channel: Channel | null, vod: PreferenceVod | null): string {
+  if (vod?.kind === 'episode' && vod.watchlistOwner) {
+    return `vod:${vod.accountId}:series:${vod.watchlistOwner.itemId}`;
+  }
+  return playbackPreferenceKey(channel, vod);
 }

@@ -76,6 +76,9 @@ export interface M3UWorkerResponse {
   };
   /** The worker kept every channel it sent, chunks first, for the cache write. */
   held?: { token: string };
+  /** The header's catch-up was revoked: the first this many channels sent in
+   *  chunks still carry it and are to be cleared with revokeInheritedCatchup. */
+  catchupRevokedBefore?: number;
 }
 
 export type M3UWorkerChunk =
@@ -96,6 +99,12 @@ export type M3UWorkerChunk =
       chunks: number;
       channelsEmitted: number;
       channelsDropped: number;
+    }
+  | {
+      /** The first `before` channels sent took catch-up from the #EXTM3U
+       *  header, which a later channel's own attribute revoked. */
+      kind: 'catchupRevoked';
+      before: number;
     };
 
 export interface XMLTVWorkerRequest {
@@ -107,6 +116,8 @@ export interface XMLTVWorkerRequest {
     channelNames?: string[];
     retainChannelCatalog?: boolean;
     maxProgrammes?: number;
+    catchupIdChannelIds?: string[];
+    catchupIdChannelNames?: string[];
   };
   /** Keep the parsed guide so its cache write can run in the worker. */
   holdForCache?: boolean;
@@ -128,7 +139,7 @@ export interface XMLTVWorkerResponse {
 }
 
 export type XMLTVWorkerChunk =
-  | { kind: 'guide'; part: 'channels' | 'programmes'; blocks: string[] }
+  | { kind: 'guide'; part: 'channels' | 'programmes' | 'catchupIds'; blocks: string[] }
   | {
       kind: 'progress';
       attempt: number;
@@ -174,6 +185,32 @@ export interface SearchCachedProgrammes {
   runIds: string[];
   runCounts: Uint32Array;
   samples: SearchDocumentSamples;
+}
+
+/** A guide source in priority order; `record` is null while it has no loaded guide. */
+export interface SearchGuideSource {
+  url: string;
+  kind: 'manual' | 'm3u' | 'xtream';
+  playlistIds: string[];
+  record: SearchCacheRecord | null;
+}
+
+/**
+ * Programmes the worker matches to the cached channels itself, as the page's
+ * EpgService would, so the page walks no channel list for them.
+ */
+export interface SearchGuideProgrammes {
+  sources: SearchGuideSource[];
+  /** Saved guide mappings as [channel index, guide channel key]. */
+  mappings: Array<[number, string]>;
+  /** The page's own matches: channel index, guide channel key ('' for none), programme count. */
+  samples: Array<[number, string, number]>;
+}
+
+/** Each matched channel's programme run, in the worker's programme order. */
+export interface SearchProgrammeRuns {
+  channels: Uint32Array;
+  counts: Uint32Array;
 }
 
 /** Name documents read from a catalog-cache record. */
@@ -226,6 +263,7 @@ export interface SearchIndexRequest {
   chunk?: SearchIndexChunk;
   cachedChannels?: SearchCachedChannels;
   cachedProgrammes?: SearchCachedProgrammes;
+  guideProgrammes?: SearchGuideProgrammes;
   cachedMovies?: SearchCachedNames;
   cachedSeries?: SearchCachedNames;
   catalogMovies?: SearchCatalogRecord;
@@ -245,6 +283,8 @@ export interface SearchIndexResponse {
   persist?: SearchIndexCandidate[];
   /** Source records served from a prepared index vs folded from the record. */
   loaded?: { persisted: number; built: number };
+  /** The runs of a `guideProgrammes` request the worker matched. */
+  programmeRuns?: SearchProgrammeRuns;
 }
 
 /** A built source index, sized for the page's cache reservation. */
@@ -295,6 +335,13 @@ export interface SearchQueryRequest {
   includeCatalog: boolean;
   // False while the page still builds its program list.
   includeProgrammes?: boolean;
+  // AI alternatives of the query, which only fill slots its own matches left.
+  alternatives?: string[];
+  // Typing paused on the query: also rank its other-script spellings and
+  // translated genre words, which cost a keystroke too much.
+  settled?: boolean;
+  // An AI search keyword: whole words and word starts only, no typos.
+  strict?: boolean;
   /** The catalog items the page kept from earlier answers. */
   delivered?: SearchDeliveredCount;
 }
@@ -307,7 +354,6 @@ export interface SearchDeliveredCount {
 
 export interface SearchRankedIndices {
   indices: number[];
-  hasMore: boolean;
 }
 
 /**
@@ -326,6 +372,10 @@ export interface SearchQueryResponse {
   movies: SearchRankedIndices;
   series: SearchRankedIndices;
   items?: SearchDeliveredItems;
+  // The other queries (transliteration, alternatives) that added a result.
+  expanded?: string[];
+  // An unsettled query whose settled ranking would try more.
+  moreWhenSettled?: boolean;
 }
 
 export interface ListSearchIndexRequest {
@@ -365,6 +415,27 @@ export interface MappingSearchQueryRequest {
   sessionId: number;
   query: string;
   selectedId: string;
+  // With nothing but the selected entry containing the query, answer with up
+  // to this many entries whose names are most alike it.
+  similarLimit?: number;
+}
+
+export interface MappingRankedIndices extends SearchRankedIndices {
+  // The indices are names alike the query, not ones containing it.
+  similar?: boolean;
+}
+
+export interface MappingSimilarRequest {
+  owner: string;
+  sessionId: number;
+  name: string;
+  limit: number;
+}
+
+export interface MappingSimilarResponse {
+  indices: number[];
+  // The best entry has the same name, tags and spelling aside.
+  sameName: boolean;
 }
 
 export interface AppWorkerTasks {
@@ -397,11 +468,6 @@ export interface AppWorkerTasks {
   };
   'cache.measure-held': {
     request: { token: string };
-    response: number | null;
-  };
-  // TODO(cleanup, post-1.18.0): remove with migrateLegacyPlaylistCache.
-  'cache.migrate-playlist': {
-    request: { key: string; keyPath: string; timeoutMs: number };
     response: number | null;
   };
   'cache.release-held': {
@@ -446,7 +512,11 @@ export interface AppWorkerTasks {
   };
   'mapping-search.query': {
     request: MappingSearchQueryRequest;
-    response: SearchRankedIndices | null;
+    response: MappingRankedIndices | null;
+  };
+  'mapping-search.similar': {
+    request: MappingSimilarRequest;
+    response: MappingSimilarResponse | null;
   };
   'mapping-search.release': {
     request: ScopedSearchReleaseRequest;

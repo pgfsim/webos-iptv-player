@@ -17,6 +17,7 @@ import {
 } from '../services/luna-media';
 import { isLunaAvailable, type LunaRequestHandle } from '../services/luna';
 import { createLogger } from '../utils/logger';
+import type { BpsOption } from '../utils/video-quality';
 
 const log = createLogger('Player');
 
@@ -34,6 +35,8 @@ export interface LunaMediaElementOptions {
   transport?: LunaTransport;
   /** A loaded PlayReady DRM client, for protected DASH. */
   playReadyClientId?: string;
+  /** The Video quality's mediaOption bitrate range. */
+  bps?: BpsOption;
   /** The playback label (`session=… load=…`) its diag events carry. */
   label: string;
   /**
@@ -51,6 +54,8 @@ export interface LunaMediaElementOptions {
   onPlaybackError?: (code: number) => boolean;
   /** Called when the audio list or its selection changes, once loaded. */
   onAudioTracks?: () => void;
+  /** True when the caller placed the picture itself; skips setDisplayWindow. */
+  onDisplay?: () => boolean;
 }
 
 /** An audio rendition as UMS lists it; `index` is what selectTrack takes. */
@@ -378,7 +383,7 @@ export class LunaMediaElement {
     try {
       mediaId = await loadMedia(buildLoadParameters(
         this.options.uri, this.options.transport ?? 'HLS', __APP_ID__, windowId, this.options.headers,
-        this.options.playReadyClientId));
+        this.options.playReadyClientId, this.options.bps));
     } catch (error) {
       if (this.state === 'starting') this.fail('load_failed', errorCode(error), 'load');
       return;
@@ -497,6 +502,11 @@ export class LunaMediaElement {
   }
 
   private applyDisplay(): void {
+    if (this.options.onDisplay?.()) {
+      // The caller moved the picture, so the last direct placement is stale.
+      this.appliedDisplay = '';
+      return;
+    }
     const mediaId = this.lunaMediaId;
     // The live preview re-lays out every second; resend only a moved picture.
     const key = `${mediaId} ${JSON.stringify(this.display)}`;

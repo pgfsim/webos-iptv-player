@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import type { Channel } from '../types';
 import {
   NUMBER_ENTRY_OSD_TIMEOUT_MS_OPTIONS,
   LIVE_RECONNECT_ATTEMPT_OPTIONS,
@@ -10,18 +9,12 @@ import {
   StorageService,
   XTREAM_CATALOG_REFRESH_HOUR_OPTIONS,
 } from './storage-service';
-import { channelKey, legacyChannelKey } from '../utils/channel';
 import { CONFIG } from '../config';
 import {
   clearAllCachedData,
   getCachedStreamMime,
   setCachedStreamMime,
 } from './idb-cache';
-
-const ch = (over: Partial<Channel>): Channel => ({
-  id: '', name: '', logo: '', group: '', url: '', extras: null,
-  playlistIds: [], catchup: '', catchupSource: '', catchupDays: 0, ...over,
-});
 
 describe('StorageService', () => {
   beforeEach(async () => {
@@ -326,16 +319,9 @@ describe('StorageService', () => {
     expect(localStorage.length).toBe(0);
   });
 
-  it('round-trips playlists and backfills a stable id for legacy entries', () => {
+  it('round-trips playlists', () => {
     StorageService.setPlaylists([{ id: 'keep', name: 'A', url: 'http://a' }]);
     expect(StorageService.getPlaylists()).toEqual([{ id: 'keep', name: 'A', url: 'http://a' }]);
-
-    // A playlist saved before stable ids existed (no id field) gets one
-    // backfilled and persisted, so a second read returns the same id.
-    StorageService.set('playlists', [{ name: 'B', url: 'http://b' }]);
-    const got = StorageService.getPlaylists();
-    expect(got).toEqual([{ name: 'B', url: 'http://b', id: expect.any(String) }]);
-    expect(StorageService.getPlaylists()[0].id).toBe(got[0].id);
   });
 
   it('invalidates the channel cache and probed stream MIMEs when playlist configuration changes', async () => {
@@ -360,14 +346,7 @@ describe('StorageService', () => {
     ]);
   });
 
-  it('migrates the legacy EPG URL and sanitizes manual EPG sources', () => {
-    localStorage.setItem('iptv_epg_url', JSON.stringify('http://host/legacy.xml'));
-    expect(StorageService.getManualEpgSources()).toEqual([
-      { url: 'http://host/legacy.xml', playlistIds: [] },
-    ]);
-    expect(localStorage.getItem('iptv_epg_url')).toBeNull();
-    expect(localStorage.getItem('iptv_manual_epg_sources')).not.toBeNull();
-
+  it('sanitizes manual EPG sources', () => {
     StorageService.setManualEpgSources([
       { url: ' http://host/a.xml ', playlistIds: ['p1', 'p1'] },
       { url: 'http://host/a.xml', playlistIds: ['p2'] },
@@ -457,72 +436,6 @@ describe('StorageService', () => {
     expect(prefixed.length).toBeGreaterThan(0);
   });
 
-  describe('favorite key migration', () => {
-    it('re-keys legacy favorites (id||name) to channelKey, then is idempotent', () => {
-      StorageService.setFavorites(['fav1', 'fav2']); // legacy keys
-      const channels = [ch({ id: 'fav1', url: 'http://host/a' }), ch({ name: 'fav2', url: 'http://host/b' })];
-      StorageService.migrateFavoriteKeys(channels);
-      expect(StorageService.getFavorites()).toEqual([
-        channelKey(channels[0]),
-        channelKey(channels[1]),
-      ]);
-
-      // A second call must not touch favorites again (flag set).
-      StorageService.setFavorites(['untouched']);
-      StorageService.migrateFavoriteKeys(channels);
-      expect(StorageService.getFavorites()).toEqual(['untouched']);
-    });
-
-    it('waits for channels before migrating (and does not set the flag)', () => {
-      StorageService.setFavorites(['fav1']);
-      StorageService.migrateFavoriteKeys([]); // no channels yet → no-op
-      expect(StorageService.getFavorites()).toEqual(['fav1']);
-
-      const channels = [ch({ id: 'fav1', url: 'http://host/a' })];
-      StorageService.migrateFavoriteKeys(channels);
-      expect(StorageService.getFavorites()).toEqual([channelKey(channels[0])]);
-    });
-
-    it('drops a legacy favorite whose channel is no longer present', () => {
-      StorageService.setFavorites(['gone']);
-      StorageService.migrateFavoriteKeys([ch({ id: 'fav1', url: 'http://host/a' })]);
-      expect(StorageService.getFavorites()).toEqual([]);
-    });
-
-    it('migrates a unique query-stripped key to the query-aware stream key', () => {
-      const channel = ch({ url: 'http://host/a?id=1' });
-      StorageService.setFavorites([legacyChannelKey(channel)]);
-      StorageService.set('fav_url_keyed', true);
-
-      StorageService.migrateFavoriteKeys([channel]);
-
-      expect(StorageService.getFavorites()).toEqual([channelKey(channel)]);
-    });
-
-    it('preserves every channel matched by an ambiguous query-stripped key', () => {
-      const channels = [
-        ch({ url: 'http://host/a?id=1' }),
-        ch({ url: 'http://host/a?id=2' }),
-      ];
-      StorageService.setFavorites([legacyChannelKey(channels[0])]);
-      StorageService.set('fav_url_keyed', true);
-
-      StorageService.migrateFavoriteKeys(channels);
-
-      expect(StorageService.getFavorites()).toEqual(channels.map(channelKey));
-    });
-
-    it('preserves already-migrated keys when the completion flag is missing', () => {
-      const channel = ch({ url: 'http://host/a?id=1' });
-      StorageService.setFavorites([channelKey(channel)]);
-      StorageService.set('fav_url_keyed', true);
-
-      StorageService.migrateFavoriteKeys([channel]);
-
-      expect(StorageService.getFavorites()).toEqual([channelKey(channel)]);
-    });
-  });
-
   describe('audio preferences', () => {
     it('returns null when no choice is saved for a channel', () => {
       expect(StorageService.getAudioPref('ch1')).toBeNull();
@@ -541,15 +454,6 @@ describe('StorageService', () => {
       // A fresh read goes back to localStorage — no in-memory cache.
       expect(StorageService.getAudioPref('ch1')).toEqual({ name: 'Track 2', lang: 'l1' });
       expect(localStorage.getItem('iptv_audio_prefs')).toContain('Track 2');
-    });
-
-    it('reads a legacy channel key without rewriting it', () => {
-      StorageService.setAudioPref('old', { name: 'Track 1', lang: 'l1' });
-
-      expect(StorageService.getAudioPref('new', 'old')).toEqual({ name: 'Track 1', lang: 'l1' });
-      expect(JSON.parse(localStorage.getItem('iptv_audio_prefs') ?? '{}')).toEqual({
-        old: { name: 'Track 1', lang: 'l1' },
-      });
     });
 
     it('ignores an empty channel id', () => {
@@ -578,16 +482,6 @@ describe('StorageService', () => {
       expect(localStorage.getItem('iptv_subtitle_prefs')).toContain('Track 2');
     });
 
-    it('prefers the current key and falls back to a legacy key without rewriting', () => {
-      StorageService.setSubtitlePref('old', { off: true, name: '', lang: '' });
-      expect(StorageService.getSubtitlePref('new', 'old')).toEqual({ off: true, name: '', lang: '' });
-
-      StorageService.setSubtitlePref('new', { off: false, name: 'Track 1', lang: 'l1' });
-      expect(StorageService.getSubtitlePref('new', 'old'))
-        .toEqual({ off: false, name: 'Track 1', lang: 'l1' });
-      expect(JSON.parse(localStorage.getItem('iptv_subtitle_prefs') ?? '{}')).toHaveProperty('old');
-    });
-
     it('ignores an empty channel id', () => {
       StorageService.setSubtitlePref('', { off: true, name: '', lang: '' });
       expect(StorageService.getSubtitlePref('')).toBeNull();
@@ -608,22 +502,76 @@ describe('StorageService', () => {
       expect(StorageService.getSubtitleOffset('ch1')).toBe(0);
       expect(localStorage.getItem('iptv_subtitle_offsets')).not.toContain('ch1');
     });
-    it('prefers the current key and falls back to a legacy key without rewriting', () => {
-      StorageService.setSubtitleOffset('old', 1.5);
-      expect(StorageService.getSubtitleOffset('new', 'old')).toBe(1.5);
-
-      StorageService.setSubtitleOffset('new', -0.5);
-      expect(StorageService.getSubtitleOffset('new', 'old')).toBe(-0.5);
-      expect(JSON.parse(localStorage.getItem('iptv_subtitle_offsets') ?? '{}')).toHaveProperty('old');
-    });
     it('ignores an empty key', () => {
       StorageService.setSubtitleOffset('', 2);
       expect(StorageService.getSubtitleOffset('')).toBe(0);
     });
   });
+
+  describe('aspect ratio dirty flag', () => {
+    it('persists until cleared', () => {
+      expect(StorageService.getAspectDirty()).toBe(false);
+      StorageService.setAspectDirty(true);
+      expect(localStorage.getItem('iptv_aspect_dirty')).toBe('true');
+      expect(StorageService.getAspectDirty()).toBe(true);
+      StorageService.setAspectDirty(false);
+      expect(localStorage.getItem('iptv_aspect_dirty')).toBeNull();
+    });
+
+    it('survives an app reset, which leaves the TV ratio as it was', () => {
+      StorageService.setAspectDirty(true);
+      StorageService.set('theme', 'light');
+      StorageService.clearAll();
+      expect(StorageService.getAspectDirty()).toBe(true);
+      expect(localStorage.length).toBe(1);
+      StorageService.setAspectDirty(false);
+      StorageService.clearAll();
+      expect(localStorage.length).toBe(0);
+    });
+  });
+
+  describe('aspect ratios', () => {
+    it('defaults to auto and round-trips per key', () => {
+      expect(StorageService.getAspectRatio('ch1')).toBe('auto');
+      StorageService.setAspectRatio('ch1', 'zoom');
+      StorageService.setAspectRatio('vod:x1:vod:10', '4x3');
+      expect(StorageService.getAspectRatio('ch1')).toBe('zoom');
+      expect(StorageService.getAspectRatio('ch2')).toBe('auto');
+      expect(StorageService.getAspectRatio('vod:x1:vod:10')).toBe('4x3');
+    });
+    it('drops the entry when set back to auto', () => {
+      StorageService.setAspectRatio('ch1', '16x9');
+      StorageService.setAspectRatio('ch1', 'auto');
+      expect(StorageService.getAspectRatio('ch1')).toBe('auto');
+      expect(localStorage.getItem('iptv_aspect_ratios')).not.toContain('ch1');
+    });
+    it('ignores an unknown stored value', () => {
+      localStorage.setItem('iptv_aspect_ratios', JSON.stringify({ ch1: 'stretch' }));
+      expect(StorageService.getAspectRatio('ch1')).toBe('auto');
+    });
+  });
+
+  describe('video quality', () => {
+    it('defaults the setting to auto and ignores an unknown value', () => {
+      expect(StorageService.getVideoQuality()).toBe('auto');
+      StorageService.setVideoQuality('max1080');
+      expect(StorageService.getVideoQuality()).toBe('max1080');
+      localStorage.setItem('iptv_video_quality', JSON.stringify('max480'));
+      expect(StorageService.getVideoQuality()).toBe('auto');
+    });
+    it('keeps a pick per key and drops it when it follows the setting again', () => {
+      StorageService.setQualityOverride('ch1', { height: 720, bandwidth: 3000000 });
+      StorageService.setQualityOverride('ch2', 'auto');
+      expect(StorageService.getQualityOverride('ch1')).toEqual({ height: 720, bandwidth: 3000000 });
+      expect(StorageService.getQualityOverride('ch2')).toBe('auto');
+      StorageService.setQualityOverride('ch1', null);
+      expect(StorageService.getQualityOverride('ch1')).toBeNull();
+      expect(localStorage.getItem('iptv_quality_picks')).not.toContain('ch1');
+    });
+  });
 });
 
-import type { CatchupProgressEntry, ResumeEntry, WatchlistEntry } from '../types';
+import type { CatchupProgressEntry, ChannelResumeEntry, ResumeEntry, WatchlistEntry } from '../types';
 
 const resume = (over: Partial<ResumeEntry>): ResumeEntry => ({
   accountId: 'x1', kind: 'vod', itemId: '10', name: 'Movie One', poster: '', ext: 'mp4',
@@ -1010,6 +958,48 @@ describe('StorageService resume store', () => {
   });
 });
 
+describe('StorageService movie-file resume store', () => {
+  beforeEach(() => { localStorage.clear(); });
+
+  const point = (over: Partial<ChannelResumeEntry> = {}): ChannelResumeEntry =>
+    ({ channelKey: 'ck1', position: 600, duration: 1800, updatedAt: 1000, ...over });
+
+  it('round-trips a point per channel', () => {
+    StorageService.setChannelResume(point());
+    expect(StorageService.getChannelResume('ck1')).toEqual(point());
+    expect(StorageService.getChannelResume('ck2')).toBeNull();
+  });
+
+  it('drops the stored point near either end', () => {
+    StorageService.setChannelResume(point());
+    StorageService.setChannelResume(point({ position: CONFIG.CATCHUP.RESUME_MIN_SECS - 1 }));
+    expect(StorageService.getChannelResume('ck1')).toBeNull();
+    StorageService.setChannelResume(point());
+    StorageService.setChannelResume(point({ position: 1800 - CONFIG.CATCHUP.FINISH_PAD }));
+    expect(StorageService.getChannelResume('ck1')).toBeNull();
+  });
+
+  it('is cleared with Recently Watched', () => {
+    StorageService.setChannelResume(point());
+    StorageService.clearRecentlyWatched();
+    expect(StorageService.getChannelResume('ck1')).toBeNull();
+  });
+
+  it('keeps the newest points, evicting the oldest', () => {
+    const max = CONFIG.PLAYER.MOVIE_FILE_RESUME_MAX_ITEMS;
+    for (let i = 0; i < max; i++) {
+      StorageService.setChannelResume(point({ channelKey: `ch${String(i)}`, updatedAt: 1000 + i }));
+    }
+    // Rewriting one at the cap evicts nothing.
+    StorageService.setChannelResume(point({ channelKey: 'ch0', updatedAt: 1 }));
+    expect(StorageService.getChannelResume('ch0')).not.toBeNull();
+    StorageService.setChannelResume(point({ channelKey: 'ch-new', updatedAt: 5000 }));
+    expect(StorageService.getChannelResume('ch-new')).not.toBeNull();
+    expect(StorageService.getChannelResume('ch0')).toBeNull();
+    expect(StorageService.getChannelResume('ch1')).not.toBeNull();
+  });
+});
+
 describe('StorageService recently watched live store', () => {
   beforeEach(() => {
     localStorage.clear();
@@ -1044,7 +1034,7 @@ describe('StorageService recently watched live store', () => {
     StorageService.set('cached_playlist', { value: 'cache' });
     const original = Storage.prototype.setItem;
     let rejected = false;
-    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (key, value) {
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
       if (!rejected && key === 'iptv_recently_watched_live') {
         rejected = true;
         throw new DOMException('quota', 'QuotaExceededError');
@@ -1087,12 +1077,14 @@ describe('StorageService catchup progress store', () => {
   });
 
   it('round-trips a catchup progress entry', () => {
-    StorageService.setCatchupProgress(mkEntry({ title: 'Program Alpha', description: 'Summary', icon: 'http://host/a' }), 7, baseNow);
+    StorageService.setCatchupProgress(mkEntry({
+      title: 'Program Alpha', description: 'Summary', icon: 'http://host/a', catchupId: 'p1',
+    }), 7, baseNow);
     const got = StorageService.getCatchupProgress('ck1', baseNow - HOUR, baseNow);
     expect(got).not.toBeNull();
     expect(got!.position).toBe(60);
     expect(got!.completed).toBe(false);
-    expect(got).toMatchObject({ title: 'Program Alpha', description: 'Summary', icon: 'http://host/a' });
+    expect(got).toMatchObject({ title: 'Program Alpha', description: 'Summary', icon: 'http://host/a', catchupId: 'p1' });
   });
 
   it('migrates catchup progress keys when an EPG offset changes', () => {
@@ -1264,27 +1256,6 @@ describe('StorageService catchup progress store', () => {
       expect(StorageService.getCatchupProgressList('ck1', baseNow)).toEqual([]);
     });
 
-    it('reads a legacy key without rewriting and prefers current-key progress', () => {
-      const progStart = baseNow - HOUR;
-      StorageService.setCatchupProgress(
-        mkEntry({ channelKey: 'old', progStart, position: 60 }),
-        7,
-        baseNow,
-      );
-      expect(StorageService.getCatchupProgressList('new', baseNow, 'old')[0]?.position).toBe(60);
-
-      StorageService.setCatchupProgress(
-        mkEntry({ channelKey: 'new', progStart, position: 120 }),
-        7,
-        baseNow,
-      );
-      const list = StorageService.getCatchupProgressList('new', baseNow, 'old');
-      expect(list).toHaveLength(1);
-      expect(list[0].position).toBe(120);
-      expect(JSON.parse(localStorage.getItem('iptv_catchup_progress') ?? '{}'))
-        .toHaveProperty(`old|${progStart}`);
-    });
-
     it('excludes expired entries', () => {
       const progEnd = baseNow + HOUR;
       StorageService.setCatchupProgress(mkEntry({ progEnd }), 1, baseNow);
@@ -1401,22 +1372,6 @@ describe('StorageService channel customization store', () => {
     StorageService.setShowHiddenChannels(true);
     expect(StorageService.getShowHiddenChannels()).toBe(true);
   });
-  it('migrates a legacy last channel index and key into one record', () => {
-    localStorage.setItem('iptv_last_channel', '3');
-    localStorage.setItem('iptv_last_channel_key', JSON.stringify('k1'));
-
-    expect(StorageService.getLastChannel()).toEqual({ index: 3, key: 'k1' });
-    expect(JSON.parse(localStorage.getItem('iptv_last_channel')!)).toEqual({ index: 3, key: 'k1' });
-    expect(localStorage.getItem('iptv_last_channel_key')).toBeNull();
-  });
-
-  it('drops the legacy key on write', () => {
-    localStorage.setItem('iptv_last_channel_key', JSON.stringify('k1'));
-    StorageService.setLastChannel({ index: 1, key: 'k2' });
-    expect(localStorage.getItem('iptv_last_channel_key')).toBeNull();
-    expect(StorageService.getLastChannel()).toEqual({ index: 1, key: 'k2' });
-  });
-
   it('treats a malformed last channel record as absent', () => {
     localStorage.setItem('iptv_last_channel', '{"index":');
     expect(StorageService.getLastChannel()).toBeNull();

@@ -5,12 +5,14 @@ import type { Channel } from '../types';
 import type { CachedRecord, SearchCacheKey, SearchCacheReader } from './search-cache-reader';
 import { SearchCacheError } from './search-cache-reader';
 import { SearchWorkerIndex } from './search-index';
+import { packCatalog } from '../services/catalog-cache-codec';
 import type {
   SearchCacheRecord,
   SearchCachedNames,
   SearchIndexRequest,
   SearchQueryRequest,
 } from './tasks';
+import { SEARCH_INDEX_FORMAT } from './search-source-index';
 
 interface PostedSources {
   channels?: string[][];
@@ -76,7 +78,7 @@ class MemoryReader implements SearchCacheReader {
   writeFailure: string | null = null;
 }
 
-const PLAYLIST_REF: SearchCacheRecord = { store: 'playlist-cache', key: 'combined', timestamp: 10 };
+const PLAYLIST_REF = { store: 'playlist-cache', key: 'combined', timestamp: 10 } satisfies SearchCacheRecord;
 const EPG_REF = { url: 'http://host/epg', timestamp: 20 };
 const VOD_REF: SearchCacheRecord = { store: 'catalog-cache', key: 'a|vod_all', timestamp: 30 };
 
@@ -184,6 +186,55 @@ function cachedRequest(channels: Channel[], selection: Uint32Array): SearchIndex
 describe('SearchWorkerIndex with cached documents', () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('matches the cached channels to the guide itself and answers with their programme runs', async () => {
+    const { channels, selection } = displayedChannels();
+    const memory = reader();
+    memory.records.set('epg-cache|http://host/epg', {
+      url: EPG_REF.url,
+      timestamp: 20,
+      data: { channels: { e1: { name: 'Alpha News' }, e3: { name: 'Alpha Kids' } }, programmes },
+    });
+    const index = new SearchWorkerIndex(memory);
+    const guideKey = (id: string): string => `${encodeURIComponent(EPG_REF.url)}::${id}`;
+    const guide = (samples: Array<[number, string, number]>): SearchIndexRequest => ({
+      sessionId: 1,
+      guideProgrammes: {
+        sources: [{
+          url: EPG_REF.url,
+          kind: 'manual',
+          playlistIds: [],
+          record: { store: 'epg-cache', key: EPG_REF.url, timestamp: EPG_REF.timestamp },
+        }],
+        mappings: [],
+        samples,
+      },
+    });
+    index.index({ sessionId: 1, reset: true });
+    const { cachedChannels } = cachedRequest(channels, selection);
+    expect(await index.index({ sessionId: 1, cachedChannels })).toMatchObject({ accepted: true });
+
+    const response = await index.index(guide([[1, guideKey('e1'), 2], [2, '', 0]]));
+    expect(response.unresolved).toBeUndefined();
+    expect(Array.from(response.programmeRuns!.channels)).toEqual([1, 3]);
+    expect(Array.from(response.programmeRuns!.counts)).toEqual([2, 1]);
+    expect((await index.query(query(1, 'evening')))?.programmes.indices).toEqual([1]);
+
+    expect((await index.index(guide([[1, guideKey('e3'), 1]]))).unresolved)
+      .toEqual([{ source: 'programmes', reason: 'sample_mismatch' }]);
+  });
+
+  it('leaves the guide matching to the page when the channels were posted', async () => {
+    const { channels } = displayedChannels();
+    const index = new SearchWorkerIndex(reader());
+    post(index, 1, { channels: postedDocuments(channels) });
+    const response = await index.index({
+      sessionId: 1,
+      guideProgrammes: { sources: [], mappings: [], samples: [] },
+    });
+    expect(response.unresolved).toEqual([{ source: 'programmes', reason: 'channels_unresolved' }]);
+    expect(response.programmeRuns).toBeUndefined();
   });
 
   it('clears failed programmes but keeps the previous catalog until its post lands', async () => {
@@ -379,7 +430,7 @@ describe('SearchWorkerIndex with cached documents', () => {
   });
 
   it('rejects a programme run whose list no longer matches', async () => {
-    const { channels, selection } = displayedChannels();
+    const { channels } = displayedChannels();
     const runs = new ProgrammeRuns();
     runs.add(1, { url: EPG_REF.url, id: 'e1', timestamp: EPG_REF.timestamp }, 3);
     const index = new SearchWorkerIndex(reader());
@@ -501,7 +552,7 @@ describe('SearchWorkerIndex with persisted source indexes', () => {
       },
     });
     expect(response.unresolved).toBeUndefined();
-    expect(response.persist?.map(candidate => candidate.key)).toEqual(['catalog-cache|a|vod_all|31|v1']);
+    expect(response.persist?.map(candidate => candidate.key)).toEqual([`catalog-cache|a|vod_all|31|v${SEARCH_INDEX_FORMAT}`]);
     expect(sourceReads(memory)).toEqual(['read:a|vod_all']);
     expect((await index.query(query(1, 'alpha')))?.movies.indices).toEqual([1]);
   });
@@ -509,7 +560,7 @@ describe('SearchWorkerIndex with persisted source indexes', () => {
   it('ignores a stored index of another format or a broken shape', async () => {
     const memory = reader();
     await persisted(memory);
-    const key = 'catalog-cache|a|vod_all|30|v1';
+    const key = `catalog-cache|a|vod_all|30|v${SEARCH_INDEX_FORMAT}`;
     const stored = memory.records.get(`search-index-cache|${key}`)!;
     for (const broken of [
       { ...stored, format: 0 },
@@ -582,11 +633,11 @@ describe('SearchWorkerIndex with persisted source indexes', () => {
     expect(await index.persist({
       entries: [
         { key: candidate.key, prefix: candidate.prefix, fields: { expiresAt: 5, bytes: 9 } },
-        { key: 'catalog-cache|other|1|v1', prefix: 'catalog-cache|other|', fields: {} },
+        { key: `catalog-cache|other|1|v${SEARCH_INDEX_FORMAT}`, prefix: 'catalog-cache|other|', fields: {} },
       ],
     })).toEqual({ written: [candidate.key] });
     expect(memory.records.get(`search-index-cache|${candidate.key}`))
-      .toMatchObject({ key: candidate.key, expiresAt: 5, bytes: 9, format: 1 });
+      .toMatchObject({ key: candidate.key, expiresAt: 5, bytes: 9, format: SEARCH_INDEX_FORMAT });
   });
 
   it('prewarms with the timestamp the cache metadata records', async () => {
@@ -597,7 +648,7 @@ describe('SearchWorkerIndex with persisted source indexes', () => {
     const response = await index.prewarm({
       sources: [{ store: 'catalog-cache', key: 'a|vod_all' }],
     });
-    expect(response.persist.map(candidate => candidate.key)).toEqual(['catalog-cache|a|vod_all|30|v1']);
+    expect(response.persist.map(candidate => candidate.key)).toEqual([`catalog-cache|a|vod_all|30|v${SEARCH_INDEX_FORMAT}`]);
     expect(memory.log).toEqual(['read:entry:catalog-cache:a|vod_all', 'count:search-index-cache', 'read:a|vod_all']);
   });
 
@@ -658,7 +709,7 @@ describe('SearchWorkerIndex with catalog records', () => {
       .toBeUndefined();
 
     const first = await index.query({ ...query(1, 'alpha'), limit: 1 });
-    expect(first?.movies).toEqual({ indices: [0], hasMore: true });
+    expect(first?.movies).toEqual({ indices: [0] });
     expect(first?.items).toEqual({ epoch: 1, movies: [[0, items[0]]], series: [] });
 
     const more = await index.query({ ...query(1, 'alpha'), delivered: { epoch: 1, movies: 1, series: 0 } });
@@ -837,6 +888,43 @@ describe('SearchWorkerIndex with catalog records', () => {
       idField: 'streamId',
       ids: ['3'],
     })).toBeNull();
+  });
+
+  it.each(['read', 'written'] as const)('delivers %s record items with exactly their stored fields', async (path) => {
+    const stored = [
+      { accountId: 'a', streamId: '1', name: 'Alpha One', categoryId: 'c1', rating: '7', containerExtension: 'mp4' },
+      { accountId: 'a', streamId: '2', name: 'Alpha Two', categoryId: '7', rating: 7, genre: 'Drama' },
+      { accountId: 'a', streamId: '3', name: 'Alpha Three', categoryId: null, containerExtension: 'mp4', genre: 'Drama' },
+    ];
+    const record = { key: 'a|vod_all', timestamp: 30, data: structuredClone(stored) };
+    const index = new SearchWorkerIndex(new MemoryReader(new Map<string, CachedRecord>(
+      path === 'read' ? [['catalog-cache|a|vod_all', record]] : [],
+    )));
+    if (path === 'written') index.retainCatalogRecord('catalog-cache', record);
+    index.index({ sessionId: 1, reset: true });
+    await index.index({ sessionId: 1, catalogMovies: { record: VOD_REF, concealment: null } });
+
+    const delivered = (await index.query(query(1, 'alpha')))?.items?.movies ?? [];
+    expect(delivered.sort((a, b) => a[0] - b[0])).toStrictEqual(stored.map((item, i) => [i, item]));
+  });
+
+  // Fork: the worker writes catalogs packed by column.
+  it('searches a packed catalog it just wrote, as items sharing their strings', async () => {
+    const memory = catalogReader();
+    const index = new SearchWorkerIndex(memory);
+    const list = [
+      { accountId: 'a', streamId: '1', name: 'Alpha One', categoryId: 'c1', containerExtension: 'mkv' },
+      { accountId: 'a', streamId: '2', name: 'Beta Two', categoryId: 'c2', containerExtension: 'mp4' },
+      { accountId: 'a', streamId: '3', name: 'Alpha Three', categoryId: 'c1', containerExtension: 'mkv' },
+    ];
+    index.retainCatalogRecord('catalog-cache', { key: 'a|vod_all', timestamp: 40, data: packCatalog(list) });
+    const kept = await index.catalogList({ ...VOD_REF, timestamp: 40 }) as typeof list;
+    expect(kept).toEqual(list);
+    expect(memory.log).not.toContain('read:a|vod_all');
+
+    index.index({ sessionId: 1, reset: true });
+    await index.index({ sessionId: 1, catalogMovies: { record: { ...VOD_REF, timestamp: 40 }, concealment: null } });
+    expect((await index.query(query(1, 'alpha')))?.movies.indices.sort()).toEqual([0, 2]);
   });
 
   it('starts a new epoch when the page lost a delivery', async () => {

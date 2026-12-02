@@ -4,6 +4,7 @@ import { CONFIG } from './config';
 import { KeyHandler } from './navigation/key-handler';
 import { PlaylistService } from './services/playlist-service';
 import { EpgService } from './services/epg-service';
+import { ProgramGenres } from './services/program-genres';
 import { ChannelHealthService } from './services/channel-health';
 import { StorageService } from './services/storage-service';
 import {
@@ -25,7 +26,7 @@ import { EpgGrid } from './components/epg-grid';
 import { Settings, type SaveAction } from './components/settings';
 import { Sidebar } from './components/sidebar';
 import { PlayerMenu } from './components/player-menu';
-import { TabBar, type Section, sectionForView } from './components/tab-bar';
+import { TabBar, type Section, sectionForView, syncTabBarOverArt } from './components/tab-bar';
 import { Movies } from './components/movies';
 import { Series } from './components/series';
 import { Search } from './components/search';
@@ -153,6 +154,7 @@ class App {
           this.livePreview.selectChannel(idx, catchup, scope, mode),
         onChannelsChanged: () => {
           this.player.syncCurrentIndex();
+          ProgramGenres.scopeChanged();
           this.scheduleEpgReload();
         },
         onEpgMappingChanged: () => this.scheduleEpgReload(),
@@ -215,7 +217,10 @@ class App {
     this.settings = new Settings(
       this.views.settings,
       (action) => this.onSettingsSaved(action),
-      () => this.player.syncCurrentIndex(),
+      () => {
+        this.player.syncCurrentIndex();
+        ProgramGenres.scopeChanged();
+      },
       () => this.openReminderManager('settings'),
       () => this.openParentalControls(),
       (name, proceed) => this.authorizeLiveEditing(name, proceed),
@@ -229,8 +234,13 @@ class App {
     );
 
     this.player.init($('#video-player') as HTMLVideoElement);
-    this.pictureShape = new PictureShapeFix(() => this.player.getVideoElement(), StorageService.getFixPictureShape());
+    this.pictureShape = new PictureShapeFix(
+      () => this.player.getVideoElement(),
+      StorageService.getFixPictureShape(),
+      () => this.player.getAspectRatio() === 'auto',
+    );
     this.pictureShape.start();
+    this.player.onAspectModeChange(() => this.pictureShape?.aspectChanged());
     this.livePreview = new LivePreview($('#live-preview')!, {
       channelView: this.views.channels,
       player: this.player,
@@ -269,6 +279,8 @@ class App {
       () => this.player.getCurrentIndex(),
       (idx, catchup, scope) => this.playChannel(idx, catchup, scope),
       () => this.player.getCurrentCatchupStart(),
+      // The OSD's Green hint gives way to the sidebar's favorite.
+      () => this.player.refreshOsd(),
     );
     this.menu = new PlayerMenu(
       this.views.player,
@@ -284,6 +296,14 @@ class App {
       (rate) => this.player.setPlaybackRate(rate),
       () => this.player.subtitleSearchAvailable(),
       () => this.player.openSubtitleSearch(),
+      () => this.player.getAspectRatio(),
+      (mode) => this.player.setAspectRatio(mode),
+      () => this.player.getQualityMenu(),
+      (pick) => this.player.setQualityOverride(pick),
+      () => this.player.subtitleTranslationLabel(),
+      (target) => this.player.translateSubtitles(target),
+      () => this.player.refreshOsd(),
+      () => this.player.subtitleTranslationLanguages(),
     );
 
     this.movies = new Movies(this.views.movies, {
@@ -613,9 +633,12 @@ class App {
   private queueDeviceSetupSync(): Promise<void> {
     this.deviceSetupSync = this.deviceSetupSync
       .then(async () => {
-        if (await SetupClient.applyPendingActions()) {
-          await this.onSettingsSaved('reload');
-        }
+        // Subtitle and AI settings need no reload; an open Settings form
+        // shows them at once, so its Save can't write the old values back.
+        // Settings may sit under Reminders, which returns to it without a
+        // re-render; updating its form while hidden keeps a later Save right.
+        const reload = await SetupClient.applyPendingActions(changed => this.settings.applyExternalChanges(changed));
+        if (reload) await this.onSettingsSaved('reload');
       })
       .catch(err => log.error('Device setup sync failed:', err));
     return this.deviceSetupSync;
@@ -945,8 +968,8 @@ class App {
         this.tabBar.setSections(false);
         this.tabBar.setAccounts([], '');
         this.channelList.render();
-        this.showView('settings');
         this.settings.render();
+        this.showView('settings');
         showToast(t('app.welcome'));
         return;
       }
@@ -1096,8 +1119,8 @@ class App {
       log.error('loadData failed:', err);
       // Someone already browsing what arrived keeps their place.
       if (this.userActions === actionsAtStart && this.isCurrentView('channels')) {
-        this.showView('settings');
         this.settings.render();
+        this.showView('settings');
       }
       showToast(t('app.loadFailed'));
     } finally {
@@ -1206,6 +1229,9 @@ class App {
     this.player.closeSubtitleSearch(); // never let the subtitle overlay linger across a view change
     this.player.closeSubtitleOffset(); // never let the subtitle-sync overlay linger across a view change
     this.epgGrid.dismissPrompt(); // never let the catch-up prompt linger across a view change
+    if (name !== 'epg') this.epgGrid.releaseTranslation();
+    if (name !== 'channels') this.channelList.releaseTranslation();
+    if (name !== 'search') this.search.releaseTranslation();
     this.search.dismissPrompt();
     this.settings.dismissPrompt();
     this.reminderManager.dismissPrompt();
@@ -1213,6 +1239,8 @@ class App {
       if (key === name) show(el);
       else hide(el);
     }
+    syncTabBarOverArt();
+    if (name === 'search') this.search.syncTranslation();
 
     if (name === 'player') {
       if (this.viewStack[this.viewStack.length - 1] !== name) this.viewStack.push(name);
@@ -1351,6 +1379,9 @@ class App {
     const details = this.searchDetailViews.size;
     this.searchDetailViews.clear();
     this.showView(rv);
+    // Search can set reminders and the guide can learn its time zone while
+    // hidden; the guide repaints only what changed.
+    if (rv === 'epg') this.epgGrid.render();
     if (reopen) this[reopen].leaveDeepLink();
     const account = this.activeXtreamAccount();
     log.debug(
@@ -1411,10 +1442,12 @@ class App {
     this.channelList.render();
     // A Guide opened before its programs arrived shows none until redrawn.
     if (this.isCurrentView('epg')) this.epgGrid.render();
+    else this.epgGrid.releaseStaleChannels();
     this.livePreview.refresh();
     this.player.refreshOsd();
     void this.search.refreshPrograms();
     this.searchPrewarm.schedule('epg');
+    ProgramGenres.schedule();
   }
 
   private openReminderManager(origin: 'settings' | 'epg'): void {
@@ -1595,6 +1628,7 @@ class App {
       this.player.syncCurrentIndex();
       this.search.invalidateCatalog();
     }
+    ProgramGenres.scopeChanged();
     const current = this.viewStack[this.viewStack.length - 1];
     if (current === 'channels') this.channelList.render();
     else if (current === 'epg') this.epgGrid.render();
@@ -1803,7 +1837,8 @@ class App {
         } else if (this.menu.visible) {
           // Let the menu step out of its audio sub-menu before closing.
           if (!this.menu.handleBack()) this.menu.hide();
-        } else if (!this.player.hideOsdForBack() && !this.livePreview.returnFromFullscreen(true)) {
+        } else if (!this.player.cancelScrub() && !this.player.hideOsdForBack()
+            && !this.livePreview.returnFromFullscreen(true)) {
           this.player.handleAction('back');
         }
         return;

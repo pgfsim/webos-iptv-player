@@ -8,6 +8,10 @@ import {
   SEARCH_M3U,
   enterTab,
   type Page,
+  fakeAiConfig,
+  NOW,
+  startClock,
+  xmltvTime,
 } from './helpers';
 
 // Channel customization: the in-place edit mode on the Live channel list —
@@ -25,16 +29,9 @@ const BACK = 461;
 
 function key(page: Page, keyCode: number): Promise<void> {
   return page.evaluate(
-    (k) => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: k, bubbles: true })),
+    (k) => { document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: k, bubbles: true })); },
     keyCode,
   );
-}
-
-function xmltvDate(date: Date): string {
-  const part = (value: number): string => String(value).padStart(2, '0');
-  return `${String(date.getUTCFullYear())}${part(date.getUTCMonth() + 1)}${
-    part(date.getUTCDate())
-  }${part(date.getUTCHours())}${part(date.getUTCMinutes())}${part(date.getUTCSeconds())} +0000`;
 }
 
 function names(page: Page): Promise<string[]> {
@@ -67,6 +64,17 @@ test('yellow enters edit mode and shows the color-key hints; yellow again leaves
 
   await key(page, YELLOW);
   await expect(page.locator('.edit-hints')).toHaveCount(0);
+});
+
+test('the edit toolbar buttons use the app font, like the hints beside them', async ({ page }) => {
+  await boot(page);
+  await key(page, YELLOW);
+  const fonts = await page.locator('.edit-hints').evaluate(toolbar => ({
+    label: getComputedStyle(toolbar.querySelector('span.edit-hint')!).fontFamily,
+    buttons: Array.from(toolbar.querySelectorAll('button.edit-action'), b => getComputedStyle(b).fontFamily),
+  }));
+  expect(fonts.buttons.length).toBeGreaterThan(0);
+  for (const font of fonts.buttons) expect(font).toBe(fonts.label);
 });
 
 test('the edit toolbar fits every locale with both EPG actions', async ({ page }) => {
@@ -275,7 +283,7 @@ test('leaving edit mode through the tab bar keeps hidden channels out of Search'
   await enterTab(page, 'search');
   await page.locator('.tab-bar-search-input').fill('Beta News');
 
-  await expect(page.locator('.search-channel-row')).toHaveCount(0);
+  await expect(page.locator('.search-channel-tile')).toHaveCount(0);
   await expect(page.locator('.edit-hints')).toHaveCount(0);
 });
 
@@ -342,7 +350,8 @@ test('back cancels an open rename without changing the name', async ({ page }) =
 });
 
 test('maps a channel to an XMLTV entry and keeps the override after reload', async ({ page }) => {
-  const now = Date.now();
+  await startClock(page);
+  const now = NOW.getTime();
   const playlist = SEARCH_M3U.replace('#EXTM3U', '#EXTM3U url-tvg="http://host/guide.xml"');
   const guideChannels = Array.from({ length: 120 }, (_, index) => {
     const number = String(index + 1).padStart(3, '0');
@@ -355,8 +364,8 @@ test('maps a channel to an XMLTV entry and keeps the override after reload', asy
     body: `<?xml version="1.0" encoding="UTF-8"?><tv>
 <channel id="guide-beta"><display-name>Guide Beta</display-name></channel>
 ${guideChannels}
-<programme channel="guide-beta" start="${xmltvDate(new Date(now - 86_400_000))}"
-           stop="${xmltvDate(new Date(now + 86_400_000))}">
+<programme channel="guide-beta" start="${xmltvTime(new Date(now - 86_400_000))}"
+           stop="${xmltvTime(new Date(now + 86_400_000))}">
   <title>Beta Programme</title>
 </programme>
 </tv>`,
@@ -503,6 +512,63 @@ ${guideChannels}
     expect(localizedLayout.buttonsCenter, locale)
       .toBeCloseTo(localizedLayout.controlsCenter, 0);
   }
+});
+
+test('the EPG picker lists similar names and an AI suggestion when no name contains the search', async ({ page }) => {
+  const playlist = SEARCH_M3U.replace('#EXTM3U', '#EXTM3U url-tvg="http://host/guide.xml"');
+  await routePlaylist(page, playlist);
+  await page.route('**/guide.xml', route => route.fulfill({
+    status: 200,
+    contentType: 'application/xml',
+    body: `<?xml version="1.0" encoding="UTF-8"?><tv>
+<channel id="alpha.news.uk"><display-name>Alpha-News UK HD</display-name></channel>
+<channel id="alpha.newsroom"><display-name>Alpha-Newsroom</display-name></channel>
+<channel id="delta.sports"><display-name>Delta Sports</display-name></channel>
+</tv>`,
+  }));
+  const sent: string[] = [];
+  await page.route('http://ai.test/v1/chat/completions', (route) => {
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
+    if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+    const body = JSON.parse(route.request().postData() || '{}') as { messages: Array<{ role: string; content: string }> };
+    sent.push(body.messages.find(m => m.role === 'user')?.content || '');
+    return route.fulfill({ status: 200, headers: cors, contentType: 'application/json',
+      body: JSON.stringify({ choices: [{ message: { content: '{"matches":[{"number":1,"confidence":"high"}]}' } }] }) });
+  });
+  await seedPlaylist(page);
+  await page.addInitScript((config) => {
+    localStorage.setItem('iptv_llm', config);
+  }, fakeAiConfig());
+  const guideResponse = page.waitForResponse('**/guide.xml');
+  await page.goto('/');
+  await guideResponse;
+  await liveLoaded(page);
+  await page.mouse.move(1, 1);
+
+  await key(page, YELLOW);
+  await focusChannel(page, 0);
+  await key(page, ENTER);
+  await page.locator('[data-epg-action]').click();
+  await expect(page.locator('.epg-mapping-caption')).toHaveText('Similar names');
+  const first = page.locator('[data-epg-position="1"]');
+  await expect(first.locator('.epg-mapping-ai')).toHaveText('AI suggestion');
+  await expect(first.locator('.epg-mapping-name')).toHaveText('Alpha-News UK HD');
+  await expect(page.locator('[data-epg-position="2"] .epg-mapping-name')).toHaveText('Alpha-Newsroom');
+  await expect(page.locator('.epg-mapping-ai')).toHaveCount(1);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain('Channel: Alpha News');
+  expect(sent[0]).toContain('1. Alpha-News UK HD (alpha.news.uk)');
+  expect(sent[0]).not.toContain('Delta Sports');
+
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await expect(first).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.epg-mapping-picker')).toHaveCount(0);
+  await expect.poll(async () => {
+    const records = await readUserDataStore<{ epgChannelId?: string }>(page, 'channel-state');
+    return records.some(record => record.value.epgChannelId?.endsWith('::alpha.news.uk'));
+  }).toBe(true);
 });
 
 test('red moves a channel into another group', async ({ page }) => {

@@ -7,6 +7,8 @@ import {
   PLAYLIST_URL,
   SAMPLE_M3U,
   type Page,
+  startClock,
+  runTimers,
 } from './helpers';
 
 interface StartupProbe {
@@ -140,6 +142,7 @@ test('channels render while service startup is pending without duplicate work', 
   await routePlaylist(page);
   await seedPlaylist(page);
   await installStartupHarness(page, { visibility: 'hidden' });
+  await startClock(page);
 
   await page.goto('/');
   await liveLoaded(page);
@@ -157,7 +160,8 @@ test('channels render while service startup is pending without duplicate work', 
   await releaseServiceStart(page);
   await expect.poll(async () => (await startupProbe(page)).subscriptions).toBe(1);
   await expect.poll(() => uploadLists).toBe(1);
-  await page.waitForTimeout(250);
+  // A duplicate start or upload list would have followed by now.
+  await runTimers(page, 250);
   expect(await startupProbe(page)).toMatchObject({ starts: 1, subscriptions: 1 });
   expect(uploadLists).toBe(1);
 });
@@ -225,6 +229,7 @@ test('dev-mode query replaces the reminder fallback activity', async ({ page }) 
     route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }));
   await routePlaylist(page);
   await seedPlaylist(page);
+  await startClock(page);
   await page.addInitScript(() => {
     const now = Date.now();
     localStorage.setItem('iptv_reminders', JSON.stringify([{
@@ -288,7 +293,7 @@ test('an expired playlist cache boots at once and refreshes in the background', 
   // the cache's source signature, turning the reload into a cache miss.
   await page.addInitScript((url) => {
     if (!localStorage.getItem('iptv_playlists')) {
-      localStorage.setItem('iptv_playlists', JSON.stringify([{ name: 'Test', url }]));
+      localStorage.setItem('iptv_playlists', JSON.stringify([{ id: 'p1', name: 'Test', url }]));
     }
   }, PLAYLIST_URL);
   await page.route('**/playlist.m3u', async (route) => {
@@ -325,7 +330,7 @@ test('a reload asked for during a background refresh shows its progress at once'
   const refreshGate = new Promise<void>(resolve => { releaseRefresh = resolve; });
   await page.addInitScript((url) => {
     if (!localStorage.getItem('iptv_playlists')) {
-      localStorage.setItem('iptv_playlists', JSON.stringify([{ name: 'Test', url }]));
+      localStorage.setItem('iptv_playlists', JSON.stringify([{ id: 'p1', name: 'Test', url }]));
     }
   }, PLAYLIST_URL);
   await page.route('**/playlist.m3u', async (route) => {

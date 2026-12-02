@@ -23,7 +23,7 @@ import {
   runViewReopenCycle,
   installUniqueGroupFixture,
   installM3USearchFixture,
-  measureHostedXMLTVPipelineComparison,
+  measureHostedXMLTVPipelineBenchmark,
   startTvRendererRssSampler,
   runM3USearchBenchmark,
   assertM3USearchBenchmark,
@@ -260,7 +260,6 @@ async function installFixture(client) {
     accountId: ACCOUNT_ID,
     epgUrl: EPG_URL,
     backupKey: BACKUP_KEY,
-    directStorage: true,
   });
 }
 
@@ -595,7 +594,7 @@ async function runTvBenchmark() {
     const retained = summarizeRetainedMemory(beforeReopen.usedSize, reopenHeap);
     assertRetainedMemory(retained);
     const heap = await client.call('Runtime.getHeapUsage');
-    const xmltvPipeline = await measureHostedXMLTVPipelineComparison({
+    parsers.xmltvPipeline = await measureHostedXMLTVPipelineBenchmark({
       scale: SCALE,
       deviceIp: resolveConfiguredDeviceIp(),
       appId: APP_ID,
@@ -608,8 +607,6 @@ async function runTvBenchmark() {
       delay: (milliseconds) =>
         new Promise((resolve) => setTimeout(resolve, milliseconds)),
     });
-    parsers.xmltvPipelineBuffered = xmltvPipeline.buffered;
-    parsers.xmltvPipeline = xmltvPipeline.streaming;
     // Runs last of the in-page work: its multi-megabyte feed would otherwise
     // skew the reopen heap samples measured above.
     parsers.xmltvCatalog = await measureXMLTVCatalogBenchmark(SCALE, {
@@ -702,7 +699,7 @@ async function runTvBenchmark() {
           });
           const tx = db.transaction('playlist-cache', 'readonly');
           const cached = await new Promise((resolve, reject) => {
-            const request = tx.objectStore('playlist-cache').get('combined-v4');
+            const request = tx.objectStore('playlist-cache').get('combined-v5');
             request.onsuccess = () => resolve(request.result);
             request.onerror = () => reject(request.error);
           });

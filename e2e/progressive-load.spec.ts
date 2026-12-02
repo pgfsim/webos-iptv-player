@@ -1,14 +1,18 @@
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
 import {
   PLAYLIST_URL, test, expect, enterTab, routeLiveManifest, routePlaylist, seedPlaylist, type Page,
+  afterQueuedTasks, settled, routeFakeAi,
+  pinClock, runTimers, startClock,
+  CONFIG,
 } from './helpers';
+import { startFaultServer } from './fixtures/fault-server';
 
 // A large playlist shows its first channels while the rest still downloads,
 // and the remote works on them from the start.
 
 const HEAD_CHANNELS = 3000;
 const TOTAL_CHANNELS = 6000;
+// Arriving channels redraw at most this often.
+const ARRIVAL_RENDER_MS = CONFIG.PLAYLIST_ARRIVAL_RENDER_MS;
 
 function channelLines(from: number, to: number, name = 'Channel'): string {
   let text = '';
@@ -34,54 +38,29 @@ interface HeldPlaylist {
 }
 
 // Sends the head of the playlist with the full Content-Length, then holds the
-// tail until release().
+// tail until released; once silenced, holds whole responses.
 async function serveHeldPlaylist(header = '#EXTM3U', name = 'Channel'): Promise<HeldPlaylist> {
-  const head = Buffer.from(header + '\n' + channelLines(0, HEAD_CHANNELS, name));
-  const tail = Buffer.from(channelLines(HEAD_CHANNELS, TOTAL_CHANNELS, name));
-  let release!: () => void;
-  const released = new Promise<void>(resolve => (release = resolve));
-  const held: Array<() => void> = [];
-  const responses: http.ServerResponse[] = [];
+  const head = header + '\n' + channelLines(0, HEAD_CHANNELS, name);
+  const body = head + channelLines(HEAD_CHANNELS, TOTAL_CHANNELS, name);
+  const headers = { 'content-type': 'application/x-mpegurl' };
   let silent = false;
-  const server = http.createServer((_req, res) => {
-    responses.push(res);
-    if (silent) {
-      held.push(() => {
-        res.writeHead(200, { 'access-control-allow-origin': '*', 'content-type': 'application/x-mpegurl' });
-        res.end(Buffer.concat([head, tail]));
-      });
-      return;
-    }
-    res.writeHead(200, {
-      'access-control-allow-origin': '*',
-      'content-type': 'application/x-mpegurl',
-      'content-length': String(head.length + tail.length),
-    });
-    res.write(head);
-    let sent = false;
-    const send = () => {
-      if (sent) return;
-      sent = true;
-      res.end(tail);
-    };
-    held.push(send);
-    void released.then(send);
-  });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as AddressInfo).port;
+  const server = await startFaultServer(() => silent
+    ? { headers, body, holdHeaders: true }
+    : { headers, body, stallAfterBytes: Buffer.byteLength(head) });
   return {
-    url: `http://127.0.0.1:${String(port)}/big.m3u`,
-    requests: () => held.length,
-    releaseRequest: index => held[index](),
-    release,
+    url: server.url('/big.m3u'),
+    requests: () => server.hits(),
+    releaseRequest: index => server.release(index),
+    release: () => server.release(),
     silenceNext: () => { silent = true; },
-    failRequest: index => responses[index].destroy(),
-    close: () => {
-      release();
-      server.closeAllConnections();
-      return new Promise<void>(resolve => server.close(() => resolve()));
-    },
+    failRequest: index => server.cut(index),
+    close: () => server.close(),
   };
+}
+
+// Resolves when App finishes handling a playlist load, superseded or not.
+function loadDataEnded(page: Page): Promise<unknown> {
+  return page.waitForEvent('console', (message) => message.text().includes('[App] loadData:'));
 }
 
 async function seedAutoPlay(page: Page): Promise<void> {
@@ -98,12 +77,23 @@ const headShown = (page: Page) =>
 const focusedKey = (page: Page) =>
   page.locator('.channel-main .channel-item.focused').getAttribute('data-key');
 
+// CHANNEL_BATCH_SIZE in src/parsers/m3u-loader.ts: the head arrives in
+// whole batches, and the rest of the last one waits for the tail.
+const HEAD_ARRIVED = Math.floor(HEAD_CHANNELS / 512) * 512;
+
+// Every batch of the head is in and redrawn, so no batched redraw is pending.
+const headRedrawn = (page: Page) => expect.poll(async () => {
+  await runTimers(page, ARRIVAL_RENDER_MS);
+  return (await page.locator('.channel-count').textContent() ?? '').replace(/\D/g, '');
+}).toBe(String(HEAD_ARRIVED));
+
 test('the arriving channel list takes keys and keeps its place over auto-play', async ({ page }) => {
   const playlist = await serveHeldPlaylist();
   try {
     await routeLiveManifest(page);
     await seedAutoPlay(page);
     await seedPlaylist(page, playlist.url);
+    await startClock(page);
     await page.goto('/');
 
     await expect(page.locator('#view-channels')).toBeVisible();
@@ -121,7 +111,7 @@ test('the arriving channel list takes keys and keeps its place over auto-play', 
     await expect(page.locator('.channel-count')).toContainText(/6\D?000/);
     await expect(page.locator('.tab-bar-progress.active')).toHaveCount(0);
     // Auto-play would have taken the screen from the user who started browsing.
-    await page.waitForTimeout(500);
+    await runTimers(page, 500);
     await expect(page.locator('#view-player')).toBeHidden();
     expect(await focusedKey(page)).toBe(moved);
   } finally {
@@ -152,7 +142,7 @@ async function playChannelFive(page: Page, playlist: HeldPlaylist): Promise<void
   await page.addInitScript((url) => {
     if (localStorage.getItem('iptv_playlists')) return;
     localStorage.setItem('iptv_auto_play', 'true');
-    localStorage.setItem('iptv_playlists', JSON.stringify([{ name: 'Test', url }]));
+    localStorage.setItem('iptv_playlists', JSON.stringify([{ id: 'p1', name: 'Test', url }]));
   }, playlist.url);
   await page.goto('/');
   await headShown(page);
@@ -170,7 +160,7 @@ async function playChannelFive(page: Page, playlist: HeldPlaylist): Promise<void
 async function setPlaylists(page: Page, urls: string[]): Promise<void> {
   await page.evaluate((list) => {
     localStorage.setItem('iptv_playlists', JSON.stringify(
-      list.map((url, i) => ({ name: `Source ${String(i + 1)}`, url }))));
+      list.map((url, i) => ({ id: `p${String(i + 1)}`, name: `Source ${String(i + 1)}`, url }))));
   }, urls);
 }
 
@@ -264,6 +254,7 @@ test('a list that starts over under an early auto-play marks nothing as playing'
 test('a reminder launch tunes its channel instead of an early auto-play', async ({ page }) => {
   const playlist = await serveHeldPlaylist();
   try {
+    await startClock(page);
     await playChannelFive(page, playlist);
     await page.addInitScript(() => {
       const params = sessionStorage.getItem('launchParams');
@@ -287,12 +278,14 @@ test('a reminder launch tunes its channel instead of an early auto-play', async 
 
     await expect.poll(() => playlist.requests()).toBe(2);
     await headShown(page);
-    await page.waitForTimeout(500);
+    // An early auto-play would have opened the player by now.
+    await runTimers(page, 500);
     await expect(page.locator('#view-player')).toBeHidden();
     playlist.releaseRequest(1);
     await expect(page.locator('.osd-channel-name')).toHaveText('Channel 5');
-    // The last channel never started ahead of the reminder's.
-    expect(tuned.length).toBeGreaterThan(0);
+    // The last channel never started ahead of the reminder's. The OSD can name
+    // the channel before the player requests its stream.
+    await expect.poll(() => tuned.length).toBeGreaterThan(0);
     expect(tuned.filter(url => !url.endsWith('/Channel5.m3u8'))).toEqual([]);
   } finally {
     await playlist.close();
@@ -324,12 +317,49 @@ test('Parental Controls opened before the channels arrive lists their groups onc
   }
 });
 
+test('a Find with AI check survives the channels finishing their load', async ({ page }) => {
+  const playlist = await serveHeldPlaylist();
+  let release: () => void = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await routeFakeAi(page, async (user) => {
+    await held;
+    const { items } = JSON.parse(user) as { items: Array<{ i: number; name: string }> };
+    return { flagged: items.filter(item => item.name === 'Group 3')
+      .map(item => ({ i: item.i, verdict: 'adult', confidence: 'high' })) };
+  });
+  try {
+    await routeLiveManifest(page);
+    await seedPlaylist(page, playlist.url);
+    await page.goto('/');
+    await headShown(page);
+    await enterTab(page, 'settings');
+    await page.locator('#manage-parental-controls').click();
+    const pin = page.locator('.parental-pin-prompt .parental-pin-input');
+    await pin.fill('1234');
+    await expect(page.locator('.parental-pin-prompt h2')).toContainText('Confirm');
+    await pin.fill('1234');
+    const view = page.locator('#view-parental-controls');
+    await expect(view.locator('[data-parental-group]').filter({ hasText: 'Group 3' })).toHaveCount(1);
+    await view.locator('[data-parental-ai]').click();
+    await page.locator('.confirmation-prompt [data-confirm-action="confirm"]').click();
+    await expect(view.locator('[data-parental-ai]')).toContainText('0/1');
+
+    playlist.releaseRequest(0);
+    await expect(page.locator('.tab-bar-progress.active')).toHaveCount(0);
+    release();
+    await expect(page.locator('.suggestion-review-row')).toHaveText([/Group 3/]);
+  } finally {
+    await playlist.close();
+  }
+});
+
 test('a pointer click while the channels arrive also keeps auto-play away', async ({ page }) => {
   const playlist = await serveHeldPlaylist();
   try {
     await routeLiveManifest(page);
     await seedAutoPlay(page);
     await seedPlaylist(page, playlist.url);
+    await startClock(page);
     await page.goto('/');
 
     await expect(page.locator('.tab-bar-progress.active')).toHaveCount(1);
@@ -338,7 +368,7 @@ test('a pointer click while the channels arrive also keeps auto-play away', asyn
 
     playlist.release();
     await expect(page.locator('.tab-bar-progress.active')).toHaveCount(0);
-    await page.waitForTimeout(500);
+    await runTimers(page, 500);
     await expect(page.locator('#view-player')).toBeHidden();
     await expect(page.locator('#view-settings')).toBeVisible();
   } finally {
@@ -352,6 +382,7 @@ test('a wheel scroll over the arriving channels also keeps auto-play away', asyn
     await routeLiveManifest(page);
     await seedAutoPlay(page);
     await seedPlaylist(page, playlist.url);
+    await startClock(page);
     await page.goto('/');
 
     await expect(page.locator('.tab-bar-progress.active')).toHaveCount(1);
@@ -361,7 +392,7 @@ test('a wheel scroll over the arriving channels also keeps auto-play away', asyn
 
     playlist.release();
     await expect(page.locator('.tab-bar-progress.active')).toHaveCount(0);
-    await page.waitForTimeout(500);
+    await runTimers(page, 500);
     await expect(page.locator('#view-player')).toBeHidden();
   } finally {
     await playlist.close();
@@ -381,8 +412,10 @@ test('a reload started while the channels arrive is not ended by the load it rep
     await expect(page.locator('.tab-bar-progress.active')).toHaveCount(1);
 
     // The replaced load finishing must leave the reload's progress and list alone.
+    const replacedDone = loadDataEnded(page);
     playlist.releaseRequest(0);
-    await page.waitForTimeout(1500);
+    await replacedDone;
+    await afterQueuedTasks(page);
     await expect(page.locator('.tab-bar-progress.active')).toHaveCount(1);
     await expect(page.locator('.channel-count')).not.toContainText(/6\D?000/);
 
@@ -422,18 +455,20 @@ test('settings saved while the channels arrive leave the background refresh for 
   const playlist = await serveHeldPlaylist();
   try {
     await seedPlaylist(page, playlist.url);
+    await startClock(page);
     await page.goto('/');
 
     await expect(page.locator('.tab-bar-progress.active')).toHaveCount(1);
     await page.locator('.tab-bar-item[data-section="settings"]').click();
     await page.locator('#save-settings').click();
     await expect(page.locator('#view-channels')).toBeVisible();
-    await page.waitForTimeout(1000);
+    // A refresh the save scheduled is due at once: it never refreshed.
+    await runTimers(page, 1000);
     expect(playlist.requests()).toBe(1);
 
     playlist.release();
     await expect(page.locator('.tab-bar-progress.active')).toHaveCount(0);
-    await page.waitForTimeout(500);
+    await runTimers(page, 500);
     expect(playlist.requests()).toBe(1);
   } finally {
     await playlist.close();
@@ -443,7 +478,7 @@ test('settings saved while the channels arrive leave the background refresh for 
 test('a Guide opened while the channels arrive shows the programs that load after them', async ({ page }) => {
   const playlist = await serveHeldPlaylist('#EXTM3U url-tvg="http://host/guide.xml"');
   try {
-    await page.clock.setFixedTime(new Date('2024-03-09T12:00:00Z'));
+    await pinClock(page);
     await page.route('**/guide.xml', route => route.fulfill({
       status: 200,
       contentType: 'application/xml',
@@ -526,7 +561,7 @@ test('a playlist read from the cache focuses its first channel', async ({ page }
   // Seed once: a new source id on reload would miss the cache.
   await page.addInitScript((url) => {
     if (!localStorage.getItem('iptv_playlists')) {
-      localStorage.setItem('iptv_playlists', JSON.stringify([{ name: 'Test', url }]));
+      localStorage.setItem('iptv_playlists', JSON.stringify([{ id: 'p1', name: 'Test', url }]));
     }
   }, PLAYLIST_URL);
   const cached = page.waitForEvent('console',
@@ -567,12 +602,13 @@ test('a source that fails partway takes its channels off the list at once', asyn
     waiting.silenceNext();
     await page.addInitScript((urls) => {
       localStorage.setItem('iptv_playlists', JSON.stringify(
-        urls.map((url, i) => ({ name: `Source ${String(i + 1)}`, url }))));
+        urls.map((url, i) => ({ id: `p${String(i + 1)}`, name: `Source ${String(i + 1)}`, url }))));
     }, [failing.url, waiting.url]);
+    await startClock(page);
     await page.goto('/');
     await headShown(page);
     // Past the batched redraw of the head, which would clear the rows anyway.
-    await page.waitForTimeout(1500);
+    await headRedrawn(page);
 
     failing.failRequest(0);
     await expect.poll(waiting.requests).toBe(1);
@@ -590,11 +626,12 @@ test('the source after a failed one shows its first channels at once and focuses
   try {
     await page.addInitScript((urls) => {
       localStorage.setItem('iptv_playlists', JSON.stringify(
-        urls.map((url, i) => ({ name: `Source ${String(i + 1)}`, url }))));
+        urls.map((url, i) => ({ id: `p${String(i + 1)}`, name: `Source ${String(i + 1)}`, url }))));
     }, [failing.url, next.url]);
+    await startClock(page);
     await page.goto('/');
     await headShown(page);
-    await page.waitForTimeout(1500);
+    await headRedrawn(page);
 
     failing.failRequest(0);
     const focused = page.locator('.channel-main .channel-item.focused .channel-name');
@@ -625,7 +662,7 @@ test('a failed load leaves someone browsing the arrived channels where they are'
     await failSecondSource(page);
     await page.addInitScript((urls) => {
       localStorage.setItem('iptv_playlists', JSON.stringify(
-        urls.map((url, i) => ({ name: `Source ${String(i + 1)}`, url }))));
+        urls.map((url, i) => ({ id: `p${String(i + 1)}`, name: `Source ${String(i + 1)}`, url }))));
     }, [first.url, second.url]);
     await page.goto('/');
     await headShown(page);
@@ -648,7 +685,7 @@ test('a failed load nobody browsed opens Settings', async ({ page }) => {
     await failSecondSource(page);
     await page.addInitScript((urls) => {
       localStorage.setItem('iptv_playlists', JSON.stringify(
-        urls.map((url, i) => ({ name: `Source ${String(i + 1)}`, url }))));
+        urls.map((url, i) => ({ id: `p${String(i + 1)}`, name: `Source ${String(i + 1)}`, url }))));
     }, [first.url, second.url]);
     await page.goto('/');
     await headShown(page);
@@ -719,12 +756,12 @@ test('settings applied during a reload leave a due guide refresh for after it', 
         JSON.stringify([{ url: 'http://host/guide.xml', playlistIds: [] }]));
     });
     await seedPlaylist(page, playlist.url);
+    await startClock(page);
     await page.goto('/');
     playlist.release();
     await expect(page.locator('.tab-bar-progress.active')).toHaveCount(0);
     await expect.poll(() => guideRequests).toBeGreaterThan(0);
-    await page.waitForTimeout(500);
-    const before = guideRequests;
+    const before = await settled(async () => guideRequests);
 
     // The failed guide is due again, but not before the reload is done.
     playlist.silenceNext();
@@ -734,8 +771,14 @@ test('settings applied during a reload leave a due guide refresh for after it', 
     await page.locator('.tab-bar-item[data-section="settings"]').click();
     await page.locator('#save-settings').click();
     await expect(page.locator('#view-channels')).toBeVisible();
-    await page.waitForTimeout(1000);
+    await runTimers(page, 1000);
     expect(guideRequests).toBe(before);
+
+    // The running load owns the guide refresh, so it comes once the reload is done.
+    // (This reload forces one anyway; the check is that the save left it running.)
+    playlist.releaseRequest(1);
+    await expect(page.locator('.tab-bar-progress.active')).toHaveCount(0);
+    await expect.poll(() => guideRequests).toBeGreaterThan(before);
   } finally {
     await playlist.close();
   }
@@ -755,8 +798,10 @@ test('a Search opened during a reload keeps its loading hint past the load it re
     await page.locator('.tab-bar-search-input').fill('Channel 5999');
     await expect(page.locator('.search-loading-more')).toBeVisible();
 
+    const replacedDone = loadDataEnded(page);
     playlist.releaseRequest(0);
-    await page.waitForTimeout(1500);
+    await replacedDone;
+    await afterQueuedTasks(page);
     await expect(page.locator('.search-loading-more')).toBeVisible();
     await expect(page.locator('#view-search .search-view')).toHaveAttribute('data-search-partial', 'true');
 
@@ -800,7 +845,7 @@ test('a Search opened while the channels arrive finds the ones that came after i
     await expect(page.locator('#view-search')).toBeVisible();
     await expect(page.locator('.search-results')).not.toContainText('Channel 5999');
     // More channels are on their way, so the results say they are not final.
-    await expect(page.locator('.search-results .search-channel-row, .search-results .search-channel-tile').first()).toBeVisible();
+    await expect(page.locator('.search-results .search-channel-tile').first()).toBeVisible();
     await expect(page.locator('.search-loading-more')).toBeVisible();
     await expect(page.locator('#view-search .search-view')).toHaveAttribute('data-search-partial', 'true');
 
