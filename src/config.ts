@@ -280,6 +280,15 @@ export const CONFIG = {
   },
 
   SEARCH: {
+    // Fork: Search's index is loaded in the background this long after the
+    // lists load, so the first open answers at once, but only while the TV
+    // has this much memory available: the load peaks some 160 MiB above the
+    // app's idle use, and the rest stays for the TV.
+    WARM_DELAY_MS: 20_000,
+    WARM_RETRY_MS: 60_000,
+    WARM_MAX_TRIES: 10,
+    WARM_MIN_AVAILABLE_MB: 260,
+    WARM_SETTLE_TIMEOUT_MS: 180_000,
     // Budget for the worker's IndexedDB reads before the page posts the index instead.
     CACHE_READ_TIMEOUT_MS: 1200,
     // A whole catalog record read off the UI thread, while other results already show.

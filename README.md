@@ -59,6 +59,12 @@ account blocked (HTTP 403). In this fork:
   rebuilding its index. The app reaches the files over loopback HTTP with
   a token it gets from the service over Luna. If the service is not
   there, everything is saved in the browser database as before.
+- **Search ready at the first open.** The app keeps Search's worker, and
+  the index in it, for as long as it runs, so reopening Search answers at
+  once. About 20 seconds after the lists load, the app also loads Search's
+  index out of view, but only while nothing plays and the TV has at least
+  260 MB of memory available, which the bundled service reads for it; it
+  tries again later otherwise.
 - **No genre or backdrop in the series list.** A series' genre and
   backdrop still show on its detail page, but the list leaves them out
   (about 1.7 MB on a large panel).

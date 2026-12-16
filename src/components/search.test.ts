@@ -4120,6 +4120,29 @@ describe('Search with worker-held catalog records', () => {
     expect(container.textContent).toContain('Alpha Movie');
   });
 
+  it('warms the record index out of view, so the first open reuses it (fork)', async () => {
+    playlistMock.channels = [chan('Alpha')];
+    syncRecords([vod('10', 'Alpha Movie')], [ser('s1', 'Alpha Series')]);
+    const view = mkSearch(mkHandlers());
+    expect(await view.warm(account, 5000)).toBe(true);
+    const engine = engineOf(view) as { pendingIndex: unknown; catalogLoading: boolean };
+    expect(engine.pendingIndex).toBeNull();
+    expect(engine.catalogLoading).toBe(false);
+    view.deactivate();
+    const resets = (): number => workerMock.run.mock.calls.filter(
+      ([task, payload]) => task === 'search.index' && (payload as SearchIndexRequest).reset,
+    ).length;
+    const warmed = resets();
+
+    await view.open(account);
+    await view.setQuery('alpha');
+
+    expect(resets()).toBe(warmed);
+    expect(catalogMock.syncAllVodStreams).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('Alpha Movie');
+    expect(container.textContent).toContain('Alpha Series');
+  });
+
   it('keeps the worker\'s record results when AI alternatives arrive while ranking falls back to the page', async () => {
     syncRecords([vod('10', 'Zorb Movie')]);
     Object.assign(playlistMock, { searchLocalRanked: vi.fn(() => ({ items: [] })) });
@@ -6162,5 +6185,20 @@ describe('Search resume', () => {
     const resumed = view.resume(account);
     expect(container.querySelector('.search-program-action')?.textContent).toBe('Reminder set');
     await resumed;
+  });
+});
+
+describe('Search warm (fork)', () => {
+  it('does not take over a session already open', async () => {
+    const { view } = await openWith();
+    expect(await view.warm(account, 5000)).toBe(false);
+    expect(view.active).toBe(true);
+  });
+
+  it('gives up when the session is closed while it loads', async () => {
+    const view = mkSearch(mkHandlers());
+    const warming = view.warm(account, 5000);
+    view.deactivate();
+    expect(await warming).toBe(false);
   });
 });

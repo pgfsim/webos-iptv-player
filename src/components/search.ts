@@ -230,6 +230,23 @@ export class Search {
     return this.engine.active;
   }
 
+  /**
+   * Fork: opens a session out of view and resolves once its index settles,
+   * true when it did. The worker keeps the index for the next open; the
+   * caller deactivates the session unless Search was opened meanwhile.
+   */
+  async warm(account: PlaylistEntry | null, timeoutMs: number): Promise<boolean> {
+    if (this.active) return false;
+    await this.open(account);
+    const until = Date.now() + timeoutMs;
+    for (;;) {
+      if (!this.engine.active) return false;
+      if (!this.engine.pendingIndex && !this.engine.catalogLoading) return true;
+      if (Date.now() >= until) return false;
+      await new Promise<void>(resolve => setTimeout(resolve, 500));
+    }
+  }
+
   get hasQuery(): boolean {
     return !!this.query.trim();
   }

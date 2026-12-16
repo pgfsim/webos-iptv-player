@@ -1,3 +1,5 @@
+import { retainAppWorker } from './workers/app-worker-client';
+import { availableMemoryMb } from './services/memory-state-client';
 import { openFileCache } from './services/file-cache-client';
 import './polyfills';
 import './engine-quirks';
@@ -132,6 +134,8 @@ class App {
   private loadGeneration = 0;
   private userActions = 0;
   private searchCatalogPreloadTimer: ReturnType<typeof setTimeout> | null = null;
+  private searchWarmTimer: ReturnType<typeof setTimeout> | null = null;
+  private searchWarmed = false;
   private hideArabic = StorageService.getHideArabic();
   private pictureShape: PictureShapeFix | null = null;
   private readonly epgRefresher = new EpgRefresher(
@@ -148,6 +152,9 @@ class App {
     log.info('Initializing app');
     // Fork: large caches live in the service's file store; reads wait for it.
     openFileCache();
+    // Fork: the worker keeps Search's index between opens; letting it go when
+    // idle made every open reload about 50 MB of lists, some 40 seconds.
+    retainAppWorker();
     await StorageService.init();
     ParentalControlService.reload();
     // The phone shows the recent and favorite channels as soon as they change.
@@ -829,6 +836,7 @@ class App {
       this.playlistRefresher.schedule(true);
       this.searchPrewarm.schedule('startup');
       this.scheduleSearchCatalogPreload();
+      this.scheduleSearchWarm(0);
       // The progress ends only once Live has all it shows.
       this.tabBar.endLoadProgress();
     } catch (err) {
@@ -1309,6 +1317,59 @@ class App {
       const account = this.activeXtreamAccount();
       if (account) void preloadSearchCatalog(account);
     }, CONFIG.XTREAM.SEARCH_CATALOG_PRELOAD_DELAY_MS);
+  }
+
+  // Fork: loads Search's index in the background, once, while nothing plays
+  // or shows Search and the TV has the memory for it, so the first open
+  // answers at once. Otherwise it tries again later, a few times.
+  private scheduleSearchWarm(tries: number): void {
+    if (this.searchWarmed || tries >= CONFIG.SEARCH.WARM_MAX_TRIES) return;
+    if (this.searchWarmTimer !== null) clearTimeout(this.searchWarmTimer);
+    const delay = tries ? CONFIG.SEARCH.WARM_RETRY_MS : CONFIG.SEARCH.WARM_DELAY_MS;
+    this.searchWarmTimer = setTimeout(() => {
+      this.searchWarmTimer = null;
+      void this.warmSearch().then((done) => {
+        if (!done) this.scheduleSearchWarm(tries + 1);
+      });
+    }, delay);
+  }
+
+  private searchBusy(): boolean {
+    return this.search.active || this.tabBar.searchOpen || this.loadingData
+      || this.isCurrentView('search') || this.isCurrentView('player')
+      || this.player.playingSummary() !== null;
+  }
+
+  // True once warmed, or when it never will be; false to try again.
+  private async warmSearch(): Promise<boolean> {
+    if (this.searchWarmed) return true;
+    if (this.searchBusy()) return false;
+    const availableMb = await availableMemoryMb();
+    if (availableMb === null) {
+      log.info('Search warm skipped', 'event=search.warm.skipped', 'reason=memory-unknown');
+      return true;
+    }
+    if (availableMb < CONFIG.SEARCH.WARM_MIN_AVAILABLE_MB) {
+      log.info('Search warm skipped', 'event=search.warm.skipped', 'reason=memory', `availableMb=${availableMb}`);
+      return false;
+    }
+    if (this.searchBusy()) return false;
+    const started = Date.now();
+    let warmed = false;
+    try {
+      warmed = await this.search.warm(this.activeXtreamAccount(), CONFIG.SEARCH.WARM_SETTLE_TIMEOUT_MS);
+    } catch (err) {
+      log.warn('Search warm failed', 'event=search.warm.failed', err);
+    }
+    // Opened by the user meanwhile: the session is theirs now.
+    if (!this.tabBar.searchOpen && !this.isCurrentView('search') && this.searchDetailViews.size === 0) {
+      this.search.deactivate();
+    }
+    if (warmed) {
+      this.searchWarmed = true;
+      log.info('Search warmed', 'event=search.warm.done', `availableMb=${availableMb}`, `elapsedMs=${Date.now() - started}`);
+    }
+    return warmed;
   }
 
   private loadedSourceIds(): string {
