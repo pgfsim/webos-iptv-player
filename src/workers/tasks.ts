@@ -694,6 +694,11 @@ export interface AppWorkerTasks {
     request: { token: string };
     response: void;
   };
+  /** Fork: the service file store's address, or null when there is none. */
+  'cache.file-store': {
+    request: { url: string | null };
+    response: void;
+  };
   'search.index': {
     request: SearchIndexRequest;
     response: SearchIndexResponse;

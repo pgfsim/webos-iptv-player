@@ -121,6 +121,9 @@ function addCatalogMetadata(item: VodItem | SeriesItem, source: Record<string, u
   const year = catalogYear(source.year) ?? catalogYear(source.releaseDate)
     ?? catalogYear(source.release_date) ?? catalogYear(source.releasedate);
   if (year !== null) item.year = year;
+  // Fork: a series list keeps neither, so a large panel's channels and both
+  // catalogs fit a 48 MB quota; the series detail still shows them.
+  if ('seriesId' in item) return;
   if (source.genre != null) {
     const genre = toStr(source.genre).trim();
     if (genre) item.genre = genre;

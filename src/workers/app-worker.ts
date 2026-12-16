@@ -10,6 +10,7 @@ import { IdbSearchCacheReader } from './search-cache-reader';
 import { ScopedSearchIndex } from './scoped-search-index';
 import type { AppWorkerTasks } from './tasks';
 import { planTidy } from '../services/channel-tidy';
+import { setFileCacheBase } from '../services/file-cache';
 
 const cacheDb = new IdbSearchCacheReader(typeof indexedDB === 'undefined' ? undefined : indexedDB);
 const searchIndex = new SearchWorkerIndex(cacheDb);
@@ -50,6 +51,10 @@ const handlers: WorkerTaskHandlers<AppWorkerTasks> = {
   'cache.measure-held': request => Promise.resolve(measureHeldValue(request.token)),
   'cache.release-held': (request) => {
     releaseHeldValue(request.token);
+    return Promise.resolve();
+  },
+  'cache.file-store': (request) => {
+    setFileCacheBase(request.url);
     return Promise.resolve();
   },
   'search.index': request => searchIndex.index(request),

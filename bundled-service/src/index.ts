@@ -22,6 +22,7 @@ import { registerReminderService } from './reminder/service';
 import { registerManifestFetchService } from './fetch/service';
 import { registerProxyService, startProxyStandalone } from './proxy/service';
 import { registerAspectService } from './aspect/service';
+import { registerFileStoreService } from './filestore/service';
 import { anonymousLunaCall } from './palmbus';
 import { createVolumeControl } from './companion/audio';
 import { installServiceLog, serviceLogDir } from './service-log';
@@ -68,6 +69,7 @@ if (Service) {
     registerManifestFetchService(service, APP_ID);
     registerProxyService(service, APP_ID);
     registerAspectService(service, APP_ID, lunaCall);
+    registerFileStoreService(service, APP_ID);
   } catch (e) {
     log.error('failed to register Luna service:', e);
     throw e;

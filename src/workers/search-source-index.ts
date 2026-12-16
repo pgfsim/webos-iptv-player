@@ -1,3 +1,4 @@
+import { fileCacheActive } from '../services/file-cache';
 import {
   CACHE_FORMAT,
   cacheRecordTimestamp,
@@ -599,8 +600,11 @@ export function sourceIndexCandidate(index: SourceIndex): SearchIndexCandidate {
   for (const view of [index.starts, index.stops, index.categories, index.titleKeys, index.groups, index.tagged]) {
     if (view) bytes += view.byteLength;
   }
-  return { key: index.key, prefix: index.prefix, bytes };
+  // Fork: with the file store, only a small stand-in takes browser storage.
+  return { key: index.key, prefix: index.prefix, bytes: fileCacheActive() ? FILE_INDEX_BYTES : bytes };
 }
+
+const FILE_INDEX_BYTES = 1024;
 
 /** A playlist entry's base name when its name has a front tag; null for one without. */
 export function taggedBaseName(index: SourceIndex, item: number): string | null {

@@ -3,7 +3,11 @@ import {
   cacheEntryMetaId, indexBelongsTo,
 } from '../services/idb-schema';
 import { isPackedEpgRecord } from '../services/epg-cache-codec';
-import { catalogChunkRange, joinCatalogRecord, putCatalogRecord, wholeCatalogKey } from '../services/catalog-chunks';
+import {
+  catalogChunkRange, isFileChunk, joinCatalogRecord, putCatalogRecord, wholeCatalogKey,
+} from '../services/catalog-chunks';
+import { dropCatalogWrite, keepCatalogWrite, loadFileChunks, storeCatalogFiles } from '../services/catalog-files';
+import { dropIndexFile, isIndexStub, keepIndexFile, loadIndexFile, storeIndexFile } from './index-files';
 import {
   joinPlaylistRecord,
   playlistChunkInfo,
@@ -11,6 +15,27 @@ import {
 } from '../services/playlist-chunks';
 
 const OPEN_TIMEOUT_MS = 5000;
+
+// Fork: a catalog whose chunks are files, joined once they are loaded.
+interface FileJoin {
+  fileJoin: { key: string; head: CachedRecord | undefined; parts: unknown[] };
+}
+
+function isFileJoin(value: unknown): value is FileJoin {
+  return !!value && typeof value === 'object' && 'fileJoin' in value;
+}
+
+async function withFiles(value: CachedRecord | FileJoin | null): Promise<CachedRecord | null> {
+  try {
+    if (isFileJoin(value)) {
+      const { key, head, parts } = value.fileJoin;
+      return joinCatalogRecord(key, head, await loadFileChunks(parts));
+    }
+    return isIndexStub(value) ? await loadIndexFile(value) : value;
+  } catch {
+    throw new SearchCacheError('read_failed');
+  }
+}
 
 export type CachedRecord = Record<string, unknown>;
 
@@ -102,9 +127,13 @@ export class IdbSearchCacheReader implements SearchCacheReader {
   ) {}
 
   read(record: SearchCacheKey, timeoutMs: number): Promise<CachedRecord | null> {
+    return this.readStored(record, timeoutMs).then(withFiles);
+  }
+
+  private readStored(record: SearchCacheKey, timeoutMs: number): Promise<CachedRecord | FileJoin | null> {
     const chunked = record.store === PLAYLIST_STORE && !!this.keyRange;
     let chunks: IDBRequest | null = null;
-    return this.run([record.store], 'readonly', timeoutMs, (tx) => {
+    return this.run<CachedRecord | FileJoin | null>([record.store], 'readonly', timeoutMs, (tx) => {
       const store = tx.objectStore(record.store);
       const head = store.get(record.key);
       // A chunked playlist comes back whole, as the readers expect it.
@@ -119,7 +148,9 @@ export class IdbSearchCacheReader implements SearchCacheReader {
       const parts = chunks as IDBRequest | null;
       const head = result && typeof result === 'object' ? result as CachedRecord : undefined;
       if (record.store === CATALOG_STORE && wholeCatalogKey(record.key)) {
-        return joinCatalogRecord(record.key, head, parts && !parts.error ? parts.result as unknown[] : []);
+        const stored = parts && !parts.error ? parts.result as unknown[] : [];
+        if (stored.some(isFileChunk)) return { fileJoin: { key: record.key, head, parts: stored } };
+        return joinCatalogRecord(record.key, head, stored);
       }
       if (!head) return null;
       if (record.store === EPG_STORE && !isPackedEpgRecord(head)) return null;
@@ -147,11 +178,41 @@ export class IdbSearchCacheReader implements SearchCacheReader {
   }
 
   /** Puts every value in one transaction, so all of them land or none does. */
-  writeAll(writes: CacheWrite[], timeoutMs: number): Promise<void> {
+  async writeAll(writes: CacheWrite[], timeoutMs: number): Promise<void> {
     if (!this.keyRange && writes.some(write => write.replaceIndexPrefix
       || (write.store === CATALOG_STORE && wholeCatalogKey(write.value?.key)))) {
-      return Promise.reject(new SearchCacheError('range_unavailable'));
+      throw new SearchCacheError('range_unavailable');
     }
+    // Fork: large catalogs and search indexes go to the file store first.
+    const catalogFiles = new Map<CacheWrite, string>();
+    const indexFiles: CachedRecord[] = [];
+    if (this.factory && !this.unavailable) {
+      writes = await Promise.all(writes.map(async (write) => {
+        if (!write.value) return write;
+        if (write.store === CATALOG_STORE) {
+          const writeId = await storeCatalogFiles(write.value);
+          if (writeId) catalogFiles.set(write, writeId);
+          return write;
+        }
+        if (write.store !== SEARCH_INDEX_STORE) return write;
+        const stub = await storeIndexFile(write.value);
+        if (!stub) return write;
+        indexFiles.push(stub);
+        return { ...write, value: stub };
+      }));
+    }
+    try {
+      await this.writeStored(writes, timeoutMs, catalogFiles);
+    } catch (error) {
+      for (const [write, writeId] of catalogFiles) void dropCatalogWrite(write.value!.key as string, writeId);
+      for (const stub of indexFiles) void dropIndexFile(stub);
+      throw error;
+    }
+    for (const [write, writeId] of catalogFiles) void keepCatalogWrite(write.value!.key as string, writeId);
+    for (const stub of indexFiles) void keepIndexFile(stub);
+  }
+
+  private writeStored(writes: CacheWrite[], timeoutMs: number, catalogFiles: Map<CacheWrite, string>): Promise<void> {
     const stores = writes.map(write => write.store).filter((store, i, all) => all.indexOf(store) === i);
     return this.run(stores, 'readwrite', timeoutMs, (tx) => {
       let last: IDBRequest | null = null;
@@ -167,7 +228,7 @@ export class IdbSearchCacheReader implements SearchCacheReader {
             continue;
           }
           last = write.store === CATALOG_STORE && this.keyRange
-            ? putCatalogRecord(store, write.value, this.keyRange)
+            ? putCatalogRecord(store, write.value, this.keyRange, catalogFiles.get(write))
             : store.put(write.value);
         }
       }

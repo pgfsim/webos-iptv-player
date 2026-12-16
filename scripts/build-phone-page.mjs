@@ -49,8 +49,8 @@ function inline(dir, file) {
 /** The phone page as one HTML string. */
 export function buildPhonePage(dir = PHONE_PAGE_DIR) {
   const html = readFileSync(join(dir, 'index.html'), 'utf8')
-    .replace(/<link rel="stylesheet" href="([\w.-]+)">\n/g, (_tag, file) => `<style>\n${inline(dir, file)}</style>\n`)
-    .replace(/<script src="([\w.-]+)"><\/script>\n/g, (_tag, file) => `<script>\n${inline(dir, file)}</script>\n`);
+    .replace(/<link rel="stylesheet" href="([\w.-]+)">\r?\n/g, (_tag, file) => `<style>\n${inline(dir, file)}</style>\n`)
+    .replace(/<script src="([\w.-]+)"><\/script>\r?\n/g, (_tag, file) => `<script>\n${inline(dir, file)}</script>\n`);
   if (/<link rel="stylesheet"|<script src=/.test(html)) throw new Error('index.html has a resource the build does not inline');
   return html;
 }

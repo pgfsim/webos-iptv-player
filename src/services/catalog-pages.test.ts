@@ -11,6 +11,7 @@ import { CACHE_META_STORE, CATALOG_STORE, openPersistenceDb, requestResult, tran
 import { CATALOG_PAGE_SIZE, openMovies, openSeries } from './catalog-pages';
 import { PageNavigator } from './page-navigator';
 import { holdRecord, type HeldWriteResult } from './held-records';
+import { setFileCacheBase } from './file-cache';
 
 const account = 'x1';
 const key = `${account}|vod_all`;
@@ -123,6 +124,34 @@ describe('page block cache', () => {
 describe('catalog pages', () => {
   beforeEach(async () => { await clearCachedCatalog(); });
   afterEach(() => { vi.restoreAllMocks(); });
+
+  // Fork: the chunks as files in the service's file store.
+  it('writes a whole catalog to the file store and reads it whole and by page', async () => {
+    const files = new Map<string, string>();
+    const base = `http://127.0.0.1:1/f/${'b'.repeat(32)}/`;
+    vi.stubGlobal('fetch', (url: string, init?: { method?: string; body?: string }) => {
+      const name = url.slice(base.length);
+      if (init?.method === 'PUT') files.set(name, init.body!);
+      if (init?.method) return Promise.resolve(new Response(null, { status: 204 }));
+      const body = files.get(name);
+      return Promise.resolve(body === undefined ? new Response('', { status: 404 }) : new Response(body));
+    });
+    setFileCacheBase(base);
+    try {
+      const data = movies(2 * size + 3);
+      await setCachedCatalog(key, data);
+      expect(files.size).toBe(3);
+      const db = (await openPersistenceDb())!;
+      const chunks = await requestResult(db.transaction(CATALOG_STORE).objectStore(CATALOG_STORE).getAll());
+      expect(chunks.filter((chunk: Record<string, unknown>) => 'items' in chunk)).toEqual([]);
+      expect((await getCachedCatalog(key))?.data).toEqual(data);
+      const snapshot = await open();
+      expect(await snapshot.readRange(size + 1, 2)).toEqual({ status: 'ok', rows: data.slice(size + 1, size + 3) });
+    } finally {
+      setFileCacheBase(null);
+      vi.unstubAllGlobals();
+    }
+  });
 
   it('reads only the requested blocks in physical order, including a partial last page', async () => {
     const data = movies(2 * size + 3);

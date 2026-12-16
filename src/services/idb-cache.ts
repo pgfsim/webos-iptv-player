@@ -3,6 +3,8 @@ import { PageBlockCache } from './paged-data-source';
 import {
   catalogChunkMeta, catalogChunkRange, joinCatalogRecord, putCatalogRecord, storedCatalogBytes, wholeCatalogKey,
 } from './catalog-chunks';
+import { dropAllCacheFiles, dropCatalogWrite, keepCatalogWrite, loadFileChunks, storeCatalogFiles } from './catalog-files';
+import { fileCacheActive } from './file-cache';
 import type { Channel, EpgSource, ParsedEpg } from '../types';
 import { createLogger } from '../utils/logger';
 import type { SearchIndexCandidate } from '../workers/tasks';
@@ -62,10 +64,11 @@ import {
 const log = createLogger('CacheStorage');
 const CACHE_CATEGORIES = ['playlist', 'epg', 'catalog', 'subtitle', 'health', 'search', 'ai'] as const;
 const MAX_BUDGET_BYTES = 1024 * 1024 * 1024;
-// Record sizes are measured as JSON, about a third more than the engine
-// stores, so the whole quota still leaves the engine room. A 48 MB webOS 5
-// quota at half could not hold a large channel list and both search catalogs.
-export const STANDARD_QUOTA_SHARE = 1;
+// Record sizes are measured as JSON, which on webOS 5 is about 7% more than
+// the engine stores, so 110% of the quota still leaves the engine room. A
+// 48 MB quota at half could not hold a large channel list and both search
+// catalogs; the engine's own quota error remains the hard limit.
+export const STANDARD_QUOTA_SHARE = 1.1;
 // The prefixed API reports no usage, so nothing checks the origin before a
 // write. On the webOS 4 emulator writes failed at about 60% of its quota, and
 // personal records need the rest.
@@ -551,10 +554,12 @@ async function readRaw(store: CacheStore, key: IDBValidKey): Promise<StoredRecor
     if (SEARCH_SOURCE_STORES.includes(store) && !await ensureMetadata()) return null;
     if (store === CATALOG_STORE && wholeCatalogKey(key)) {
       const records = db.transaction(CATALOG_STORE, 'readonly').objectStore(CATALOG_STORE);
-      const [record, chunks] = await Promise.all([
+      const [record, stored] = await Promise.all([
         requestResult<Record<string, unknown> | undefined>(records.get(key)),
         requestResult(records.getAll(catalogChunkRange(key, IDBKeyRange))),
       ]);
+      // Fork: chunks kept as files come back from the service's file store.
+      const chunks = await loadFileChunks(stored);
       raw = joinCatalogRecord(key, record, chunks);
       if (!raw && (record || chunks.length || (await readEntryMeta(store, key))?.chunkCount)) {
         await discardBrokenCatalog(key);
@@ -1163,6 +1168,8 @@ async function commitRecord(
       if (estimate.quota !== null && estimate.usage !== null) {
         room = Math.min(room, Math.floor(estimate.quota * 0.8) - estimate.usage - Math.max(0, deltaBytes));
       }
+      // Fork: with the file store an index takes almost no browser storage.
+      if (fileCacheActive()) room = Infinity;
       maxBytes = Math.floor(room * CONFIG.SEARCH.INDEX_BUDGET_SHARE);
     }
     const result = await held.write({
@@ -1188,6 +1195,8 @@ async function commitRecord(
     if (held.detached) throw new Error('Worker lost the value to cache');
     return false;
   }
+  // Fork: a whole catalog's chunks go to the file store first, when it is there.
+  const fileWriteId = store === CATALOG_STORE ? await storeCatalogFiles(record) : null;
   const tx = db.transaction([store, META_STORE], 'readwrite');
   try {
     const records = tx.objectStore(store);
@@ -1198,7 +1207,7 @@ async function commitRecord(
         if (write.value) records.put(write.value);
       }
     } else if (store === CATALOG_STORE) {
-      putCatalogRecord(records, record, IDBKeyRange);
+      putCatalogRecord(records, record, IDBKeyRange, fileWriteId);
     } else {
       records.put(record);
     }
@@ -1214,19 +1223,26 @@ async function commitRecord(
   } catch (error) {
     // A synchronous clone failure leaves earlier requests queued.
     tx.abort();
+    if (fileWriteId) void dropCatalogWrite(key as string, fileWriteId);
     throw error;
   }
-  await transactionDone(tx, (error) => {
-    if (store === CATALOG_STORE) {
-      log.warn(
-        'Catalog cache write aborted',
-        'event=xtream.cache.write.aborted',
-        'operation=write',
-        'category=catalog',
-        error,
-      );
-    }
-  });
+  try {
+    await transactionDone(tx, (error) => {
+      if (store === CATALOG_STORE) {
+        log.warn(
+          'Catalog cache write aborted',
+          'event=xtream.cache.write.aborted',
+          'operation=write',
+          'category=catalog',
+          error,
+        );
+      }
+    });
+  } catch (error) {
+    if (fileWriteId) void dropCatalogWrite(key as string, fileWriteId);
+    throw error;
+  }
+  if (fileWriteId) void keepCatalogWrite(key as string, fileWriteId);
   companion?.settle('written');
   return true;
 }
@@ -1703,10 +1719,17 @@ export async function discardBrokenCatalog(
       if (!await recheckRange(db)) return;
     } else {
       const store = db.transaction(CATALOG_STORE, 'readonly').objectStore(CATALOG_STORE);
-      const [flat, parts] = await Promise.all([
+      const [flat, stored] = await Promise.all([
         requestResult<Record<string, unknown> | undefined>(store.get(key)),
         requestResult(store.getAll(catalogChunkRange(key, IDBKeyRange))),
       ]);
+      let parts: unknown[];
+      try {
+        parts = await loadFileChunks(stored);
+      } catch {
+        // Fork: a file store that cannot answer proves nothing broken.
+        return;
+      }
       if (joinCatalogRecord(key, flat, parts)) return;
     }
     await removeEntry(db, CATALOG_STORE, key, entry);
@@ -2372,6 +2395,7 @@ export async function clearAllCachedData(): Promise<void> {
       for (const store of CACHE_STORES) tx.objectStore(store).clear();
       tx.objectStore(META_STORE).clear();
       await transactionDone(tx);
+      void dropAllCacheFiles();
       metadataPromise = null;
       accessTouches.clear();
       storageEstimateCache = null;
@@ -2472,6 +2496,8 @@ export function reserveSearchIndex(
     if (estimate.quota !== null && estimate.usage !== null) {
       room = Math.min(room, Math.floor(estimate.quota * 0.8) - estimate.usage);
     }
+    // Fork: with the file store an index takes almost no browser storage.
+    if (fileCacheActive()) room = Infinity;
     if (candidate.bytes <= 0 || candidate.bytes > room * CONFIG.SEARCH.INDEX_BUDGET_SHARE) {
       log.info(
         'Search index not stored',

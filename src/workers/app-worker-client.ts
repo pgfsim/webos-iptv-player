@@ -3,6 +3,7 @@ import type { AppWorkerTasks } from './tasks';
 import { createLogger } from '../utils/logger';
 import { CONFIG } from '../config';
 import { FetchStopError } from '../utils/fetch-session';
+import { fileCacheSettledUrl } from '../services/file-cache';
 
 const log = createLogger('AppWorker');
 let client: WorkerRpcClient<AppWorkerTasks> | null = null;
@@ -36,6 +37,9 @@ function appWorkerClient(): WorkerRpcClient<AppWorkerTasks> {
     });
     client = nextClient;
     currentGeneration = generation;
+    // Fork: each new worker learns the file store before any other task.
+    const store = fileCacheSettledUrl();
+    if (store !== undefined) nextClient.request('cache.file-store', { url: store }).catch(() => undefined);
     log.info(
       'App worker created',
       'event=worker.lifecycle.created',
@@ -43,6 +47,11 @@ function appWorkerClient(): WorkerRpcClient<AppWorkerTasks> {
     );
   }
   return client;
+}
+
+/** Fork: tells a running worker the file store; a later one learns it on creation. */
+export function configureAppWorkerFileCache(url: string | null): void {
+  if (client) client.request('cache.file-store', { url }).catch(() => undefined);
 }
 
 export async function runAppWorkerTask<TaskName extends keyof AppWorkerTasks & string>(

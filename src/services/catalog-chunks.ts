@@ -1,6 +1,7 @@
 import { CACHE_FORMAT } from './idb-schema';
 import { isPackedCatalog, packCatalog, unpackCatalog } from './catalog-cache-codec';
 import { serializedBytes } from '../utils/serialized-bytes';
+import { fileCacheActive } from './file-cache';
 
 export const CATALOG_CHUNK_SIZE = 4000;
 
@@ -23,11 +24,30 @@ export function catalogChunkMeta<T extends object>(meta: T, record: RecordValue)
   return { ...meta, chunkCount: count };
 }
 
+/** A chunk record as stored: its items packed by column. */
+export function catalogChunk(key: string, index: number, timestamp: unknown, writeId: string, items: unknown[]): RecordValue {
+  // Fork: each chunk stored by column, so a large catalog fits the quota.
+  return { key: [key, index], format: CACHE_FORMAT.catalog, timestamp, writeId, items: packCatalog(items) };
+}
+
+/** Fork: a chunk whose items are in the service's file store under its write id. */
+export function isFileChunk(value: unknown): boolean {
+  return !!value && typeof value === 'object' && (value as RecordValue).file === 1;
+}
+
+/** A whole catalog splits into chunks only above one chunk's size. */
+export function isChunkedCatalog(record: RecordValue): boolean {
+  return wholeCatalogKey(record.key) && Array.isArray(record.data) && record.data.length > CATALOG_CHUNK_SIZE;
+}
+
 // The caller owns the transaction and must abort it if queuing a write throws.
+// Fork: with `fileWriteId`, the chunks' items are already in the file store
+// under it, and each chunk record only stands in for them.
 export function putCatalogRecord(
   store: IDBObjectStore,
   record: RecordValue,
   ranges: typeof IDBKeyRange,
+  fileWriteId?: string | null,
 ): IDBRequest<IDBValidKey> {
   const { key, data, timestamp } = record;
   if (!wholeCatalogKey(key)) return store.put(record);
@@ -35,18 +55,20 @@ export function putCatalogRecord(
   if (!Array.isArray(data) || data.length <= CATALOG_CHUNK_SIZE) return store.put(record);
   store.delete(key);
   // Two replacements can share a timestamp, even across the page and worker.
-  const writeId = crypto.getRandomValues(new Uint32Array(4)).join('-');
+  const writeId = fileWriteId || newCatalogWriteId();
   let chunkCount = 0;
   for (let i = 0; i < data.length; i += CATALOG_CHUNK_SIZE) {
-    store.put({
-      key: [key, chunkCount++], format: CACHE_FORMAT.catalog, timestamp, writeId,
-      // Fork: each chunk stored by column, so a large catalog fits the quota.
-      items: packCatalog(data.slice(i, i + CATALOG_CHUNK_SIZE)),
-    });
+    store.put(fileWriteId
+      ? { key: [key, chunkCount++], format: CACHE_FORMAT.catalog, timestamp, writeId, file: 1 }
+      : catalogChunk(key, chunkCount++, timestamp, writeId, data.slice(i, i + CATALOG_CHUNK_SIZE)));
   }
   return store.put({
     ...record, key: [key, -1], data: null, writeId, chunkCount, itemCount: data.length, chunkSize: CATALOG_CHUNK_SIZE,
   });
+}
+
+export function newCatalogWriteId(): string {
+  return crypto.getRandomValues(new Uint32Array(4)).join('-');
 }
 
 interface CatalogHeader extends RecordValue {
@@ -84,12 +106,20 @@ function chunkItems(value: unknown): unknown[] | null {
 /** Fork: the bytes a whole catalog's chunks take as stored, packed by column. */
 export function storedCatalogBytes(key: unknown, data: unknown): number | null {
   if (!wholeCatalogKey(key) || !Array.isArray(data) || data.length <= CATALOG_CHUNK_SIZE) return null;
-  return packedChunkBytes(data, key);
+  return fileCacheActive() ? fileChunkBytes(data.length) : packedChunkBytes(data, key);
 }
 
 /** Fork: a whole list's stored bytes, as putCatalogRecord will write it. */
 export function wholeCatalogBytes(data: unknown[]): number {
-  return data.length <= CATALOG_CHUNK_SIZE ? serializedBytes(data) : packedChunkBytes(data, '');
+  if (data.length <= CATALOG_CHUNK_SIZE) return serializedBytes(data);
+  return fileCacheActive() ? fileChunkBytes(data.length) : packedChunkBytes(data, '');
+}
+
+// Fork: with the file store, only the stand-in chunk records count.
+const FILE_CHUNK_BYTES = 160;
+
+function fileChunkBytes(length: number): number {
+  return Math.ceil(length / CATALOG_CHUNK_SIZE) * FILE_CHUNK_BYTES;
 }
 
 // Each chunk as putCatalogRecord stores it, with a write id of the longest
@@ -98,10 +128,7 @@ function packedChunkBytes(data: unknown[], key: string): number {
   const writeId = '4294967295-4294967295-4294967295-4294967295';
   let bytes = 0;
   for (let i = 0, n = 0; i < data.length; i += CATALOG_CHUNK_SIZE, n++) {
-    bytes += serializedBytes({
-      key: [key, n], format: CACHE_FORMAT.catalog, timestamp: Date.now(), writeId,
-      items: packCatalog(data.slice(i, i + CATALOG_CHUNK_SIZE)),
-    });
+    bytes += serializedBytes(catalogChunk(key, n, Date.now(), writeId, data.slice(i, i + CATALOG_CHUNK_SIZE)));
   }
   return bytes;
 }

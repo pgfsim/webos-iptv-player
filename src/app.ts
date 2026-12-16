@@ -1,3 +1,4 @@
+import { openFileCache } from './services/file-cache-client';
 import './polyfills';
 import './engine-quirks';
 import { CONFIG } from './config';
@@ -145,6 +146,8 @@ class App {
   async init(): Promise<void> {
     const done = log.time('init');
     log.info('Initializing app');
+    // Fork: large caches live in the service's file store; reads wait for it.
+    openFileCache();
     await StorageService.init();
     ParentalControlService.reload();
     // The phone shows the recent and favorite channels as soon as they change.

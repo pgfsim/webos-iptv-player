@@ -1,5 +1,6 @@
 import type { SeriesItem, VodItem } from '../types';
 import { catalogHeader, catalogItems } from './catalog-chunks';
+import { loadFileChunk } from './catalog-files';
 import {
   catalogBlocks, catalogCacheGeneration, discardBrokenCatalog, ensureMetadata, isCatalogClearing,
   reportCatalogEvictionFailure,
@@ -68,9 +69,10 @@ async function readWindow<T>(
       const last = Math.floor((end - 1) / snapshot.chunkSize);
       for (let i = first; i <= last; i++) {
         // A transaction can fail before its individual requests report an abort.
+        // Fork: a chunk kept as a file comes back from the service's file store.
         const load = () => Promise.all([
           requestResult<unknown>(store.get([key, i])), done,
-        ]).then(([block]) => block);
+        ]).then(([block]) => loadFileChunk(block));
         // Corruption cleanup always rechecks the stored blocks, not the LRU.
         parts.push(mayCache ? catalogBlocks.acquire(snapshot.version, i, load) : { result: load() });
       }

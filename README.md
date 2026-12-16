@@ -51,11 +51,17 @@ account blocked (HTTP 403). In this fork:
   stored once, and poster URLs share their start. The movie catalog saves
   at about 20 MB, and the cache budget counts it at that size. Movies and
   Series still read their pages a few chunks at a time.
-- **Search index saved when it fits.** Upstream now saves Search's index
-  with the catalogs, so Search opens without rebuilding it. With a 20 MB
-  channel list and both catalogs, the roughly 12 MB movie index does not
-  fit a 48 MB quota, so on the test panel Search still rebuilds it on
-  open (about 30 seconds).
+- **Large caches kept as files.** On the TV, the bundled service keeps the
+  movie and series catalogs and Search's indexes as files in
+  `/media/internal/iptv-cache`, which has no browser quota. The browser
+  database keeps only a small record for each, so the channel list, both
+  catalogs, and every search index fit together, and Search opens without
+  rebuilding its index. The app reaches the files over loopback HTTP with
+  a token it gets from the service over Luna. If the service is not
+  there, everything is saved in the browser database as before.
+- **No genre or backdrop in the series list.** A series' genre and
+  backdrop still show on its detail page, but the list leaves them out
+  (about 1.7 MB on a large panel).
 - **Preloaded in the background.** About 10 seconds after the app starts,
   the catalogs download in the background. By the time you open Search it
   is usually instant. Search and the preload share one download, and closing
