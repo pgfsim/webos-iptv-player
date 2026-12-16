@@ -5,10 +5,12 @@ import { parseMpd, type MpdManifest } from '../parsers/mpd-manifest';
 import {
   parseDrmConfig,
   isShakaDrmConfig,
+  type ClearKeyConfig,
   type DrmConfig,
   type PlayReadyConfig,
   type ShakaDrmConfig,
 } from '../services/drm-config';
+import { fetchClearKeys } from '../services/clearkey-license';
 import { PlayReadyDrm } from '../services/playready-drm';
 import { loadShaka, type ShakaNamespaceLike } from '../services/shaka-loader';
 import { fetchManifestViaService } from '../services/manifest-service';
@@ -26,7 +28,7 @@ import { FetchTextError, fetchFailureReason, fetchLimitedText } from '../utils/f
 import { getLenientLoaders } from '../utils/hls-stable-loader';
 import { createLogger } from '../utils/logger';
 import { FetchSession } from '../utils/fetch-session';
-import { isWebOS, isWebOS4 } from '../utils/platform';
+import { isWebOS, isWebOS26OrLater, isWebOS4 } from '../utils/platform';
 import {
   hasLunaHeaders,
   hasOnlyUserAgent,
@@ -120,6 +122,11 @@ const DETECTED_PLAYREADY: PlayReadyConfig = {
   unsupportedOptions: [],
 };
 
+// Under the default URI transport, webOS 26 opens extra connections to read a
+// TS stream's duration, and a provider that allows one connection then drops
+// the stream. The PLEX transport plays the same pipeline without them.
+const PLEX_TS_TYPE = mediaOptionSourceType('video/mp2t', { mediaTransportType: 'PLEX' });
+
 // Why a configured DRM keeps a header channel off Luna: only DASH with
 // PlayReady, which UMS decrypts itself, can load there.
 function lunaDrmSkip(drm: DrmConfig | null, format: 'hls' | 'dash'): string {
@@ -141,6 +148,7 @@ interface ShakaError {
 
 interface ShakaRequest {
   headers: Record<string, string>;
+  uris?: string[];
 }
 
 interface ShakaPlayerRuntime extends ShakaPlayerLike {
@@ -154,11 +162,26 @@ interface ShakaPlayerRuntime extends ShakaPlayerLike {
   getDrmInfo?(): { keySystem: string } | null;
 }
 
+// Shaka's BAD_HTTP_STATUS, LICENSE_REQUEST_FAILED and DRM category, and the
+// request types its BAD_HTTP_STATUS data names.
+const SHAKA_BAD_HTTP_STATUS = 1001;
+const SHAKA_LICENSE_REQUEST_FAILED = 6007;
+const SHAKA_DRM_CATEGORY = 6;
+const SHAKA_REQUEST_TYPES = ['manifest', 'segment', 'license'];
+
 function shakaErrorDetail(error: unknown): string {
   if (!error || typeof error !== 'object') return 'code=unknown';
   const detail = error as ShakaError;
-  return `category=${typeof detail.category === 'number' ? detail.category : 'unknown'}`
+  const text = `category=${typeof detail.category === 'number' ? detail.category : 'unknown'}`
     + ` code=${typeof detail.code === 'number' ? detail.code : 'unknown'}`;
+  // The status and request type of a refused request; its URL stays out.
+  const nested = detail.code === SHAKA_LICENSE_REQUEST_FAILED ? detail.data?.[0] : detail;
+  const network = nested && typeof nested === 'object' ? nested as ShakaError : null;
+  if (network?.code !== SHAKA_BAD_HTTP_STATUS) return text;
+  const status = network.data?.[1];
+  const type = network.data?.[4];
+  return `${text} status=${typeof status === 'number' ? status : 'unknown'}`
+    + (typeof type === 'number' ? ` request=${SHAKA_REQUEST_TYPES[type] ?? type}` : '');
 }
 
 interface ShakaNamespace extends ShakaNamespaceLike {
@@ -169,6 +192,8 @@ interface ShakaNamespace extends ShakaNamespaceLike {
   net?: {
     NetworkingEngine?: {
       RequestType?: {
+        MANIFEST?: number;
+        SEGMENT?: number;
         LICENSE?: number;
       };
     };
@@ -221,6 +246,18 @@ export interface PipelineLoadOptions {
   headers?: Record<string, string>;
   /** A recovery reload of the same play, which keeps its Luna fallbacks. */
   reload?: boolean;
+  /** The channel's account allows one connection at a time. */
+  singleConnection?: boolean;
+}
+
+interface PipelineTsLoad {
+  token: number;
+  url: string;
+  route: string;
+  plex: boolean;
+  // PLEX tried after URI lost the connection; the route keeps PLEX once it plays.
+  trial: boolean;
+  startedAt: number;
 }
 
 export interface PlayerPipelineOptions {
@@ -258,6 +295,30 @@ function withDefaultUserAgent(headers: Record<string, string>): Record<string, s
   return out;
 }
 
+// Fetch's forbidden request headers, plus the User-Agent Chromium still
+// refuses: a script cannot send these, so only Media service or the Local
+// proxy can. The webOS WebView skips CORS, so the page sends any other.
+const PAGE_FORBIDDEN_HEADERS = [
+  'accept-charset', 'accept-encoding', 'access-control-request-headers',
+  'access-control-request-method', 'connection', 'content-length', 'cookie', 'cookie2',
+  'date', 'dnt', 'expect', 'host', 'keep-alive', 'origin', 'referer', 'set-cookie', 'te',
+  'trailer', 'transfer-encoding', 'upgrade', 'user-agent', 'via',
+];
+
+function isPageHeader(name: string): boolean {
+  const key = name.toLowerCase();
+  return PAGE_FORBIDDEN_HEADERS.indexOf(key) < 0 && key.indexOf('proxy-') !== 0
+    && key.indexOf('sec-') !== 0;
+}
+
+function urlOrigin(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+}
+
 class UrlCredentialsError extends Error {}
 
 function hasUrlCredentials(url: string): boolean {
@@ -289,6 +350,7 @@ export class PlayerPipeline {
   private hlsRecoveries = 0;
   private manifestSeq = 0;
   private manifestController: AbortController | null = null;
+  private clearKeyController: AbortController | null = null;
   private videoLoadLabels = new WeakMap<HTMLVideoElement, string>();
   private playReadyDrm = new PlayReadyDrm();
   private activeDrm = '';
@@ -314,6 +376,16 @@ export class PlayerPipeline {
   private lunaFellBack = new Set<string>();
   private lunaNoWindows = 0;
   private lunaOff = false;
+  // The current TS load on webOS 26, which switches to PLEX when it loses its
+  // connection on URI.
+  private tsLoad: PipelineTsLoad | null = null;
+  // Routes whose TS lost its connection on URI and then played over PLEX
+  // keep PLEX this session.
+  private plexRoutes = new Set<string>();
+  // A route whose next load tries PLEX after an early end on URI.
+  private plexTrialRoute = '';
+  private loadSingleConnection = false;
+  private sourceRoute = '';
   // MPDs unreadable without headers that played on a guessed PlayReady client,
   // with the clear failure that led to the guess.
   private lunaPlayReadyUrls = new Map<string, LunaFallbackReason>();
@@ -361,6 +433,11 @@ export class PlayerPipeline {
     return this.engine !== null || this.msePending;
   }
 
+  /** mpegts.js plays the stream, in the desktop preview. */
+  isMpegtsActive(): boolean {
+    return this.mpegtsPlayer !== null;
+  }
+
   mseAudioOptions(): AudioOption[] {
     return this.engine?.audioOptions() ?? [];
   }
@@ -385,6 +462,16 @@ export class PlayerPipeline {
   /** A header-carrying stream plays through com.webos.media, not the element. */
   isLunaActive(): boolean {
     return this.luna !== null;
+  }
+
+  /** A Luna load whose duration came from sourceInfo, not a placeholder. */
+  lunaHasSourceInfo(): boolean {
+    return this.luna?.hasSourceInfo() ?? false;
+  }
+
+  /** Seeks in a row of the Luna load that timed out or were refused. */
+  lunaSeekFailures(): number {
+    return this.luna?.seekFailureCount() ?? 0;
   }
 
   /** A Luna load that has not played yet; its own deadline falls back. */
@@ -449,6 +536,9 @@ export class PlayerPipeline {
     const token = ++this.loadToken;
     const label = this.callbacks.playbackLabel(token);
     this.uaRetry = null;
+    this.loadSingleConnection = opts?.singleConnection === true;
+    // An early end's PLEX trial belongs to its reload, not to another channel.
+    if (!opts?.reload) this.plexTrialRoute = '';
     if (!opts?.reload) this.lunaFellBack.clear();
     this.cancelManifest();
     this.destroyLoaders();
@@ -508,6 +598,8 @@ export class PlayerPipeline {
   ): void {
     const videoEl = this.videoEl;
     if (!videoEl) return;
+    // A proxy URL's token changes per play; the route belongs to the channel's URL.
+    this.sourceRoute = streamRouteKey(route?.original ?? url);
     const urlMime = streamUrlMime(url);
     const isTsUrl = urlMime === 'video/mp2t';
     const isFlvUrl = urlMime === 'video/x-flv';
@@ -525,7 +617,7 @@ export class PlayerPipeline {
           'reason=direct', '| webOS native VOD | MIME', mime || '(sniffed)');
         // An HLS title takes the Video quality like a channel does.
         if (isHlsUrl) this.playNativeHls(url, mime, token, undefined, true);
-        else this.playNative(url, mime);
+        else this.playNative(url, this.tsSourceType(url, mime));
         return;
       }
       const headers = opts?.headers ?? {};
@@ -765,6 +857,16 @@ export class PlayerPipeline {
 
   /** The element played a frame; Luna reports its own start. */
   notePlaying(): void {
+    const ts = this.tsLoad;
+    if (ts && ts.token === this.loadToken && !ts.startedAt) {
+      ts.startedAt = Date.now();
+      // A dead stream fails on PLEX too, so only a trial that plays keeps its route.
+      if (ts.trial && !this.plexRoutes.has(ts.route)) {
+        this.plexRoutes.add(ts.route);
+        log.info('TS played over PLEX after losing its connection on URI; its route keeps PLEX',
+          'event=playback.ts.plex.route', this.callbacks.playbackLabel(this.loadToken));
+      }
+    }
     const chain = this.chainFor(this.loadToken);
     if (!chain || this.luna || chain.step === 'luna') return;
     this.chainWon(chain);
@@ -906,6 +1008,8 @@ export class PlayerPipeline {
       this.cancelManifest();
       this.destroyLoaders();
       this.uaRetry = null;
+      // The failed step's TS load is not the next step's to replay.
+      this.tsLoad = null;
       if (next === 'proxy') this.proxyStarting = chain.token;
       const go = () => {
         if (chain.token !== this.loadToken || !this.videoEl) return;
@@ -1610,7 +1714,61 @@ export class PlayerPipeline {
       this.playNativeDash(url);
       return;
     }
-    this.playNative(url, nativeSourceMime(mime));
+    this.playNative(url, this.tsSourceType(url, nativeSourceMime(mime)));
+  }
+
+  private tsSourceType(url: string, mime: string): string {
+    if (mime !== 'video/mp2t' || !isWebOS26OrLater()) return mime;
+    const route = this.sourceRoute;
+    const trial = route === this.plexTrialRoute;
+    this.plexTrialRoute = '';
+    const reason = this.loadSingleConnection ? 'single_connection'
+      : this.plexRoutes.has(route) ? 'route' : '';
+    this.tsLoad = { token: this.loadToken, url, route, plex: !!reason || trial, trial, startedAt: 0 };
+    if (reason) {
+      log.info('TS plays over the PLEX transport', 'event=playback.ts.plex',
+        this.callbacks.playbackLabel(this.loadToken), `reason=${reason}`);
+    }
+    return reason || trial ? PLEX_TS_TYPE : mime;
+  }
+
+  private currentTsLoad(): PipelineTsLoad | null {
+    const ts = this.tsLoad;
+    return ts && ts.token === this.loadToken && !ts.plex && this.videoEl ? ts : null;
+  }
+
+  private logPlexTrial(reason: 'startup' | 'early_end'): void {
+    log.warn('TS lost its connection on URI; trying the PLEX transport',
+      'event=playback.ts.plex', this.callbacks.playbackLabel(this.loadToken), `reason=${reason}`);
+  }
+
+  /**
+   * A TS load on the URI transport that never started, as when a provider that
+   * allows one connection drops it for the TV's duration probe: replay it over
+   * PLEX. False when the load is not one.
+   */
+  retryTsOnPlex(): boolean {
+    const ts = this.currentTsLoad();
+    if (!ts || ts.startedAt) return false;
+    ts.plex = true;
+    ts.trial = true;
+    this.logPlexTrial('startup');
+    this.playNative(ts.url, PLEX_TS_TYPE);
+    return true;
+  }
+
+  /**
+   * The element ended or failed: a TS load on URI that played only briefly
+   * lost its connection the same way, so its reload tries PLEX. True when it
+   * does.
+   */
+  noteTsFailure(): boolean {
+    const ts = this.currentTsLoad();
+    if (!ts || !ts.startedAt || Date.now() - ts.startedAt > CONFIG.PLAYER.TS_EARLY_END_MS) return false;
+    ts.plex = true;
+    this.plexTrialRoute = ts.route;
+    this.logPlexTrial('early_end');
+    return true;
   }
 
   // A Video quality that limits the variants reads them before the TV loads
@@ -1753,6 +1911,11 @@ export class PlayerPipeline {
         : detected?.type === 'clearkey'
           ? { ...defaults, type: 'clearkey', clearKeys: {} }
           : { ...defaults, type: 'widevine' };
+      if (config.type === 'clearkey' && config.licenseUrl && !Object.keys(config.clearKeys).length
+          && parsed && !parsed.clearKeyDeclared && parsed.keyIds.length) {
+        this.loadWithServerClearKeys(url, loadToken, config, parsed.keyIds);
+        return;
+      }
       this.loadWithShaka(url, loadToken, config);
       return;
     }
@@ -1765,6 +1928,40 @@ export class PlayerPipeline {
       .then(clientId => {
         if (clientId) this.playNativeDash(url, clientId, tiers);
       });
+  }
+
+  /**
+   * A ClearKey license server for an MPD that names only other DRMs: Shaka
+   * uses only the MPD's key systems, so it would pick one of those. Ask the
+   * server for the MPD's default KIDs as a CDM would, then hand Shaka the
+   * keys; a failed request leaves Shaka the server as configured.
+   */
+  private loadWithServerClearKeys(
+    url: string, loadToken: number, config: ClearKeyConfig, keyIds: string[],
+  ): void {
+    this.msePending = true;
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    this.clearKeyController?.abort();
+    this.clearKeyController = controller;
+    void fetchClearKeys(config.licenseUrl, keyIds, config.headers, CONFIG.PLAYER.MANIFEST_TIMEOUT,
+      controller.signal).then(result => {
+      if (this.clearKeyController === controller) this.clearKeyController = null;
+      if (controller.signal.aborted || loadToken !== this.loadToken || !this.videoEl) return;
+      const label = this.callbacks.playbackLabel(loadToken);
+      const elapsed = `elapsedMs=${String(Date.now() - startedAt)}`;
+      if (!result.ok) {
+        // The MPD names no ClearKey, so Shaka will likely fail on its own DRM.
+        log.warn('ClearKey license request failed', 'event=playback.dash.clearkey.keys', label,
+          'outcome=failed', `reason=${result.reason}`, `kids=${String(keyIds.length)}`, elapsed,
+          'fallback=shaka_server');
+        this.loadWithShaka(url, loadToken, config);
+        return;
+      }
+      log.info('ClearKey keys fetched', 'event=playback.dash.clearkey.keys', label, 'outcome=ok',
+        `kids=${String(keyIds.length)}`, `keys=${String(Object.keys(result.keys).length)}`, elapsed);
+      this.loadWithShaka(url, loadToken, { ...config, licenseUrl: '', clearKeys: result.keys });
+    });
   }
 
   /** Loads a PlayReady client for this load; '' when it failed (reported unless quiet) or went stale. */
@@ -1911,6 +2108,56 @@ export class PlayerPipeline {
     }
   }
 
+  /**
+   * The channel headers the page's own MPD read and Shaka's manifest and
+   * segment requests send on webOS, and those only Media service or the
+   * proxy can send. Null on the proxy, which sends them all, with HTTP
+   * headers Off, or without headers.
+   */
+  private pageStreamHeaders(
+    token: number,
+  ): { sent: Record<string, string>; withheld: Record<string, string> } | null {
+    const chain = this.chainFor(token);
+    const headers = chain?.opts?.headers ?? {};
+    if (!isWebOS() || !chain || chain.step === 'proxy' || !Object.keys(headers).length
+        || this.callbacks.headerPlayback() === 'off') return null;
+    const sent: Record<string, string> = {};
+    const withheld: Record<string, string> = {};
+    for (const name of Object.keys(headers)) {
+      if (headers[name]) (isPageHeader(name) ? sent : withheld)[name] = headers[name];
+    }
+    return { sent, withheld };
+  }
+
+  // Sends the channel's page headers on Shaka's manifest and segment
+  // requests, never its license ones; returns their names for the error log.
+  private applyStreamHeaders(
+    player: ShakaPlayerRuntime, shaka: ShakaNamespace, url: string, token: number,
+  ): string {
+    const stream = this.pageStreamHeaders(token);
+    if (!stream) return '';
+    const types = shaka.net?.NetworkingEngine?.RequestType;
+    const networking = player.getNetworkingEngine();
+    const names = Object.keys(stream.sent);
+    let sent = '';
+    if (names.length && networking && types?.MANIFEST !== undefined && types.SEGMENT !== undefined) {
+      const { MANIFEST: manifest, SEGMENT: segment } = types;
+      const origin = urlOrigin(url);
+      networking.registerRequestFilter((type, request) => {
+        if (type !== manifest && type !== segment) return;
+        // A credential stays with the stream's own server, as on the proxy.
+        const sameOrigin = urlOrigin(request.uris?.[0] ?? '') === origin;
+        for (const name of names) {
+          if (sameOrigin || name.toLowerCase() !== 'authorization') request.headers[name] = stream.sent[name];
+        }
+      });
+      sent = lunaHeaderNames(stream.sent);
+    }
+    log.info('Shaka stream headers', 'event=playback.dash.headers', this.callbacks.playbackLabel(token),
+      `sent=${sent || 'none'}`, `withheld=${lunaHeaderNames(stream.withheld) || 'none'}`);
+    return sent;
+  }
+
   private loadWithShaka(
     url: string,
     loadToken: number,
@@ -1936,6 +2183,12 @@ export class PlayerPipeline {
         // Highest starts at the top variant; the estimate only seeds ABR.
         ...(rule.kind === 'highest' ? { abr: { defaultBandwidthEstimate: 1000000000 } } : {}),
       };
+      const sentNames = this.applyStreamHeaders(player, shaka, url, loadToken);
+      const errorDetail = (error: unknown) => {
+        // A DRM error, the license request's included, never carried them.
+        const drmError = (error as ShakaError | null)?.category === SHAKA_DRM_CATEGORY;
+        return shakaErrorDetail(error) + (sentNames && !drmError ? ` headers=${sentNames}` : '');
+      };
       if (drm) {
         const keySystem = drm.type === 'clearkey' ? 'org.w3.clearkey' : 'com.widevine.alpha';
         config.drm = {
@@ -1946,8 +2199,7 @@ export class PlayerPipeline {
           ...(drm.type === 'clearkey' && Object.keys(drm.clearKeys).length
             ? { clearKeys: drm.clearKeys } : {}),
         };
-        const licenseType =
-          shaka.net?.NetworkingEngine?.RequestType?.LICENSE;
+        const licenseType = shaka.net?.NetworkingEngine?.RequestType?.LICENSE;
         const networking = player.getNetworkingEngine();
         if (Object.keys(drm.headers).length && (licenseType === undefined || !networking)) {
           throw new Error('Shaka license request filters are unavailable');
@@ -2003,7 +2255,7 @@ export class PlayerPipeline {
         if (reportedCriticalError || loadToken !== this.loadToken) return;
         reportedCriticalError = true;
         log.warn('Shaka critical error', 'event=playback.dash.error',
-          this.callbacks.playbackLabel(loadToken), shakaErrorDetail(error));
+          this.callbacks.playbackLabel(loadToken), errorDetail(error));
         if (isPermanentShakaLicenseError(error, shaka)) {
           this.callbacks.onError('unsupported');
         } else {
@@ -2013,7 +2265,7 @@ export class PlayerPipeline {
       player.addEventListener('error', event => {
         const error = (event as CustomEvent<ShakaError>).detail;
         log.warn('Shaka error', 'event=playback.dash.error',
-          this.callbacks.playbackLabel(loadToken), shakaErrorDetail(error));
+          this.callbacks.playbackLabel(loadToken), errorDetail(error));
         if (error?.severity === shaka.util.Error.Severity.CRITICAL) {
           reportCriticalError(error);
         }
@@ -2122,6 +2374,7 @@ export class PlayerPipeline {
     const chain = this.chainFor(loadToken);
     const step: ChainStep | null = !chain ? null
       : lunaHeaders ? 'luna' : chain.step === 'luna' ? 'video' : chain.step;
+    const pageHeaders = dash && !lunaHeaders ? this.pageStreamHeaders(loadToken)?.sent : undefined;
     this.manifestController?.abort();
     this.manifestController = controller;
     try {
@@ -2137,6 +2390,7 @@ export class PlayerPipeline {
           CONFIG.PLAYER.MANIFEST_TIMEOUT,
           controller.signal,
           dash ? mpdOpeningVerdict : '#EXTM3U',
+          pageHeaders && Object.keys(pageHeaders).length ? pageHeaders : undefined,
         );
       } catch (e) {
         const credentials = e instanceof UrlCredentialsError;
@@ -2284,5 +2538,7 @@ export class PlayerPipeline {
     this.sourcePreparing = -1;
     this.manifestController?.abort();
     this.manifestController = null;
+    this.clearKeyController?.abort();
+    this.clearKeyController = null;
   }
 }

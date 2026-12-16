@@ -167,6 +167,11 @@ export function formatPosition(seconds: number): string {
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
 }
 
+// A runtime in whole minutes; one shorter than a minute still shows 1, not 0.
+export function runtimeMinutes(secs: number): number {
+  return Math.max(1, Math.floor(secs / 60));
+}
+
 export function formatDuration(ms: number): string {
   const totalMin = Math.floor(ms / 60000);
   const h = Math.floor(totalMin / 60);
@@ -191,8 +196,7 @@ export function isNow(start: Date, stop: Date): boolean {
   return start.getTime() <= now && stop.getTime() > now;
 }
 
-export function getProgress(start: Date, stop: Date): number {
-  const now = Date.now();
+export function getProgress(start: Date, stop: Date, now = Date.now()): number {
   const total = stop.getTime() - start.getTime();
   if (total <= 0) return 0;
   return Math.max(0, Math.min(1, (now - start.getTime()) / total));

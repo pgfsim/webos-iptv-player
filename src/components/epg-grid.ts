@@ -6,14 +6,18 @@ import type {
   Channel,
   ChannelGroupId,
   ChannelScope,
+  GuideLayout,
+  PlaylistTab,
   Programme,
 } from '../types';
 import { html, inShownView, raw, type Safe } from '../utils/dom';
 import { morph } from '../utils/morph';
 import { channelKey, groupDisplayLabel } from '../utils/channel';
+import { playlistTabAfterReload } from '../utils/playlist';
 import { PlaylistService } from '../services/playlist-service';
 import { EpgService } from '../services/epg-service';
 import { StorageService } from '../services/storage-service';
+import { catchupProgramme, findCatchupProgress, isSameCatchupProgramme } from '../utils/catchup-progress';
 import { themeRevision } from '../services/theme-service';
 import { ReminderService } from '../services/reminder-service';
 import { XtreamArchiveService } from '../services/xtream-archive';
@@ -51,8 +55,10 @@ import { WorkerListSearch } from '../workers/list-search-client';
 import { isIndexRetryPending } from '../workers/index-retry';
 import { createLogger } from '../utils/logger';
 import { catchupNeedsId, hasCatchup } from '../utils/catchup-url';
+import { canStartOver, startOverCatchup } from '../services/start-over';
 import { liveBadge } from './live-badge';
 import { Focus, Tier, type FocusScope, type Via } from '../navigation/focus-scope';
+import { positionRowRing, rowFocusLayer } from '../navigation/row-focus-band';
 import { InputMode } from '../navigation/input-mode';
 import { recheckEdgeScroll, setEdgeScroller, type EdgeAxis, type EdgeScroller, type EdgeStep } from '../navigation/edge-scroll';
 
@@ -107,6 +113,7 @@ type VisibleChannel = { channel: Channel; globalIndex: number };
 type GroupOption = { id: ChannelGroupId; label: string; count: number };
 
 const CHANNEL_ROW_SIZE = 72;
+const CHANNEL_FOCUS_LAYER = rowFocusLayer('epg-channel-focus-band');
 const GROUP_ROW_SIZE = 44;
 // Seed sizes only: rows are content-sized (a one-line description is shorter
 // than a two-line one), so the real heights are measured after each render.
@@ -136,8 +143,11 @@ export class EpgGrid {
   private selectedChannelIdx = 0;
   private selectedPlaylist = '';
   private playlistFocusIdx = 0;
+  private renderedTabs: readonly PlaylistTab[] = [];
   private selectedGroup: ChannelGroupId = 'builtin:all';
   private groupOpen = false;
+  // Counts programs activated, so a start over waiting for its archive gives way to a later one.
+  private activations = 0;
   private groupFocusIdx = 0;
   private filterFocus: FilterFocus = 'group';
   private searchQuery = '';
@@ -212,7 +222,8 @@ export class EpgGrid {
   } | null = null;
   private readonly timeline: GuideTimeline;
   private readonly timelineView: TimelineView;
-  private timelineLayout = false;
+  private layout: GuideLayout = 'schedule';
+  private get timelineLayout(): boolean { return this.layout === 'timeline'; }
   private timelineReady = false;
   private timelineRowsRef: VisibleChannel[] | null = null;
   private timelineRowsRev = 0;
@@ -262,9 +273,11 @@ export class EpgGrid {
     this.onManageReminders = onManageReminders;
     this.focusScope = Focus.register({
       id: 'guide.grid',
+      mode: () => this.layout,
       root: container,
       leaveFor: { up: 'tabbar' },
       defaultKey: () => this.gridKey(),
+      positionRing: row => positionRowRing(row, CHANNEL_ROW_SIZE),
       resolve: (key) => this.resolveGridKey(key),
       has: (key) => this.hasRow(key),
       reveal: (key) => this.revealGridKey(key),
@@ -335,6 +348,14 @@ export class EpgGrid {
     this.focusProg = 0;
     this.timelineReady = false;
     this.clearRing();
+  }
+
+  restoreChannelAfterReload(previous: readonly Channel[]): void {
+    if (this.visibleChannelRoot !== previous) return;
+    // Settle a pending D-pad move on the selected channel, not the old pane.
+    this.releasePane();
+    const selected = previous[this.selectedChannelIdx];
+    if (selected) this.selectedChannelIdx = PlaylistService.indexAfterReload(selected);
   }
 
   focusChannel(channelIndex: number): void {
@@ -546,7 +567,9 @@ export class EpgGrid {
     this.channelSearchResultSource = source;
     this.channelSearchResultQuery = query;
     this.channelSearchPending = false;
-    this.render();
+    // The empty pending list lost its scroll range. Reveal the retained row
+    // only if the user is still browsing channels when results arrive.
+    this.render(this.focusCol === 'channels');
   }
 
   private getGroupOptions(): GroupOption[] {
@@ -660,19 +683,26 @@ export class EpgGrid {
       this.selectedPlaylist = '';
     }
     const showTabs = tabs.length > 1;
+    if (this.focusCol === 'playlists' && tabs !== this.renderedTabs) {
+      this.playlistFocusIdx = playlistTabAfterReload(this.renderedTabs, tabs, this.playlistFocusIdx, this.selectedPlaylist);
+    }
+    this.renderedTabs = tabs;
     const tabIds = ['', ...tabs.map(tab => tab.id)];
     this.playlistFocusIdx = Math.max(0, Math.min(this.playlistFocusIdx, tabIds.length - 1));
+    const browsedGroup = this.groupOpen ? this.groupOptions[this.groupFocusIdx]?.id : undefined;
     const groups = this.getGroupOptions();
     if (this.selectedGroup && !groups.some(group => group.id === this.selectedGroup)) {
       this.selectedGroup = 'builtin:all';
     }
+    if (browsedGroup) {
+      const index = groups.findIndex(group => group.id === browsedGroup);
+      this.groupFocusIdx = index >= 0 ? index : groups.findIndex(group => group.id === this.selectedGroup);
+    }
     this.groupFocusIdx = Math.max(0, Math.min(this.groupFocusIdx, groups.length - 1));
-    this.timelineLayout = StorageService.getGuideLayout() === 'timeline';
+    this.layout = StorageService.getGuideLayout();
     const visibleChannels = this.getVisibleChannels();
-    // The timeline keeps its channel through a pending search, so the results
-    // land on it again when it still matches.
-    const holdSelection = this.timelineLayout && this.channelSearchPending;
-    if (!holdSelection && !visibleChannels.some(item => item.globalIndex === this.selectedChannelIdx)) {
+    // A pending search has no rows yet, not necessarily no matching channel.
+    if (!this.channelSearchPending && !visibleChannels.some(item => item.globalIndex === this.selectedChannelIdx)) {
       this.releasePane();
       this.selectedChannelIdx = visibleChannels[0]?.globalIndex ?? -1;
       this.focusProg = 0;
@@ -767,6 +797,10 @@ export class EpgGrid {
       const entries = StorageService.getCatchupProgressList(chKey);
       progressMap = new Map(entries.map(e => [e.progStart, e]));
     }
+    const progressOf = (p: Programme): CatchupProgressEntry | undefined => {
+      const entry = progressMap?.get(p.start.getTime());
+      return entry && isSameCatchupProgramme(entry, catchupProgramme(p)) ? entry : undefined;
+    };
 
     morph(this.container, html`
       <div class="epg-view" data-key="epg-schedule">
@@ -794,7 +828,7 @@ export class EpgGrid {
               return html`
                 <div class="epg-channel-item ${sel ? 'selected' : ''}"
                      data-key="ch:${String(globalIndex)}"
-                     data-channel-idx="${globalIndex}"
+                     data-channel-idx="${globalIndex}" data-channel-key="${channelKey(ch)}"
                      data-channel-pos="${itemIndex}" data-hover-target
                      style="top:${this.channelVirtualizer.getItemOffset(itemIndex)}px">
                   <span class="epg-ch-num">${globalIndex + 1}</span>
@@ -802,6 +836,7 @@ export class EpgGrid {
                 </div>
               `;
             })}
+              ${CHANNEL_FOCUS_LAYER}
               </div>
             ` : html`<div class="epg-no-channels">${
               t(this.loadingChannels ? 'app.loadingChannels' : 'channel.empty')
@@ -846,7 +881,7 @@ export class EpgGrid {
                     const catchupAvailable = state === 'past' && channel
                       ? XtreamArchiveService.isAvailable(channel, startMs, now, p.catchupId)
                       : false;
-                    const progress = catchupAvailable && channelHasCatchup ? progressMap!.get(startMs) : undefined;
+                    const progress = catchupAvailable && channelHasCatchup ? progressOf(p) : undefined;
                     const view = programView(liveSource(channel), p);
                     return html`
                       <div class="epg-programme-item
@@ -2191,14 +2226,16 @@ export class EpgGrid {
     }, () => { this.archiveLoading.delete(key); });
   }
 
-  private playProgramme(channelIndex: number, prog: Programme, resumeSecs?: number): void {
+  private playProgramme(channelIndex: number, prog: Programme, resumeSecs?: number, startOver = false): void {
     const now = Math.floor(Date.now() / 1000);
     const progStart = Math.floor(prog.start.getTime() / 1000);
     const progStop = Math.floor(prog.stop.getTime() / 1000);
 
     const channel = PlaylistService.channels[channelIndex];
     let catchup: CatchupInfo | undefined;
-    if (progStop <= now && channel &&
+    if (startOver && channel) {
+      catchup = startOverCatchup(channel, prog, resumeSecs);
+    } else if (progStop <= now && channel &&
         XtreamArchiveService.isAvailable(channel, prog.start.getTime(), Date.now(), prog.catchupId)) {
       catchup = {
         start: progStart,
@@ -2222,6 +2259,7 @@ export class EpgGrid {
   private async activateFocusedProgramme(): Promise<void> {
     const prog = this.focusedProgramme();
     if (!prog) return;
+    const activation = ++this.activations;
     if (prog.start.getTime() > Date.now()) { this.toggleReminder(); return; }
 
     const channelIndex = this.selectedChannelIdx;
@@ -2229,6 +2267,39 @@ export class EpgGrid {
     const channel = PlaylistService.channels[channelIndex];
     const isPast = prog.stop.getTime() <= Date.now();
     const startMs = prog.start.getTime();
+    // A program on air its archive can start over asks which. An Xtream
+    // account's archive loads meanwhile, and Start over and Resume wait for it.
+    if (!isPast && channel && canStartOver(channel, prog)) {
+      const chKey = channelKey(channel);
+      const loaded: Promise<unknown> = archiveDecides(channel, prog)
+        ? XtreamArchiveService.load(channel).catch(() => null)
+        : Promise.resolve();
+      const fromArchive = (resumeSecs?: number) => {
+        void loaded.then(() => {
+          // A wait for the archive gives way to anything picked, or browsed to, since.
+          if (this.activations !== activation || PlaylistService.channels[channelIndex] !== channel
+              || !inShownView(this.container) || this.selectedChannelIdx !== channelIndex
+              || this.focusCol !== focusCol || this.focusedProgramme()?.start.getTime() !== startMs) return;
+          const now = Date.now();
+          if (!XtreamArchiveService.isAvailable(channel, startMs, now, prog.catchupId, prog.stop.getTime() > now)) {
+            showToast(t('epg.catchupUnavailable'));
+            return;
+          }
+          if (resumeSecs === undefined) StorageService.clearCatchupProgress(chKey, catchupProgramme(prog));
+          this.playProgramme(channelIndex, prog, resumeSecs, true);
+        });
+      };
+      const found = findCatchupProgress(StorageService.getCatchupProgressList(chKey), catchupProgramme(prog));
+      const entry = found && !found.completed ? found : undefined;
+      this.resumePrompt.showLive(prog.title, entry?.position ?? 0, startMs, {
+        // Not playProgramme: the program may have ended while this asked.
+        onLive: () => this.onChannelSelect(channelIndex, undefined, this.currentScope()),
+        ...(entry ? { onResume: () => fromArchive(entry.position) } : {}),
+        onStartOver: () => fromArchive(),
+        onCancel: () => { /* leave the guide unchanged */ },
+      });
+      return;
+    }
     // Any other aired program that can't be replayed (outside the archive
     // days, or without the id its URL needs) opens the channel live.
     if (isPast && channel && archiveDecides(channel, prog)) {
@@ -2247,14 +2318,13 @@ export class EpgGrid {
     if (isPast && channel
         && XtreamArchiveService.isAvailable(channel, startMs, Date.now(), prog.catchupId)) {
       const chKey = channelKey(channel);
-      const entries = StorageService.getCatchupProgressList(chKey);
-      const entry = entries.find(e => e.progStart === startMs);
+      const entry = findCatchupProgress(StorageService.getCatchupProgressList(chKey), catchupProgramme(prog));
       if (entry && !entry.completed) {
         // Partial entry — show resume prompt
         this.resumePrompt.show(prog.title, entry.position, {
           onResume: () => { this.playProgramme(channelIndex, prog, entry.position); },
           onStartOver: () => {
-            StorageService.clearCatchupProgress(chKey, startMs);
+            StorageService.clearCatchupProgress(chKey, catchupProgramme(prog));
             this.playProgramme(channelIndex, prog);
           },
           onCancel: () => { /* leave EPG unchanged */ },

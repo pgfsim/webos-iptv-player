@@ -1,4 +1,14 @@
-import type { PlaylistEntry } from '../types';
+import type { PlaylistEntry, PlaylistTab } from '../types';
+
+// Position zero is All; a removed tab falls back to the selected source.
+export function playlistTabAfterReload(
+  previous: readonly PlaylistTab[], current: readonly PlaylistTab[], index: number, selected: string,
+): number {
+  if (index === 0) return 0;
+  const id = previous[index - 1]?.id;
+  const next = current.findIndex(tab => tab.id === id);
+  return (next >= 0 ? next : current.findIndex(tab => tab.id === selected)) + 1;
+}
 
 /**
  * Stable, unique id for a configured playlist, assigned once at creation and
@@ -12,6 +22,29 @@ export function genPlaylistId(): string {
 
 export function isSourceEnabled(source: Pick<PlaylistEntry, 'enabled'>): boolean {
   return source.enabled !== false;
+}
+
+export function isEnabledXtreamAccount(source: PlaylistEntry): boolean {
+  return source.source === 'xtream' && !!source.xtream && isSourceEnabled(source);
+}
+
+// The avatar's account: the selected one while enabled, else the first enabled.
+export function selectedXtreamAccount(
+  sources: readonly PlaylistEntry[],
+  selectedId: string | null,
+): PlaylistEntry | null {
+  const accounts = sources.filter(isEnabledXtreamAccount);
+  return accounts.find(account => account.id === selectedId) ?? accounts[0] ?? null;
+}
+
+// Every enabled source except the Xtream accounts the avatar has not selected.
+export function loadedSources(
+  sources: readonly PlaylistEntry[],
+  selectedId: string | null,
+): PlaylistEntry[] {
+  const account = selectedXtreamAccount(sources, selectedId);
+  return sources.filter(source => isSourceEnabled(source)
+    && (!isEnabledXtreamAccount(source) || source === account));
 }
 
 // How far a playlist load has come, 0..1. A source of unknown size eases

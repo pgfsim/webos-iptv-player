@@ -1,6 +1,7 @@
 import { CONFIG } from '../config';
 import { DEFAULT_THEME, DEFAULT_OVERLAY, DEFAULT_TEXT_SIZE, isValidTextSize, isValidTheme, type OverlayStyle, type TextSize } from '../config/themes';
 import { MAX_CUSTOM_THEMES, sanitizeCustomThemes, type CustomTheme } from '../config/custom-theme';
+import { isSameCatchupProgramme, type CatchupProgramme } from '../utils/catchup-progress';
 import type { AudioPref, CatalogMark, CatalogMarkKind, CatchupProgressEntry, ChannelResumeEntry, ChannelCustomization, ChannelCycleMode, GuideLayout, HeaderPlayback, LastChannel, ManualEpgSource, ParentalControlConfig, ParentalPinThrottle, PlaylistEntry, RecentlyWatchedLiveEntry, Reminder, ResumeEntry, ResumeKind, SubtitlePref, TzMode, WatchlistEntry, WatchlistKind, XtreamLiveCategorySnapshot } from '../types';
 import type { OnlineSubtitleConfig, PickedOnlineSub } from './subtitle-search/types';
 import type { LlmConfig } from './llm/types';
@@ -21,6 +22,7 @@ import {
   clearCachedStreamMimes,
 } from './idb-cache';
 import { openPersistenceDb } from './idb-database';
+import { loadedSources } from '../utils/playlist';
 import {
   applyUserChanges,
   clearAllUserData,
@@ -34,7 +36,9 @@ import {
 const log = createLogger('StorageService');
 
 const PREFIX = CONFIG.STORAGE_PREFIX;
-export const LIVE_RECONNECT_ATTEMPT_OPTIONS: readonly number[] = [0, 1, 2, 3, 4, 5];
+export const LIVE_RECONNECT_ATTEMPT_OPTIONS: readonly number[] = [
+  0, 1, 2, 3, 4, 5, CONFIG.PLAYER.LIVE_RECONNECT_UNLIMITED,
+];
 export const NUMBER_ENTRY_OSD_TIMEOUT_MS_OPTIONS: readonly number[] = [1200, 1800, 2500, 3000, 3500];
 export const PLAYER_OSD_TIMEOUT_MS_OPTIONS: readonly number[] = [3000, 5000, 8000, 10000, 12000];
 export const REFRESH_INTERVAL_HOUR_OPTIONS: readonly number[] = [0, 1, 3, 6, 12, 24];
@@ -82,6 +86,7 @@ let userDataInitPromise: Promise<void> | null = null;
 let writeFailing = false;
 let onWriteFailure: (() => void) | null = null;
 let onPlaylistsReplaced: ((previous: PlaylistEntry[], next: PlaylistEntry[]) => void) | null = null;
+let onChannelListsChanged: (() => void) | null = null;
 
 function cloneValue<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -252,6 +257,7 @@ function customizationRecords(data: ChannelCustomization): UserDataRecord[] {
       order: data.order,
       groupOrder: data.groupOrder,
       customGroups: data.customGroups,
+      ...(data.tidyDismissed?.length ? { tidyDismissed: data.tidyDismissed } : {}),
     }),
   ];
   for (const key of Object.keys(data.overrides)) {
@@ -683,6 +689,11 @@ export const StorageService = {
     onWriteFailure = handler;
   },
 
+  // Sees every change to the live history or the favorites, from any view.
+  setChannelListsChangedHandler(handler: () => void): void {
+    onChannelListsChanged = handler;
+  },
+
   // Sees every source change, from Settings, phone setup, or a LAN upload.
   setPlaylistsReplacedHandler(handler: (previous: PlaylistEntry[], next: PlaylistEntry[]) => void): void {
     onPlaylistsReplaced = handler;
@@ -1072,6 +1083,7 @@ export const StorageService = {
     const next = entries.slice(0, CONFIG.RECENTLY_WATCHED.MAX_LIVE_ENTRIES);
     if (!userData) {
       set('recently_watched_live', next);
+      onChannelListsChanged?.();
       return;
     }
     const previousKeys = new Set(userData.recentlyWatchedLive.map(entry => `live:${entry.channelKey}`));
@@ -1084,19 +1096,25 @@ export const StorageService = {
       puts,
       [...previousKeys].filter(key => !nextKeys.has(key)),
     );
+    onChannelListsChanged?.();
   },
 
   getFavorites(): string[] {
     return userData ? userData.favorites.slice() : get<string[]>('favorites', []);
   },
   setFavorites(favs: string[]): boolean {
-    if (!userData) return set('favorites', favs);
+    if (!userData) {
+      const saved = set('favorites', favs);
+      onChannelListsChanged?.();
+      return saved;
+    }
     const unique = [...new Set(favs)];
     const previousKeys = new Set(userData.favorites.map(item => `favorite:${item}`));
     userData.favorites = unique;
     const puts = unique.map(item => record(`favorite:${item}`, item));
     const nextKeys = new Set(puts.map(item => item.key));
     persistUserChanges('favorites', puts, [...previousKeys].filter(key => !nextKeys.has(key)));
+    onChannelListsChanged?.();
     return true;
   },
 
@@ -1370,6 +1388,14 @@ export const StorageService = {
     else remove('aspect_dirty');
   },
 
+  // The user has read that a trailer opens in YouTube and Back won't return here.
+  getTrailerNoticeSeen(): boolean {
+    return get<unknown>('trailer_notice_seen', false) === true;
+  },
+  setTrailerNoticeSeen(): void {
+    set('trailer_notice_seen', true);
+  },
+
   // 'device' = the device's timezone (default), 'feed' = the EPG feed's timezone.
   getTzMode(): TzMode {
     return get<TzMode>('tz_mode', 'device');
@@ -1470,6 +1496,11 @@ export const StorageService = {
   },
   setSelectedXtreamAccountId(id: string): void {
     set('selectedXtream', id);
+  },
+
+  // What loads into Live and the guide: one Xtream account at a time.
+  getLoadedPlaylists(): PlaylistEntry[] {
+    return loadedSources(this.getPlaylists(), this.getSelectedXtreamAccountId());
   },
 
   getWatchlist(accountId: string, kind: WatchlistKind): WatchlistEntry[] {
@@ -1779,16 +1810,21 @@ export const StorageService = {
     }
   },
 
-  clearCatchupProgress(chKey: string, progStart: number): void {
-    const key = `${chKey}|${progStart}`;
+  // Leaves the slot alone when it holds another programme's progress.
+  clearCatchupProgress(chKey: string, programme: CatchupProgramme): void {
+    const key = `${chKey}|${programme.start}`;
     if (userData) {
+      const stored = userData.catchupProgress[key];
+      if (!stored || !isSameCatchupProgramme(stored, programme)) return;
       delete userData.catchupProgress[key];
       persistUserChanges('playback-progress', [], [
-        catchupKey({ channelKey: chKey, progStart }),
+        catchupKey({ channelKey: chKey, progStart: programme.start }),
       ]);
       return;
     }
     const all = get<Record<string, StoredCatchup>>('catchup_progress', {});
+    const stored = all[key];
+    if (!stored || !isSameCatchupProgramme(stored, programme)) return;
     delete all[key];
     set('catchup_progress', all);
   },
@@ -1930,6 +1966,7 @@ export const StorageService = {
       remove('recently_watched_live');
       remove('catchup_progress');
       remove('channel_resume');
+      onChannelListsChanged?.();
       return;
     }
     const recentKeys = userData.recentlyWatchedLive.map(entry => `live:${entry.channelKey}`);
@@ -1941,6 +1978,7 @@ export const StorageService = {
     userData.channelResume = {};
     persistUserChanges('recently-watched', [], recentKeys);
     persistUserChanges('playback-progress', [], [...catchupKeys, ...channelResumeKeys]);
+    onChannelListsChanged?.();
   },
 
 };

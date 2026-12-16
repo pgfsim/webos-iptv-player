@@ -1,8 +1,7 @@
 import { JsonArrayStream, JsonArrayStreamError } from '../parsers/json-array-stream';
 import { holdValue } from '../workers/held-values';
 import { sameCatalogItems } from '../utils/catalog-items';
-import { serializedBytes } from '../utils/serialized-bytes';
-import { packCatalog } from './catalog-cache-codec';
+import { wholeCatalogBytes } from './catalog-chunks';
 import { FetchSession } from '../utils/fetch-session';
 import type { SeriesItem, VodItem } from '../types';
 import {
@@ -49,55 +48,39 @@ export interface XtreamCatalogStreamResponse {
 }
 
 const BATCH_SIZE = 4000;
+const READ_BYTES = 64 * 1024;
 const activeStreams = new Map<string, FetchSession>();
 
 export function cancelXtreamCatalogStream(token: string): void {
   activeStreams.get(token)?.stop('cancelled');
 }
 
-// Orders items like the per-category load: by category, first copy of an id
-// wins. Runs here because a 200k-entry Set on the UI thread's big heap
-// stalls on GC for tens of seconds on slow TVs.
-export function mergeByCategory<T extends { categoryId: string }>(
-  items: T[],
-  categoryIds: string[],
-  itemId: (item: T) => string,
-  keepUnknownCategories = false,
-): T[] {
-  const byCategory = new Map<string, T[]>();
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    const partition = byCategory.get(item.categoryId);
-    if (partition) partition.push(item);
-    else byCategory.set(item.categoryId, [item]);
-  }
-  const result: T[] = [];
-  const seen = new Set<string>();
-  for (let c = 0; c < categoryIds.length; c++) {
-    const partition = byCategory.get(categoryIds[c]);
-    if (!partition) continue;
-    for (let i = 0; i < partition.length; i++) {
-      const id = itemId(partition[i]);
-      if (seen.has(id)) continue;
-      seen.add(id);
-      result.push(partition[i]);
-    }
-  }
-  if (keepUnknownCategories) {
-    for (let i = 0; i < items.length; i++) {
-      // The per-category load never shows an item without a category.
-      if (!items[i].categoryId) continue;
-      const id = itemId(items[i]);
-      if (seen.has(id)) continue;
-      seen.add(id);
-      result.push(items[i]);
-    }
-  }
-  return result;
-}
-
 function itemIdOf(item: VodItem | SeriesItem): string {
   return 'streamId' in item ? item.streamId : item.seriesId;
+}
+
+// The first copy in category order wins, even if a stale category arrived first.
+function mergeCatalog(
+  categories: Map<string, Array<VodItem | SeriesItem>>,
+  unknown: Array<VodItem | SeriesItem>,
+  count: number,
+): Array<VodItem | SeriesItem> {
+  const result = new Array<VodItem | SeriesItem>(count);
+  const seen = new Set<string>();
+  let end = 0;
+  const append = (bucket: Array<VodItem | SeriesItem>): void => {
+    for (const item of bucket) {
+      const id = itemIdOf(item);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      result[end++] = item;
+    }
+    bucket.length = 0;
+  };
+  categories.forEach(append);
+  append(unknown);
+  result.length = end;
+  return result;
 }
 
 /** Worker side of the whole-catalog load: never throws, so the UI thread logs. */
@@ -117,7 +100,11 @@ export async function streamXtreamCatalogInWorker(
   let inputBytes = 0;
   let elements = 0;
   let items = 0;
-  const parsed: Array<VodItem | SeriesItem> = [];
+  // Partition as items arrive so no second, unordered list survives until the merge.
+  const categories = new Map<string, Array<VodItem | SeriesItem>>();
+  for (const id of request.categoryIds) categories.set(id, []);
+  const unknown: Array<VodItem | SeriesItem> = [];
+  let kept = 0;
   const parser = new JsonArrayStream(value => {
     elements++;
     if (!value || typeof value !== 'object' || Array.isArray(value)) return;
@@ -127,7 +114,11 @@ export async function streamXtreamCatalogInWorker(
       : seriesItemFrom(source, request.accountId);
     if (itemIdOf(item) === '') return;
     items++;
-    parsed.push(item);
+    const bucket = categories.get(item.categoryId);
+    if (bucket) bucket.push(item);
+    else if (request.keepUnknownCategories && item.categoryId) unknown.push(item);
+    else return;
+    kept++;
   });
   const fail = (failure: XtreamRequestErrorCode): XtreamCatalogStreamResponse =>
     ({ failure, items, inputBytes, elapsedMs: Date.now() - started });
@@ -145,7 +136,7 @@ export async function streamXtreamCatalogInWorker(
       parser.write(decoder.decode(bytes));
     } else {
       while (true) {
-        const next = await session.read();
+        const next = await session.read(READ_BYTES);
         if (next.done) break;
         if (!next.value?.length) continue;
         inputBytes += next.value.length;
@@ -157,9 +148,7 @@ export async function streamXtreamCatalogInWorker(
     parser.finish();
     // Mirrors the per-category check: a list with no usable ids is an error page.
     if (elements && !items) return fail('request_failed');
-    const merged = mergeByCategory(parsed, request.categoryIds, itemIdOf, request.keepUnknownCategories);
-    // Every batch is a clone; drop the unordered copy before making them.
-    parsed.length = 0;
+    const merged = mergeCatalog(categories, unknown, kept);
     if (request.previous) {
       const previous = await previousList(request.previous);
       if (session.stopReason) return fail(session.stopReason);
@@ -172,16 +161,12 @@ export async function streamXtreamCatalogInWorker(
         emitChunk({ kind: request.kind, items: merged.slice(i, i + BATCH_SIZE) } as XtreamCatalogStreamChunk);
       }
     }
-    // Fork: held packed, as it is stored, so it fits the quota; the
-    // object list goes once the page has its batches.
-    const packed = packCatalog(merged);
-    const count = merged.length;
-    if (packed !== merged) merged.length = 0;
     return {
-      items: count,
+      items: merged.length,
       inputBytes,
       elapsedMs: Date.now() - started,
-      held: { token: holdValue(packed), bytes: serializedBytes(packed) },
+      // Fork: counted as stored, its chunks packed by column, to fit the quota.
+      held: { token: holdValue(merged), bytes: wholeCatalogBytes(merged) },
     };
   } catch (error) {
     if (session.stopReason) return fail(session.stopReason);

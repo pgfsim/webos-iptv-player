@@ -9,6 +9,12 @@ import { createLogger } from '../utils/logger';
 import { isSourceEnabled } from '../utils/playlist';
 import { isLunaAvailable, lunaRequest } from './luna';
 import { ParentalControlService, liveParentalRequest } from './parental-control';
+import {
+  parseReminderChannelKey,
+  REMINDER_ALERT_METHOD,
+  REMINDER_COPY_VERSION,
+  type ReminderAlertRequest,
+} from '../../shared/reminder';
 
 const log = createLogger('Reminder');
 
@@ -16,21 +22,11 @@ function activityName(chKey: string, startMs: number): string {
   return `iptvReminder-${chKey}-${startMs}`;
 }
 
-function parseReminderChannelKey(raw: unknown): string | null {
-  let obj: unknown = raw;
-  if (typeof raw === 'string') {
-    try { obj = JSON.parse(raw); } catch { return null; }
-  }
-  if (obj && typeof obj === 'object' && 'reminderChannelKey' in obj) {
-    const k = (obj as { reminderChannelKey?: unknown }).reminderChannelKey;
-    return typeof k === 'string' && k ? k : null;
-  }
-  return null;
-}
-
 // PlaylistService replaces its channel arrays on every change, so an index
 // per array stays valid and saves rehashing every channel per lookup.
 const keyIndexes = new WeakMap<Channel[], Map<string, number>>();
+// The last count logged, so a repeated prune stays quiet.
+let loggedDormant = 0;
 
 function channelKeyIndex(channels: Channel[]): Map<string, number> {
   let index = keyIndexes.get(channels);
@@ -183,14 +179,20 @@ class ReminderServiceImpl {
     return indexOfChannelKey(PlaylistService.getUnconcealedChannels(), chKey) >= 0;
   }
 
-  // A disabled source, or one whose last load failed, may bring it back.
+  // A disabled source, an Xtream account the avatar has not selected, or one
+  // whose last load failed may bring it back.
   private unavailableForNow(reminder: Reminder): boolean {
     const ids = reminder.playlistIds;
-    if (!ids?.length) return false;
+    const loaded = new Set(StorageService.getLoadedPlaylists().map(source => source.id));
+    // Older reminders name no source: any source not loaded now may hold it.
+    if (!ids?.length) {
+      return StorageService.getPlaylists().some(source =>
+        isSourceEnabled(source) && !loaded.has(source.id));
+    }
     const matching = StorageService.getPlaylists()
       .filter(source => ids.includes(source.id));
     return matching.length > 0 && matching.every(source =>
-      !isSourceEnabled(source) || PlaylistService.hasFailedSource([source.id]));
+      !loaded.has(source.id) || PlaylistService.hasFailedSource([source.id]));
   }
 
   migrateEpgOffsets(
@@ -281,8 +283,19 @@ class ReminderServiceImpl {
     // A channel still loading is not gone: keep its reminder and schedule.
     const complete = PlaylistService.complete;
     const list = this.list();
-    const kept = list.filter(r => now < r.stopMs
-      && (!complete || this.channelExists(r.channelKey) || this.unavailableForNow(r)));
+    let dormant = 0;
+    const kept = list.filter(r => {
+      if (now >= r.stopMs) return false;
+      if (!complete || this.channelExists(r.channelKey)) return true;
+      if (!this.unavailableForNow(r)) return false;
+      dormant++;
+      return true;
+    });
+    // Explains a reminder that neither fires nor is deleted.
+    if (complete && dormant !== loggedDormant) {
+      loggedDormant = dormant;
+      log.info('Reminders wait for their source', 'event=reminder.dormant', `count=${String(dormant)}`);
+    }
     if (kept.length !== list.length) {
       this.save(kept);
       for (const r of list) {
@@ -326,23 +339,21 @@ class ReminderServiceImpl {
     const channel = concealed ? '' : truncate(reminder.channelName, CONFIG.REMINDER.CHANNEL_MAX);
     // Dev mode: fire an interactive system alert (app open or closed) via the
     // bundled service. Retail: a passive toast (the actionable prompt is in-app).
+    const alert: ReminderAlertRequest = {
+      copyVersion: REMINDER_COPY_VERSION,
+      title,
+      channelName: channel,
+      channelKey: reminder.channelKey,
+      appId: CONFIG.APP_ID,
+      alertTitle: t('reminder.title'),
+      alertMessage: concealed
+        ? t('reminder.lockedMessage')
+        : t('reminder.message', { channel, title }),
+      watchLabel: t('reminder.watchNow'),
+      cancelLabel: t('common.cancel'),
+    };
     const callback = this._devMode
-      ? {
-          method: `luna://${CONFIG.SERVICE_ID}/fireReminderAlert`,
-          params: {
-            copyVersion: 1,
-            title,
-            channelName: channel,
-            channelKey: reminder.channelKey,
-            appId: CONFIG.APP_ID,
-            alertTitle: t('reminder.title'),
-            alertMessage: concealed
-              ? t('reminder.lockedMessage')
-              : t('reminder.message', { channel, title }),
-            watchLabel: t('reminder.watchNow'),
-            cancelLabel: t('common.cancel'),
-          },
-        }
+      ? { method: `luna://${CONFIG.SERVICE_ID}/${REMINDER_ALERT_METHOD}`, params: alert }
       : {
           method: 'luna://com.webos.notification/createToast',
           params: {

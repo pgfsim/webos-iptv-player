@@ -2,6 +2,7 @@ import { syncTabBarOverArt } from './tab-bar';
 import type { Action, PlaylistEntry, SeriesCategory, SeriesItem, SeriesInfo, Episode, ResumeEntry, ResumeKind, SearchMeta, VodPlayback, VodQueueItem, WatchlistEntry } from '../types';
 import { html, raw, Safe } from '../utils/dom';
 import { morph } from '../utils/morph';
+import { runtimeMinutes } from '../utils/time';
 import { StorageService } from '../services/storage-service';
 import { loadSeriesCategories, loadSeries, loadSeriesInfo } from '../services/xtream-catalog';
 import { xtreamEpisodeUrl, type XtreamCredentials } from '../utils/xtream-url';
@@ -14,6 +15,7 @@ import { t, tp } from '../i18n';
 import { VirtualList } from '../utils/virtual-list';
 
 const EPISODE_GAP = 16;
+const SEASON_GAP = 16;
 const EPISODE_NO_PLOT_ESTIMATE = 138;
 const EPISODE_PLOT_ESTIMATE = 216;
 const EPISODE_OVERSCAN = 5;
@@ -34,7 +36,7 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
   protected readonly resumeKind: ResumeKind = 'episode';
   protected readonly continueCaptionLine = true;
   protected readonly parentalKind = 'series' as const;
-  protected scopeName(): string { return 'series'; }
+  protected scopeName(): 'series' { return 'series'; }
   protected get emptyMessage(): string { return t('catalog.noSeries'); }
   protected get gridEmptyMessage(): string { return t('catalog.noSeriesCategory'); }
   protected itemCount(count: number): string { return tp('catalog.seriesCount', count); }
@@ -49,6 +51,7 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
   private watchedEpisodes = new Set<string>();
   private episodeList: { info: SeriesInfo; episodes: Episode[] } | null = null;
   private measuredEpisodes = new Set<number>();
+  private seasonFit = { key: '', width: 0, perLine: 0 };
   private detailController: AbortController | null = null;
   private episodeViewport = EPISODE_VIEWPORT_FALLBACK;
   private readonly episodeVirtualizer = new VirtualList({
@@ -87,6 +90,9 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
     this.detailController?.abort();
     this.detailController = null;
     this.currentSeries = null;
+    this.currentInfo = null;
+    this.episodeList = null;
+    this.episodeSource = null;
   }
   protected onRequestSessionReset(): void {
     this.detailController?.abort();
@@ -340,7 +346,10 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
     this.detailLoading = true;
     this.renderDetail();
     try {
-      this.currentInfo = await loadSeriesInfo(account, series.seriesId, signal);
+      const info = await loadSeriesInfo(account, series.seriesId, signal);
+      // Left or replaced while the details were still being stored.
+      if (signal.aborted) return;
+      this.currentInfo = info;
     } catch (err) {
       if (!this.requestFailed('Series detail load', err, signal)) return;
       this.currentInfo = null;
@@ -580,7 +589,7 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
   private episodeRow(accountId: string, ep: Episode, source: TranslationSource | null): Safe {
     const saved = StorageService.getResume(accountId, 'episode', ep.id);
     const view = programView(source, episodeText(ep));
-    const mins = ep.durationSecs > 0 ? t('catalog.minutes', { count: Math.floor(ep.durationSecs / 60) }) : '';
+    const mins = ep.durationSecs > 0 ? t('catalog.minutes', { count: runtimeMinutes(ep.durationSecs) }) : '';
     return html`
       <div class="episode-row" data-focusable data-key="ep:${ep.id}" data-episode-id="${ep.id}">
         <span class="episode-badge">${raw(PLAY_ICON)}</span>
@@ -610,6 +619,8 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
 
   // Art that loads later must not pull the episode list back to the focus.
   protected override onArtSettled(): void { this.renderDetail(false); }
+
+  protected trailerId(): string { return this.currentInfo?.trailer ?? ''; }
 
   protected renderDetail(restoreFocus = true): void {
     const series = this.currentSeries;
@@ -668,12 +679,14 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
         ${this.detailPoster(art)}
         <div class="series-detail-head">
           <div class="detail-body">
+            <div class="series-detail-intro" data-key="detail-intro">
             <h1 class="detail-title">${view.title}</h1>
             ${this.titleLabel(view)}
             ${meta.length ? html`<div class="detail-meta">${meta.join('  ·  ')}</div>` : ''}
             ${programDescription('detail-plot', view)}
             ${info?.cast ? html`<div class="detail-cast"><span class="detail-label">${t('catalog.cast')}</span> ${info.cast}</div>` : ''}
             ${info?.director ? html`<div class="detail-cast"><span class="detail-label">${t('catalog.director')}</span> ${info.director}</div>` : ''}
+            </div>
             <div class="detail-actions" data-key="detail-actions" data-nav-container data-nav-straight data-nav-remember
                  data-nav-leave-left="" data-nav-leave-right="" data-nav-leave-down=".series-season-btn.active">
               ${resumed ? html`
@@ -684,6 +697,7 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
                   ${this.resumeBar(resumed.position, resumed.duration)}
                 </button>` : ''}
               ${this.detailIconRow('actions', [
+                this.trailerButton(),
                 this.detailIconButton('watchlist', watchlistIcon(watchlisted),
                   t(watchlisted ? 'catalog.removeWatchlist' : 'catalog.addWatchlist'), watchlisted ? 'on' : ''),
                 this.allEpisodes().length ? this.detailIconButton('watched', CHECK_ICON,
@@ -700,11 +714,12 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
                 : info.seasons.length === 0
                   ? html`<p class="catalog-hint">${t('catalog.noEpisodes')}</p>`
                   : html`
-                  <div class="series-seasons" data-nav-container data-nav-straight data-nav-remember
+                  <div class="series-seasons" style="${this.seasonFit.width ? `--season-width:${this.seasonFit.width}px` : ''}"
+                       data-nav-container data-nav-straight data-nav-remember
                        data-nav-leave-left="" data-nav-leave-right=""
                        data-nav-leave-down=".series-episode-cell[data-episode-index='0'] .episode-row">
-                    ${info.seasons.map((n) => html`
-                      <button class="series-season-btn ${n === this.selectedSeason ? 'active' : ''}"
+                    ${info.seasons.map((n, index) => html`
+                      <button class="series-season-btn ${n === this.selectedSeason ? 'active' : ''} ${this.seasonLineEnd(index) ? 'season-line-end' : ''}"
                               data-focusable data-key="season:${n}" data-season="${n}">${t('catalog.season', { number: n })}</button>
                     `)}
                     ${episodes.length ? this.detailIconRow('season', [this.detailIconButton('season-watched', CHECK_ICON,
@@ -740,6 +755,7 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
       </div>
     `);
     syncTabBarOverArt();
+    this.fitSeasons();
     const measuredSizes = Array.from(
       this.layer('detail').querySelectorAll<HTMLElement>('.series-episode-cell'),
     ).map(cell => ({
@@ -772,6 +788,33 @@ export class Series extends CatalogView<SeriesCategory, SeriesItem> {
     this.refreshIconRows();
     if (restoreFocus) this.settleDetailFocus();
     this.syncTranslation();
+  }
+
+  // The seasons share one column width: as many of the widest as fit a line,
+  // stretched to fill it, so every line's columns line up. Measured again only
+  // when the line, the text size, or the labels change.
+  private fitSeasons(): void {
+    const row = this.layer('detail').querySelector<HTMLElement>('.series-seasons');
+    const buttons = row ? row.querySelectorAll<HTMLElement>('.series-season-btn') : null;
+    const width = row?.clientWidth ?? 0;
+    if (!row || !buttons?.length || !width) return;
+    const key = [width, document.documentElement.dataset.textSize ?? '', buttons.length,
+      buttons[0].textContent, buttons[buttons.length - 1].textContent].join('|');
+    if (key === this.seasonFit.key) return;
+    row.style.removeProperty('--season-width');
+    let widest = 0;
+    for (let i = 0; i < buttons.length; i++) widest = Math.max(widest, buttons[i].getBoundingClientRect().width);
+    const perLine = Math.max(1, Math.floor((width + SEASON_GAP) / (widest + SEASON_GAP)));
+    const column = Math.floor((width - (perLine - 1) * SEASON_GAP) / perLine * 100) / 100;
+    row.style.setProperty('--season-width', `${column}px`);
+    this.seasonFit = { key, width: column, perLine };
+    for (let i = 0; i < buttons.length; i++) buttons[i].classList.toggle('season-line-end', this.seasonLineEnd(i));
+  }
+
+  // Without flex gap, each season's margin stands in for it; the one ending a
+  // line drops it, so the line ends where the modern engine's does.
+  private seasonLineEnd(index: number): boolean {
+    return this.seasonFit.perLine > 0 && (index + 1) % this.seasonFit.perLine === 0;
   }
 
   private selectedEpisodes(): Episode[] {

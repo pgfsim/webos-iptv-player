@@ -34,25 +34,48 @@ jobs:
       - name: Unit tests
         run: npm test
 
+  playwright-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: package-lock.json
+          sparse-checkout-cone-mode: false
+
+      - name: Read @playwright/test version from the lockfile
+        id: read
+        run: |
+          version=$(node -p "require('./package-lock.json').packages['node_modules/@playwright/test']?.version ?? ''")
+          if [ -z "$version" ]; then
+            echo "::error::@playwright/test not found in package-lock.json"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   e2e:
     name: e2e (${{ matrix.shard }})
+    needs: playwright-version
     runs-on: ubuntu-latest
     # Chromium's system libraries come preinstalled, so no job waits on apt
-    # mirrors. Keep the tag in step with @playwright/test in the lockfile.
+    # mirrors. The tag follows @playwright/test in the lockfile.
     container:
-      image: mcr.microsoft.com/playwright:v1.64.1-resolute
+      image: mcr.microsoft.com/playwright:v${{ needs.playwright-version.outputs.version }}-resolute
       options: --ipc=host
     strategy:
       fail-fast: false
-      # The @sweep navigation sweeps take about a third of the E2E time, and
-      # Playwright shards by test count, so they get shards of their own.
+      # The @sweep navigation sweeps are heavy and Playwright shards by test
+      # count, so they get four shards of their own.
       matrix:
         include:
           - { shard: main-1, args: '--grep-invert @sweep --shard=1/3' }
           - { shard: main-2, args: '--grep-invert @sweep --shard=2/3' }
           - { shard: main-3, args: '--grep-invert @sweep --shard=3/3' }
-          - { shard: sweep-1, args: '--grep @sweep --shard=1/2' }
-          - { shard: sweep-2, args: '--grep @sweep --shard=2/2' }
+          - { shard: sweep-1, args: '--grep @sweep --shard=1/4' }
+          - { shard: sweep-2, args: '--grep @sweep --shard=2/4' }
+          - { shard: sweep-3, args: '--grep @sweep --shard=3/4' }
+          - { shard: sweep-4, args: '--grep @sweep --shard=4/4' }
     steps:
       - uses: actions/checkout@v7
 

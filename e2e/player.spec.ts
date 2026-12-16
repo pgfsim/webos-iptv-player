@@ -63,7 +63,7 @@ test('remote arrow keys move focus and Enter starts playback', async ({ page }) 
   await expect(page.locator('#view-player')).toBeVisible();
 });
 
-test('live playback retries the current channel before switching', async ({ page }) => {
+test('live playback retries the current channel, then stays on it until OK', async ({ page }) => {
   await neuterVideo(page);
   await routePlaylist(page);
   await seedPlaylist(page);
@@ -89,8 +89,13 @@ test('live playback retries the current channel before switching', async ({ page
   await expect(video).not.toHaveAttribute('data-original-stream', 'true');
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem('iptv_last_channel')!).index)).toBe(0);
   await video.dispatchEvent('error');
-  await expect.poll(() =>
-    page.evaluate(() => JSON.parse(localStorage.getItem('iptv_last_channel')!).index)).toBe(1);
+  await expect(page.locator('#player-osd .osd-message')).toHaveText('Playback error');
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('iptv_last_channel')!).index)).toBe(0);
+
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#player-osd .osd-message')).toHaveCount(0);
+  await expect(page.locator('.osd-channel-name')).toHaveText('Channel One');
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('iptv_last_channel')!).index)).toBe(0);
 });
 
 test('player sidebar focuses the playing channel; search still filters', async ({ page }) => {
@@ -120,6 +125,41 @@ test('player sidebar focuses the playing channel; search still filters', async (
   await expect(search).toBeFocused();
   await search.fill('alpha');
   await expect(sidebar.locator('.sidebar-ch-item')).toHaveCount(2);
+});
+
+test('sidebar shares one channel ring and nudges toward groups three times per opening', async ({ page }) => {
+  await gotoGroupedPlayer(page);
+  await page.keyboard.press('ArrowLeft');
+  const sidebar = page.locator('#player-sidebar');
+  const band = sidebar.locator('.sidebar-focus-band');
+  const row = sidebar.locator('.sidebar-ch-item.focused');
+  const arrow = sidebar.locator('.sidebar-picker-arrow svg');
+  await expect(row).toHaveClass(/playing/);
+  await expect(band).toHaveCSS('opacity', '1');
+  await expect(arrow).toHaveCSS('animation-name', 'group-picker-nudge');
+  await expect(arrow).toHaveCSS('animation-iteration-count', '3');
+  const playingFill = await band.evaluate(el => getComputedStyle(el).backgroundColor);
+  await page.keyboard.press('ArrowDown');
+  await expect(row).not.toHaveClass(/playing/);
+  expect(await band.evaluate(el => getComputedStyle(el).backgroundColor)).toBe(playingFill);
+  await expect(row).toHaveCSS('box-shadow', 'none');
+  await expect(row).toHaveCSS('transition-duration', '0s');
+  await expect(band).toHaveCSS('transition-property', 'transform, opacity');
+  await expect.poll(async () => sidebar.evaluate(el => {
+    const b = el.querySelector('.sidebar-focus-band')!.getBoundingClientRect();
+    const r = el.querySelector('.sidebar-ch-item.focused')!.getBoundingClientRect();
+    return b.top === r.top && b.left === r.left && b.width === r.width && b.height === r.height;
+  })).toBe(true);
+  await page.keyboard.press('ArrowLeft');
+  await expect(sidebar.locator('.sidebar-group-item.focused')).toHaveCount(1);
+  await expect(band).toHaveCSS('opacity', '0');
+  await expect(arrow).toHaveCSS('animation-name', 'none');
+  await page.keyboard.press('ArrowRight');
+  await expect(sidebar).toHaveClass(/channels-only/);
+  await expect(arrow).toHaveCSS('animation-name', 'none');
+  await pressRemoteBack(page);
+  await page.keyboard.press('ArrowLeft');
+  await expect(arrow).toHaveCSS('animation-name', 'group-picker-nudge');
 });
 
 test('large sidebar decodes visible logos before revealing one per frame', async ({ page }) => {
@@ -648,9 +688,40 @@ test('the player menu reopens with one ring, on its first row', async ({ page })
 
   await page.keyboard.press('ArrowRight');
   await expect(menu).toHaveClass(/visible/);
-  await expect(page.locator('[data-ring-owner]')).toHaveAttribute('data-focus-scope', 'player.menu');
+  await expect(page.locator('[data-ring-owner]')).toHaveAttribute('data-focus-scope', 'player.menu:main');
   await expect(rows.nth(0)).toHaveClass(/focused/);
   await expect(page.locator('.focused')).toHaveCount(1);
+});
+
+test('the player menu band frames the focused choice across modes and snaps in essential mode', async ({ page }) => {
+  await gotoLivePlayer(page);
+  const menu = page.locator('#player-menu');
+  const band = menu.locator('.menu-focus-band');
+  async function expectAligned(): Promise<void> {
+    await expect(band).toHaveCSS('opacity', '1');
+    await expect.poll(() => menu.evaluate(el => {
+      const b = el.querySelector('.menu-focus-band')!.getBoundingClientRect();
+      const r = el.querySelector('.menu-item.focused')!.getBoundingClientRect();
+      return Math.max(Math.abs(b.left - r.left), Math.abs(b.top - r.top),
+        Math.abs(b.width - r.width), Math.abs(b.height - r.height));
+    })).toBeLessThanOrEqual(1);
+    await expect(menu.locator('.focused')).toHaveCSS('box-shadow', 'none');
+  }
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowDown');
+  await expectAligned();
+  await expect(band).toHaveCSS('pointer-events', 'none');
+  await expect(band).toHaveCSS('transition-property', 'transform, opacity');
+  await menu.locator('[data-menu-action="__aspect_open__"]').click();
+  await expect(menu.locator('[data-aspect-ratio="auto"]')).toHaveClass(/focused/);
+  await page.evaluate(() => { document.documentElement.dataset.animation = 'essential'; });
+  await page.keyboard.press('ArrowDown');
+  await expectAligned();
+  await expect(band).toHaveCSS('transition-duration', '0s');
+  await pressRemoteBack(page);
+  await expectAligned();
+  await pressRemoteBack(page);
+  await expect(band).toHaveCSS('opacity', '0');
 });
 
 test('the player menu ring follows the pointer and the D-pad, and returns to the row it rests on', async ({ page }) => {
@@ -665,8 +736,11 @@ test('the player menu ring follows the pointer and the D-pad, and returns to the
 
   await moveOnto(page, rows.nth(1));
   await expect(rows.nth(1)).toHaveClass(/focused/);
+  const band = menu.locator('.menu-focus-band');
+  const hoverFill = await band.evaluate(el => getComputedStyle(el).backgroundColor);
   await page.keyboard.press('ArrowDown');
   await expect(rows.nth(2)).toHaveClass(/focused/);
+  expect(await band.evaluate(el => getComputedStyle(el).backgroundColor)).toBe(hoverFill);
   await expect(page.locator('.focused')).toHaveCount(1);
   // A small move that stays on the same row takes the ring back to it.
   await moveOnto(page, rows.nth(1), 2);
@@ -776,11 +850,13 @@ test('the channel panel keeps one ring while its search box has the caret', asyn
   // FocusRing marks the hover before the panel handles it.
   await expect(hovered).toHaveAttribute('data-ring-hover', '');
   await expect(sidebar.locator('.sidebar-ch-item.focused')).toHaveCount(0);
+  await expect(sidebar.locator('.sidebar-focus-band')).toHaveCSS('opacity', '0');
   await expect(page.locator('.focused')).toHaveCount(0);
   // Down leaves the box for the first channel, not the hovered row.
   await page.keyboard.press('ArrowDown');
   await expect(search).not.toBeFocused();
   await expect(sidebar.locator('.sidebar-ch-item').first()).toHaveClass(/focused/);
+  await expect(sidebar.locator('.sidebar-focus-band')).toHaveCSS('opacity', '1');
   await expect(page.locator('.focused')).toHaveCount(1);
 });
 
@@ -970,6 +1046,7 @@ test('a long player-menu list scrolls with the Magic-Remote wheel, not the chann
   await routeLiveManifest(page);
   await neuterVideo(page);
   await seedPlaylist(page);
+  await startClock(page);
   await page.goto('/');
   await liveLoaded(page);
 
@@ -980,12 +1057,14 @@ test('a long player-menu list scrolls with the Magic-Remote wheel, not the chann
   await page.keyboard.press('ArrowRight');
   const menu = page.locator('#player-menu');
   await expect(menu).toBeVisible();
+  // The menu hides on its own timer until the pointer rests on it.
+  await holdClock(page);
 
   // Stub a long list (clone the first row 30×) so the container overflows.
   const list = menu.locator('.menu-items');
   await list.evaluate((el) => {
     const row = el.querySelector('.menu-item');
-    for (let i = 0; i < 30 && row; i++) el.appendChild(row.cloneNode(true));
+    for (let i = 0; i < 30 && row; i++) el.insertBefore(row.cloneNode(true), el.lastElementChild);
   });
 
   // It's a scroll container that now overflows.
@@ -1048,7 +1127,7 @@ test.describe('DVR', () => {
       Object.defineProperty(v, 'currentTime', { configurable: true, get: () => ct, set: (t: number) => { ct = t; } });
       Object.defineProperty(v, 'seekable', {
         configurable: true,
-        get: () => ({ length: 1, start: () => 0, end: () => 60 }),
+        get: () => ({ length: 1, start: () => 0, end: () => 600 }),
       });
       Object.defineProperty(v, 'paused', { configurable: true, get: () => paused });
       (v as unknown as { play: () => Promise<void> }).play = () => { paused = false; return Promise.resolve(); };
@@ -1111,7 +1190,92 @@ test.describe('DVR', () => {
 
     const state = await okAndReadVideo(page, '[data-golive]');
 
-    expect(state.currentTime).toBe(57);
+    expect(state.currentTime).toBe(597);
+  });
+
+  test('lays a timeshift on the guide program, its clock and offset spaced apart', async ({ page }) => {
+    // NOW is 12:00; an 11:00-13:00 program with a 30-minute window, 20 minutes behind.
+    const m3u = '#EXTM3U\n#EXTINF:-1 tvg-id="ch1",Channel 1\nhttp://host/ch1/index.m3u8\n';
+    const epg = '<?xml version="1.0" encoding="UTF-8"?><tv><channel id="ch1"><display-name>Channel 1</display-name></channel>'
+      + '<programme channel="ch1" start="20240309110000 +0000" stop="20240309130000 +0000"><title>Programme 1</title></programme></tv>';
+    await routePlaylist(page, m3u);
+    await routeLiveManifest(page);
+    await page.route('**/epg.xml', r => r.fulfill({ status: 200, contentType: 'application/xml', body: epg }));
+    await pinClock(page);
+    await seedPlaylist(page);
+    await page.addInitScript(() => {
+      localStorage.setItem('iptv_manual_epg_sources', JSON.stringify([{ url: 'http://host/epg.xml', playlistIds: [] }]));
+      localStorage.setItem('iptv_tz_mode', JSON.stringify('device'));
+    });
+    await page.goto('/');
+    await liveLoaded(page);
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#view-player')).toBeVisible();
+    await page.evaluate(() => {
+      const v = document.getElementById('video-player') as HTMLVideoElement;
+      let ct = 7200 - 1200;
+      Object.defineProperty(v, 'duration', { configurable: true, get: () => Infinity });
+      Object.defineProperty(v, 'currentTime', { configurable: true, get: () => ct, set: (t: number) => { ct = t; } });
+      Object.defineProperty(v, 'paused', { configurable: true, get: () => false });
+      Object.defineProperty(v, 'seekable', { configurable: true, get: () => ({ length: 1, start: () => 5400, end: () => 7200 }) });
+      document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 405, bubbles: true }));
+    });
+    const osd = page.locator('#player-osd');
+    await expect(osd.locator('.osd-dvr-behind')).toHaveText('11:40');
+    await expect(osd.locator('.osd-dvr-offset')).toHaveText('-20:00');
+    await expect(osd.locator('.osd-time-end')).toHaveText('13:00');
+    const bar = await osd.locator('.osd-progress-bar').evaluate(el => [
+      parseFloat((el as HTMLElement).style.marginLeft), parseFloat((el as HTMLElement).style.width)]);
+    expect(bar[0]).toBeCloseTo(25, 0); // from 11:30
+    expect(bar[1]).toBeCloseTo(100 / 12, 0); // to 11:40
+    const box = (sel: string) => osd.locator(sel).boundingBox().then(b => b!);
+    const [clock, offset, track] = await Promise.all(['.osd-dvr-behind', '.osd-dvr-offset', '.osd-progress'].map(box));
+    expect(offset.x).toBeGreaterThanOrEqual(clock.x + clock.width + 8);
+    expect(track.x).toBeGreaterThanOrEqual(offset.x + offset.width + 8);
+  });
+
+  test('keeps the live bar in place when a DVR window fills in after tune-in', async ({ page }) => {
+    const m3u = '#EXTM3U\n#EXTINF:-1 tvg-id="ch1",Channel 1\nhttp://host/ch1/index.m3u8\n';
+    const epg = '<?xml version="1.0" encoding="UTF-8"?><tv><channel id="ch1"><display-name>Channel 1</display-name></channel>'
+      + '<programme channel="ch1" start="20240309110000 +0000" stop="20240309130000 +0000"><title>Programme 1</title></programme></tv>';
+    await routePlaylist(page, m3u);
+    await routeLiveManifest(page);
+    await page.route('**/epg.xml', r => r.fulfill({ status: 200, contentType: 'application/xml', body: epg }));
+    await pinClock(page);
+    await seedPlaylist(page);
+    await page.addInitScript(() => {
+      localStorage.setItem('iptv_manual_epg_sources', JSON.stringify([{ url: 'http://host/epg.xml', playlistIds: [] }]));
+    });
+    await page.goto('/');
+    await liveLoaded(page);
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#view-player')).toBeVisible();
+    // The window: none at tune-in, then two hours, at the live edge.
+    const layout = async (win: number) => {
+      await page.evaluate((w) => {
+        const v = document.getElementById('video-player') as HTMLVideoElement;
+        Object.defineProperty(v, 'duration', { configurable: true, get: () => Infinity });
+        Object.defineProperty(v, 'currentTime', { configurable: true, get: () => 7200, set: () => {} });
+        Object.defineProperty(v, 'paused', { configurable: true, get: () => false });
+        Object.defineProperty(v, 'seekable', { configurable: true,
+          get: () => w ? { length: 1, start: () => 7200 - w, end: () => 7200 } : { length: 0 } });
+        document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 405, bubbles: true }));
+      }, win);
+      await expect(page.locator('#player-osd .osd-progress-row')).toBeVisible();
+      return page.evaluate(() => {
+        const box = (sel: string) => document.querySelector(`#player-osd ${sel}`)!.getBoundingClientRect();
+        const bar = box('.osd-progress');
+        return { left: bar.left, width: bar.width, row: box('.osd-progress-row').height, osd: box('').height };
+      });
+    };
+    const before = await layout(0);
+    await expect(page.locator('#player-osd .osd-dvr-row')).toHaveCount(0);
+    const after = await layout(7200);
+    await expect(page.locator('#player-osd .osd-dvr-row')).toHaveCount(1);
+    expect(after.left).toBeCloseTo(before.left, 0);
+    expect(after.width).toBeCloseTo(before.width, 0);
+    expect(after.row).toBeCloseTo(before.row, 0);
+    expect(after.osd).toBeCloseTo(before.osd, 0);
   });
 
   test('Back leaves a playing DVR stream even with the OSD up', async ({ page }) => {
@@ -1455,7 +1619,7 @@ test('the info OSD puts its translate hint at the end of the title row, which tr
   await page.route('http://ai.test/v1/chat/completions', route => route.request().method() === 'OPTIONS'
     ? route.fallback()
     : route.fulfill({ status: 200, headers: { 'access-control-allow-origin': '*' }, contentType: 'application/json',
-      body: JSON.stringify({ choices: [{ message: { content: '[T1] Programm 1\n[D1] Folge 1.' } }] }) }));
+      body: JSON.stringify({ choices: [{ message: { content: '[T1] Programm 1\n[D1] Folge 1.\n[T2] Programm 2' } }] }) }));
   await pinClock(page, new Date('2024-03-09T12:10:00Z'));
   await page.addInitScript(() => {
     localStorage.setItem('iptv_playlists', JSON.stringify([{ id: 'p1', name: 'P', url: 'http://host/playlist.m3u' }]));
@@ -1488,10 +1652,9 @@ test('the info OSD puts its translate hint at the end of the title row, which tr
   const expected = { hintAtEnd: true, hintOnRow: true, titleBeforeHint: true, titleTruncated: true, rowFits: true };
   expect(await layout()).toEqual(expected);
 
-  // Only the program airing now is translated: the Next line keeps its title.
   await page.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 404, bubbles: true })));
   await expect(row.locator('.osd-programme-title-text')).toHaveText('Programm 1');
   await expect(hint).toHaveText('Original anzeigen');
-  await expect(page.locator('#player-osd .osd-next-title')).toContainText('Program 2');
+  await expect(page.locator('#player-osd .osd-next-title')).toContainText('Programm 2');
   expect({ ...await layout(), titleTruncated: true }).toEqual(expected);
 });

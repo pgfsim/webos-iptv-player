@@ -4,7 +4,7 @@ import { gzipSync, strToU8 } from 'fflate';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { LegacyAbortController } from '../test/legacy-fetch';
 import { faultFetch } from '../test/fault-fetch';
-import { fetchAndParseXMLTVInWorker } from './xmltv-loader';
+import { cancelXMLTVLoad, fetchAndParseXMLTVInWorker } from './xmltv-loader';
 import { writeHeldValue } from '../workers/held-values';
 import {
   isPackedEpg,
@@ -73,6 +73,31 @@ describe('fetchAndParseXMLTV', () => {
     expect(guide.programmes.ch1[0].title).toBe('Bravo é');
   });
 
+  it('gives the page the programmes nearest now when the guide is over its ceiling', async () => {
+    // Sorted by time: two ended programmes per channel come before the airing ones.
+    const slot = (channel: string, title: string, from: string, to: string) =>
+      `<programme channel="${channel}" start="${from}" stop="${to}"><title>${title}</title></programme>`;
+    const xml = '<tv>'
+      + slot('ch1', 'A1', '20260814170000 +0000', '20260814180000 +0000')
+      + slot('ch2', 'B1', '20260814170000 +0000', '20260814180000 +0000')
+      + slot('ch1', 'A2', '20260814180000 +0000', '20260814190000 +0000')
+      + slot('ch2', 'B2', '20260814180000 +0000', '20260814190000 +0000')
+      + slot('ch1', 'A3', start, stop)
+      + slot('ch2', 'B3', start, stop)
+      + '</tv>';
+    vi.stubGlobal('fetch', vi.fn(async () => responseInChunks(strToU8(xml), 64)));
+
+    const { result, guide } = await load({
+      url: 'http://host/a',
+      timeout: 1000,
+      options: { nowMs: new Date('2026-08-14T19:30:00Z').getTime(), maxProgrammes: 4, pastWeight: 2 },
+    });
+
+    expect(guide.programmes.ch1.map(entry => entry.title)).toEqual(['A2', 'A3']);
+    expect(guide.programmes.ch2.map(entry => entry.title)).toEqual(['B2', 'B3']);
+    expect(result.stats.droppedBudget).toBe(2);
+  });
+
   it('carries program catch-up ids to the page', async () => {
     const xml = `<tv><programme channel="ch1" start="${start}" stop="${stop}" catchup-id="p1">`
       + '<title>Bravo</title></programme></tv>';
@@ -85,6 +110,28 @@ describe('fetchAndParseXMLTV', () => {
     });
 
     expect(guide.programmes.ch1[0].catchupId).toBe('p1');
+  });
+
+  it.each([false, true])('streams short byte reads across XMLTV headers (gzip: %s)', async compressed => {
+    const xml = `<tv><programme channel="ch1" start="${start}" stop="${stop}"><title>Alpha</title></programme></tv>`;
+    const bytes = compressed ? gzipSync(strToU8(xml)) : strToU8(xml);
+    let offset = 0;
+    const body = new ReadableStream({
+      type: 'bytes',
+      pull(controller) {
+        controller.enqueue(bytes.slice(offset, offset + 1));
+        offset++;
+        if (offset === bytes.length) controller.close();
+      },
+    });
+    const reader = vi.spyOn(body, 'getReader');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body)));
+    const { result, guide } = await load({
+      url: 'http://host/a', timeout: 1000, options: { nowMs: Date.UTC(2026, 7, 14, 19, 30) },
+    });
+    expect(guide.programmes.ch1[0].title).toBe('Alpha');
+    expect(result.metrics.chunks).toBeGreaterThan(1);
+    expect(reader.mock.calls).toEqual(compressed ? [[{ mode: 'byob' }], []] : [[{ mode: 'byob' }]]);
   });
 
   it('incrementally decompresses a gzip response', async () => {
@@ -338,6 +385,16 @@ describe('fetchAndParseXMLTV', () => {
     const assertion = expect(loading).rejects.toMatchObject({ details: { stage: 'fetch', reason: 'timeout' } });
     await vi.advanceTimersByTimeAsync(1000);
     await assertion;
+  });
+
+  it('reports a cancelled guide as cancelled, not timed out', async () => {
+    vi.stubGlobal('fetch', faultFetch(() => ({ hang: true })));
+
+    const loading = fetchAndParseXMLTVInWorker(
+      { url: 'http://host/a', timeout: 1000, options: {}, token: 't1' }, () => undefined);
+    cancelXMLTVLoad('t1');
+
+    await expect(loading).rejects.toMatchObject({ details: { stage: 'fetch', reason: 'cancelled' } });
   });
 
   it('fails a guide whose connection is cut partway through', async () => {

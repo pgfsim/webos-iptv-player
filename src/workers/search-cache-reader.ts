@@ -1,5 +1,9 @@
-import { CATALOG_STORE, DB_NAME, DB_VERSION, PLAYLIST_STORE } from '../services/idb-schema';
-import { isPackedCatalog, unpackCatalog } from '../services/catalog-cache-codec';
+import {
+  CACHE_FORMAT, CACHE_META_STORE, CATALOG_STORE, DB_NAME, DB_VERSION, EPG_STORE, PLAYLIST_STORE, SEARCH_INDEX_STORE,
+  cacheEntryMetaId, indexBelongsTo,
+} from '../services/idb-schema';
+import { isPackedEpgRecord } from '../services/epg-cache-codec';
+import { catalogChunkRange, joinCatalogRecord, putCatalogRecord, wholeCatalogKey } from '../services/catalog-chunks';
 import {
   joinPlaylistRecord,
   playlistChunkInfo,
@@ -34,8 +38,52 @@ export interface SearchCacheReader {
 export interface CacheWrite {
   store: string;
   value?: CachedRecord;
+  replaceIndexPrefix?: string;
   /** Deletes the keys in [lower, upper] before the puts after it. */
   deleteRange?: [string, string];
+}
+
+// The source and its counters are already queued. Read the post-write
+// total and replace only the index generation belonging to this source.
+function replaceIndex(tx: IDBTransaction, ranges: typeof IDBKeyRange, prefix: string, index: CachedRecord): IDBRequest {
+  const store = tx.objectStore(SEARCH_INDEX_STORE);
+  const meta = tx.objectStore(CACHE_META_STORE);
+  const start = cacheEntryMetaId(SEARCH_INDEX_STORE, '');
+  const old = meta.getAll(ranges.bound(start, `${start}\uffff`));
+  const keys = store.getAllKeys(ranges.bound(prefix, `${prefix}\uffff`));
+  const search = meta.get('search');
+  const total = meta.get('total');
+  total.onsuccess = () => {
+    try {
+      let bytes = Number(index.byteSize);
+      let entries = 1;
+      for (const key of keys.result) {
+        if (key !== index.key && indexBelongsTo(key, prefix)) store.delete(key);
+      }
+      for (const entry of old.result) {
+        if (!indexBelongsTo(entry.key, prefix)) {
+          if (typeof entry.expiresAt !== 'number' || entry.expiresAt > Number(index.updatedAt)) continue;
+          store.delete(entry.key);
+        }
+        bytes -= entry.byteSize;
+        entries--;
+        if (entry.key !== index.key) meta.delete(entry.category);
+      }
+      for (const [category, counter] of [['search', search.result], ['total', total.result]] as const) {
+        meta.put({
+          category, bytes: (counter?.bytes ?? 0) + bytes,
+          entries: (counter?.entries ?? 0) + entries, updatedAt: index.updatedAt,
+        });
+      }
+      meta.put({
+        category: cacheEntryMetaId(SEARCH_INDEX_STORE, index.key), store: SEARCH_INDEX_STORE, key: index.key,
+        cacheCategory: 'search', byteSize: index.byteSize, expiresAt: index.expiresAt, lastAccessedAt: index.lastAccessedAt,
+      });
+    } catch {
+      tx.abort();
+    }
+  };
+  return store.put(index);
 }
 
 // Failures that will not clear up while this worker lives.
@@ -63,33 +111,47 @@ export class IdbSearchCacheReader implements SearchCacheReader {
       if (chunked) {
         const [lower, upper] = playlistChunkRange(record.key);
         chunks = store.getAll(this.keyRange!.bound(lower, upper));
+      } else if (record.store === CATALOG_STORE && wholeCatalogKey(record.key) && this.keyRange) {
+        chunks = store.getAll(catalogChunkRange(record.key, this.keyRange));
       }
       return head;
     }, (result) => {
-      if (!result || typeof result !== 'object') return null;
-      const head = result as CachedRecord;
-      // Fork: catalogs are stored by column; readers get the item list.
-      if (record.store === CATALOG_STORE && isPackedCatalog(head.data)) {
-        return { ...head, data: unpackCatalog(head.data) };
-      }
-      if (!chunked || !playlistChunkInfo(head.data)) return head;
       const parts = chunks as IDBRequest | null;
+      const head = result && typeof result === 'object' ? result as CachedRecord : undefined;
+      if (record.store === CATALOG_STORE && wholeCatalogKey(record.key)) {
+        return joinCatalogRecord(record.key, head, parts && !parts.error ? parts.result as unknown[] : []);
+      }
+      if (!head) return null;
+      if (record.store === EPG_STORE && !isPackedEpgRecord(head)) return null;
+      if ((record.store === CATALOG_STORE || (record.store === CACHE_META_STORE
+        && record.key.startsWith(cacheEntryMetaId(CATALOG_STORE, '')))) && head.format !== CACHE_FORMAT.catalog) return null;
+      if (!chunked || !playlistChunkInfo(head.data)) return head;
       return parts && !parts.error ? joinPlaylistRecord(head, parts.result as unknown[]) : null;
     });
   }
 
   count(record: SearchCacheKey, timeoutMs: number): Promise<number> {
-    return this.run([record.store], 'readonly', timeoutMs, tx => tx.objectStore(record.store).count(record.key), (result) => {
+    let split: IDBRequest<number> | undefined;
+    return this.run([record.store], 'readonly', timeoutMs, (tx) => {
+      const store = tx.objectStore(record.store);
+      if (record.store === CATALOG_STORE && wholeCatalogKey(record.key)) split = store.count([record.key, -1]);
+      return store.count(record.key);
+    }, (result) => {
+      if (split?.result) return 1;
       return typeof result === 'number' ? result : 0;
     });
   }
 
   write(store: string, value: CachedRecord, timeoutMs: number): Promise<void> {
-    return this.run([store], 'readwrite', timeoutMs, tx => tx.objectStore(store).put(value), () => undefined);
+    return this.writeAll([{ store, value }], timeoutMs);
   }
 
   /** Puts every value in one transaction, so all of them land or none does. */
   writeAll(writes: CacheWrite[], timeoutMs: number): Promise<void> {
+    if (!this.keyRange && writes.some(write => write.replaceIndexPrefix
+      || (write.store === CATALOG_STORE && wholeCatalogKey(write.value?.key)))) {
+      return Promise.reject(new SearchCacheError('range_unavailable'));
+    }
     const stores = writes.map(write => write.store).filter((store, i, all) => all.indexOf(store) === i);
     return this.run(stores, 'readwrite', timeoutMs, (tx) => {
       let last: IDBRequest | null = null;
@@ -99,7 +161,15 @@ export class IdbSearchCacheReader implements SearchCacheReader {
           if (!this.keyRange) throw new Error('IDBKeyRange is unavailable');
           last = store.delete(this.keyRange.bound(write.deleteRange[0], write.deleteRange[1]));
         }
-        if (write.value) last = store.put(write.value);
+        if (write.value) {
+          if (write.replaceIndexPrefix && this.keyRange) {
+            last = replaceIndex(tx, this.keyRange, write.replaceIndexPrefix, write.value);
+            continue;
+          }
+          last = write.store === CATALOG_STORE && this.keyRange
+            ? putCatalogRecord(store, write.value, this.keyRange)
+            : store.put(write.value);
+        }
       }
       return last as IDBRequest;
     }, () => undefined);
@@ -152,6 +222,7 @@ export class IdbSearchCacheReader implements SearchCacheReader {
           request = issue(tx);
         } catch (error) {
           if (!tx) this.forget(db);
+          else if (mode === 'readwrite') tx.abort();
           fail(isQuotaError(error) ? 'quota_exceeded' : 'transaction_failed');
           return;
         }

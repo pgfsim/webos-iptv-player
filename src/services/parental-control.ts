@@ -22,6 +22,7 @@ import type {
 } from '../types';
 import { CONFIG } from '../config';
 import type { CatalogConcealment } from '../utils/catalog-concealment';
+import { LIVE_GROUP_SEPARATOR } from '../utils/live-protection';
 import { StorageService } from './storage-service';
 import { createParentalPin, verifyParentalPin } from './parental-pin';
 import { channelKey } from '../utils/channel';
@@ -70,6 +71,14 @@ function withSuggestionFields(config: ParentalControlConfig): ParentalControlCon
 
 function part(value: string): string {
   return encodeURIComponent(value);
+}
+
+/** Live channel rules: channels by key, groups as playlist id and group key. */
+export interface LiveProtectionRules {
+  allowedKeys: string[];
+  protectedKeys: string[];
+  lockedGroups: string[];
+  approvedPlaylists: string[];
 }
 
 export type ParentalSourceKind = 'live' | 'vod' | 'series';
@@ -236,6 +245,8 @@ function validThrottle(value: ParentalPinThrottle | null): ParentalPinThrottle {
     : emptyThrottle();
 }
 
+type LockListener = (concealmentChanged: boolean, uploadChanged: boolean) => void;
+
 class ParentalControlServiceImpl {
   private config = emptyConfig();
   private challengeHandler: ChallengeHandler | null = null;
@@ -245,7 +256,7 @@ class ParentalControlServiceImpl {
   private throttle: ParentalPinThrottle = emptyThrottle();
   private revealAll = false;
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
-  private listeners = new Set<(concealmentChanged: boolean) => void>();
+  private listeners = new Set<LockListener>();
   private concealKey = '';
   private badgeKey = '';
   private ruleTables: [object, object] | null = null;
@@ -326,9 +337,8 @@ class ParentalControlServiceImpl {
     log.info('Parental state', 'event=parental.state', `trigger=${trigger}`, ...this.diagnostics());
   }
 
-  // Fires when lock badges or concealment may have changed. The flag is true
-  // only when what is hidden changed, so callers can skip rebuilding lists.
-  subscribe(listener: (concealmentChanged: boolean) => void): () => void {
+  // An upload can relock a source before its new channels arrive.
+  subscribe(listener: LockListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
@@ -399,7 +409,41 @@ class ParentalControlServiceImpl {
   // isConcealed for every item of one catalog, as rules the worker can apply;
   // null when nothing is concealed.
   catalogConcealment(kind: 'vod' | 'series', accountId: string): CatalogConcealment | null {
-    if (!this.concealing) return null;
+    return this.concealing ? this.catalogRules(kind, accountId) : null;
+  }
+
+  // protects() for every item of one catalog, whatever the session or
+  // conceal mode; null when parental controls are off.
+  catalogProtection(kind: 'vod' | 'series', accountId: string): CatalogConcealment | null {
+    return this.enabled ? this.catalogRules(kind, accountId) : null;
+  }
+
+  // protects() for every live channel, by channel key and group; null when
+  // parental controls are off.
+  liveProtection(): LiveProtectionRules | null {
+    if (!this.enabled) return null;
+    const channelPrefix = 'live-channel|';
+    const allowedKeys: string[] = [];
+    const protectedKeys: string[] = [];
+    for (const key of Object.keys(this.config.itemRules)) {
+      if (!key.startsWith(channelPrefix)) continue;
+      const channel = decodeURIComponent(key.slice(channelPrefix.length));
+      if (this.config.itemRules[key] === 'allow') allowedKeys.push(channel);
+      else if (this.config.itemRules[key] === 'protect') protectedKeys.push(channel);
+    }
+    const lockedGroups: string[] = [];
+    for (const key of Object.keys(this.config.groupRules)) {
+      const parts = key.split('|');
+      if (parts[0] !== 'live-group' || parts.length !== 3 || this.config.groupRules[key] !== 'protect') continue;
+      lockedGroups.push(`${decodeURIComponent(parts[1])}${LIVE_GROUP_SEPARATOR}${decodeURIComponent(parts[2])}`);
+    }
+    const approvedPlaylists = this.config.approvedSources
+      .filter(key => key.startsWith('live|'))
+      .map(key => decodeURIComponent(key.slice('live|'.length)));
+    return { allowedKeys, protectedKeys, lockedGroups, approvedPlaylists };
+  }
+
+  private catalogRules(kind: 'vod' | 'series', accountId: string): CatalogConcealment {
     const category = kind === 'vod' ? 'vod-category' : 'series-category';
     const categoryPrefix = `${category}|${part(accountId)}|`;
     const itemPrefix = `${kind === 'vod' ? 'vod-item' : 'series-item'}|${part(accountId)}|`;
@@ -461,10 +505,12 @@ class ParentalControlServiceImpl {
     if (!this.enabled) return;
     const changes: string[] = [];
     const revoked = new Set<string>();
+    let uploadChanged = false;
     for (const entry of next) {
       const before = previous.find(item => item.id === entry.id);
       const change = before ? sourceContentChange(before, entry) : null;
       if (!change) continue;
+      if (change === 'revision') uploadChanged = true;
       changes.push(`${part(entry.id)}:${change}`);
       for (const kind of ['live', 'vod', 'series'] as const) revoked.add(sourceKey(kind, entry.id));
     }
@@ -476,7 +522,8 @@ class ParentalControlServiceImpl {
       return;
     }
     this.config = { ...this.config, approvedSources };
-    this.persist('sources-relocked', `changes=${changes.join(',')}`);
+    this.saveConfig('sources-relocked', `changes=${changes.join(',')}`);
+    this.notify(uploadChanged);
   }
 
   // Drops dismissals and AI verdicts of removed sources; a target key's second
@@ -618,6 +665,11 @@ class ParentalControlServiceImpl {
       `intent=${request.intent}`, `target=${parentalTargetKey(request.target)}`,
       `parents=${request.parents.map(parentalTargetKey).join(',') || 'none'}`,
       `conceal=${this.config.concealMode}`, ...extra);
+  }
+
+  // What a shown PIN prompt will run once the PIN is entered, if anything.
+  pendingRequest(): ParentalAccessRequest | null {
+    return this.pending?.request ?? null;
   }
 
   cancelChallenge(): void {
@@ -1029,7 +1081,7 @@ class ParentalControlServiceImpl {
     this.expiryTimer = null;
   }
 
-  private notify(): void {
+  private notify(uploadChanged = false): void {
     const rules = `${JSON.stringify(this.config.groupRules)}|${
       JSON.stringify(this.config.itemRules)}|${this.config.approvedSources.join(',')}`;
     const key = this.concealing ? `${this.config.concealMode}|${rules}` : '';
@@ -1043,10 +1095,15 @@ class ParentalControlServiceImpl {
       `unlocked=${String(this.enabled && this.isUnlocked())}`, `listeners=${this.listeners.size}`);
     this.concealKey = key;
     this.badgeKey = badges;
-    this.listeners.forEach(listener => listener(concealmentChanged));
+    this.listeners.forEach(listener => listener(concealmentChanged, uploadChanged));
   }
 
   private persist(op: string, ...extra: string[]): void {
+    this.saveConfig(op, ...extra);
+    this.notify();
+  }
+
+  private saveConfig(op: string, ...extra: string[]): void {
     StorageService.setParentalControl(this.config);
     log.info('Parental config changed', 'event=parental.config.changed', `op=${op}`, ...extra,
       `enabled=${String(this.enabled)}`, `conceal=${this.config.concealMode}`,
@@ -1054,7 +1111,6 @@ class ParentalControlServiceImpl {
       `groupRules=${Object.keys(this.config.groupRules).length}`,
       `itemRules=${Object.keys(this.config.itemRules).length}`,
       `approved=${this.config.approvedSources.length}`);
-    this.notify();
   }
 }
 

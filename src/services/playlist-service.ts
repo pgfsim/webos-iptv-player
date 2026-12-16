@@ -36,11 +36,14 @@ import {
   type RankedSearchResult,
 } from '../utils/channel-search';
 import { createLogger } from '../utils/logger';
+import { isWebOS26OrLater } from '../utils/platform';
+import { noteConnectionLimit, requestXtreamConnectionLimits } from './connection-limits';
 import { StorageService } from './storage-service';
 import { releaseHeldRecord } from './held-records';
 import { ChannelCustomizationService, groupKeyOf } from './channel-customization';
 import {
   createXtreamClient,
+  type XtreamLiveCatalogResult,
   type XtreamLiveCategory,
   type XtreamLiveStream,
 } from './xtream-client';
@@ -104,15 +107,55 @@ export interface LiveCategoryNotice {
   count: number;
 }
 
-interface PlaylistRefreshOptions {
+interface PlaylistRefreshOptions extends PlaylistLoadOptions {
   preserveOnFailure?: boolean;
+  /** The cached sources merged in place of fetching them. */
+  base?: CachedSources;
+  /** A newer load took over: stop downloading this one. */
+  signal?: AbortSignal;
+}
+
+// What a cache holds of the sources it covers.
+interface CachedSources {
+  channels: Channel[];
+  epgSources: EpgSource[];
+  sourceIds: string[];
+  timestamp: number;
+}
+
+// Only the given sources' share; the list itself when every channel is theirs.
+function channelsOfSources(channels: Channel[], ids: Set<string>): Channel[] {
+  if (!channels.some(channel => channel.playlistIds.some(id => !ids.has(id)))) return channels;
+  return channels
+    .map(channel => ({
+      ...channel,
+      playlistIds: channel.playlistIds.filter(id => ids.has(id)),
+    }))
+    .filter(channel => channel.playlistIds.length > 0);
+}
+
+function epgSourcesOf(sources: EpgSource[], ids: Set<string>): EpgSource[] {
+  if (!sources.some(source => source.playlistIds.some(id => !ids.has(id)))) return sources;
+  return sources
+    .map(source => ({
+      ...source,
+      playlistIds: source.playlistIds.filter(id => ids.has(id)),
+    }))
+    .filter(source => source.playlistIds.length > 0);
+}
+
+export interface PlaylistLoadOptions {
+  /** Background upload sync keeps a failed source's last usable channels. */
+  retainFailedSources?: boolean;
   /** Shows channels as they arrive; called after each batch joins `channels`. */
   onChannels?: () => void;
 }
 
-export interface PlaylistLoadOptions {
-  /** Shows channels as they arrive; called after each batch joins `channels`. */
-  onChannels?: () => void;
+function isErrorDocument(playlist: ParsedPlaylist): boolean {
+  // A header-only M3U also reports no-channels, but is a valid empty list.
+  return !playlist.channels.length && (playlist.format === 'unknown'
+    || playlist.issues.some(issue => issue.code === 'orphan-extinf'
+      || (issue.level === 'error' && issue.code !== 'no-channels')));
 }
 
 function usableDirectSource(value: string): string {
@@ -208,6 +251,7 @@ class PlaylistServiceImpl {
   // source times out, but no longer changes `channels`.
   private loadCount = 0;
   private latestLoadSettled = true;
+  private loadAbort: AbortController | null = null;
   private loadedOnce = false;
   // A progressive load cleared the list and has not put a whole one back.
   private listPartial = false;
@@ -229,12 +273,14 @@ class PlaylistServiceImpl {
   /** New-category notices from the latest load, each returned once. */
   takeLiveCategoryNotices(): LiveCategoryNotice[] {
     const notices = this.currentLiveCategoryNotices();
-    this.liveCategoryNotices = [];
+    this.liveCategoryNotices = this.liveCategoryNotices
+      .filter(notice => !notices.includes(notice));
     return notices;
   }
 
   // A queued notice goes stale once its account is removed, disabled,
-  // re-pointed, no longer hides new categories, or has been reviewed.
+  // re-pointed, no longer hides new categories, or has been reviewed. An
+  // account the avatar has not selected keeps its notice for later.
   private currentLiveCategoryNotices(): LiveCategoryNotice[] {
     if (!this.liveCategoryNotices.length) return [];
     const playlists = StorageService.getPlaylists();
@@ -245,7 +291,9 @@ class PlaylistServiceImpl {
       const snapshot = StorageService.getLiveCategorySnapshot(pl.id);
       return !!snapshot && snapshot.announcedIds.length > 0;
     });
-    return this.liveCategoryNotices;
+    if (!this.liveCategoryNotices.length) return this.liveCategoryNotices;
+    const loaded = new Set(StorageService.getLoadedPlaylists().map(pl => pl.id));
+    return this.liveCategoryNotices.filter(notice => loaded.has(notice.playlistId));
   }
 
   private recordLiveCategories(
@@ -306,6 +354,10 @@ class PlaylistServiceImpl {
    * list view.
    */
   reset(): void {
+    this.loadAbort?.abort();
+    this.loadAbort = null;
+    this.loadCount++;
+    this.latestLoadSettled = true;
     // No playlist is a whole list too: its reminders' channels are gone.
     this.loadedOnce = true;
     this.listPartial = false;
@@ -341,8 +393,13 @@ class PlaylistServiceImpl {
   ): Promise<Channel[]> {
     const load = ++this.loadCount;
     this.latestLoadSettled = false;
+    // The load this one replaces stops downloading.
+    this.loadAbort?.abort();
+    this.progressive = null;
+    const abort = new AbortController();
+    this.loadAbort = abort;
     try {
-      const channels = await this.loadChannels(onProgress, options);
+      const channels = await this.loadChannels(onProgress, options, abort.signal);
       if (load === this.loadCount) this.loadedOnce = true;
       return channels;
     } finally {
@@ -353,8 +410,11 @@ class PlaylistServiceImpl {
   private async loadChannels(
     onProgress: ((progress: PlaylistLoadProgress) => void) | undefined,
     options: PlaylistLoadOptions,
+    signal: AbortSignal,
   ): Promise<Channel[]> {
-    const enabledSources = StorageService.getPlaylists().filter(isSourceEnabled);
+    const enabledSources = StorageService.getLoadedPlaylists();
+    // Only webOS 26 TS needs an account's connection limit (see PlayerPipeline).
+    if (isWebOS26OrLater()) requestXtreamConnectionLimits(enabledSources);
     const enabledIds = new Set(enabledSources.map(source => source.id));
     if (!enabledIds.size) {
       this.reset();
@@ -364,17 +424,54 @@ class PlaylistServiceImpl {
     // Boot from an expired cache too; App schedules the overdue refresh in the
     // background instead of blocking startup on a full download.
     const load = this.loadCount;
+    const refreshOptions = { ...options, signal };
     const cached = await openCachedPlaylist(null);
+    if (signal.aborted) return this.channels;
+    // Saved while another Xtream account was selected: only the one selected
+    // now is fetched.
+    const missing = cached?.sourceIds
+      ? enabledSources.filter(source => !cached.sourceIds!.includes(source.id))
+      : [];
+    if (cached && missing.length) {
+      const covered = enabledSources.filter(source => cached.sourceIds!.includes(source.id));
+      // A full refresh lists sources in Settings order, so only a trailing
+      // gap can be merged after the cached part.
+      const lastCovered = covered.length ? enabledSources.indexOf(covered[covered.length - 1]) : -1;
+      const mergeable = lastCovered >= 0 && lastCovered < enabledSources.indexOf(missing[0]);
+      log.info('Cached playlist lacks a loaded source', 'event=playlist.cache.partial',
+        `missing=${String(missing.length)}`, `reuse=${String(mergeable)}`);
+      if (!mergeable) return this.refresh(onProgress, refreshOptions);
+      const base = await this.readCachedSources(cached, enabledIds);
+      if (load !== this.loadCount) return this.channels;
+      if (base) return this.refresh(onProgress, { ...refreshOptions, base });
+      log.info('Cached playlist unreadable — refreshing from network');
+      return this.refresh(onProgress, refreshOptions);
+    }
     if (cached) {
-      const fromCache = await this.loadCached(cached, enabledIds, onProgress, options);
+      const fromCache = await this.loadCached(cached, enabledIds, onProgress, options, signal);
       if (fromCache) return fromCache;
       // A newer load took over, perhaps after clearing the cache under this one.
       if (load !== this.loadCount) return this.channels;
       log.info('Cached playlist unreadable — refreshing from network');
-      return this.refresh(onProgress, { onChannels: options.onChannels });
+      return this.refresh(onProgress, refreshOptions);
     }
     log.info('Cache miss — refreshing from network');
-    return this.refresh(onProgress, { onChannels: options.onChannels });
+    return this.refresh(onProgress, refreshOptions);
+  }
+
+  private async readCachedSources(
+    cached: CachedPlaylist,
+    enabledIds: Set<string>,
+  ): Promise<CachedSources | null> {
+    const channels = await cached.readChannels();
+    if (!channels) return null;
+    return {
+      // A copy: the merge adds to it, and the read list is the cache record's.
+      channels: channelsOfSources(channels, enabledIds).slice(),
+      epgSources: epgSourcesOf(cached.epgSources, enabledIds),
+      sourceIds: cached.sourceIds!.filter(id => enabledIds.has(id)),
+      timestamp: cached.timestamp,
+    };
   }
 
   // Shows the cached channels a chunk at a time when asked to. Null when a
@@ -384,23 +481,14 @@ class PlaylistServiceImpl {
     enabledIds: Set<string>,
     onProgress: ((progress: PlaylistLoadProgress) => void) | undefined,
     options: PlaylistLoadOptions,
+    signal: AbortSignal,
   ): Promise<Channel[] | null> {
     // The source signature already rules out a disabled source; the ids
     // guard a hash collision and older records without them.
     const sourcesStillEnabled = !!cached.sourceIds
       && cached.sourceIds.every(id => enabledIds.has(id));
-    const enabledOnly = (chunk: Channel[]): Channel[] => {
-      if (sourcesStillEnabled
-        || !chunk.some(channel => channel.playlistIds.some(id => !enabledIds.has(id)))) {
-        return chunk;
-      }
-      return chunk
-        .map(channel => ({
-          ...channel,
-          playlistIds: channel.playlistIds.filter(id => enabledIds.has(id)),
-        }))
-        .filter(channel => channel.playlistIds.length > 0);
-    };
+    const enabledOnly = (chunk: Channel[]): Channel[] =>
+      sourcesStillEnabled ? chunk : channelsOfSources(chunk, enabledIds);
     // A progressive load still running must not add to the cached list.
     this.progressive = null;
     const progressive = options.onChannels ? this.beginProgressive() : null;
@@ -412,6 +500,7 @@ class PlaylistServiceImpl {
     let all: Channel[] | null;
     try {
       all = await cached.readChannels((chunk) => {
+        if (signal.aborted) return false;
         const part = enabledOnly(chunk);
         if (part !== chunk) filtered = true;
         parts.push(part);
@@ -436,7 +525,7 @@ class PlaylistServiceImpl {
       throw err;
     }
     // reset(), another cache hit, or a newer load took over while this one read.
-    if (progressive && this.progressive !== progressive) return this.channels;
+    if (signal.aborted || (progressive && this.progressive !== progressive)) return this.channels;
     if (!all) {
       if (progressive) this.progressive = null;
       return null;
@@ -447,16 +536,9 @@ class PlaylistServiceImpl {
     const final = filtered ? ([] as Channel[]).concat(...parts) : all;
     const adopted = progressive ? this.endProgressive(progressive, final, true) : false;
     this.allChannels = final;
-    const epgSourcesNeedFiltering = !sourcesStillEnabled && cached.epgSources
-      .some(source => source.playlistIds.some(id => !enabledIds.has(id)));
-    this.epgSources = epgSourcesNeedFiltering
+    this.epgSources = sourcesStillEnabled
       ? cached.epgSources
-          .map(source => ({
-            ...source,
-            playlistIds: source.playlistIds.filter(id => enabledIds.has(id)),
-          }))
-          .filter(source => source.playlistIds.length > 0)
-      : cached.epgSources;
+      : epgSourcesOf(cached.epgSources, enabledIds);
     log.info('Cache hit:', this.allChannels.length, 'channels,', this.epgSources.length, 'epg sources');
     if (!adopted) this.applyCustomization();
     this.buildPlaylistTabs();
@@ -468,6 +550,9 @@ class PlaylistServiceImpl {
     onProgress?: (progress: PlaylistLoadProgress) => void,
     options: PlaylistRefreshOptions = {},
   ): Promise<Channel[]> {
+    if (isWebOS26OrLater()) {
+      requestXtreamConnectionLimits(StorageService.getLoadedPlaylists());
+    }
     // beginProgressive() runs before the first await, so it takes this number.
     const generation = options.onChannels && !options.preserveOnFailure
       ? this.progressiveGeneration + 1
@@ -477,6 +562,8 @@ class PlaylistServiceImpl {
     } catch (err) {
       // Its progressive load ends here, or `loading` would stay true.
       if (this.progressive?.generation === generation) this.progressive = null;
+      // Stopped for a newer load, which owns the channels now.
+      if (options.signal?.aborted) return this.channels;
       throw err;
     }
   }
@@ -487,7 +574,7 @@ class PlaylistServiceImpl {
   ): Promise<Channel[]> {
     const done = log.time('refresh');
     const cacheToken = playlistCacheToken();
-    const playlists = StorageService.getPlaylists().filter(isSourceEnabled);
+    const playlists = StorageService.getLoadedPlaylists();
     if (!playlists.length) {
       log.info('No playlist sources enabled');
       this.reset();
@@ -496,12 +583,20 @@ class PlaylistServiceImpl {
       return [];
     }
 
+    const { base, signal } = options;
+    const sources = base
+      ? playlists.filter(pl => !base.sourceIds.includes(pl.id))
+      : playlists;
     const progressive = options.onChannels && !options.preserveOnFailure
       ? this.beginProgressive()
       : null;
     // The list the load replaces is gone now.
     if (progressive) options.onChannels?.();
-    let allChannels: Channel[] = [];
+    if (progressive && base) {
+      this.appendProgressive(progressive, base.channels);
+      options.onChannels?.();
+    }
+    let allChannels: Channel[] = base ? base.channels : [];
     let byUrl: Map<string, Channel> | null = null;
     const streamIndex = (): Map<string, Channel> => {
       if (!byUrl) {
@@ -510,7 +605,23 @@ class PlaylistServiceImpl {
       }
       return byUrl;
     };
-    const epgSources: EpgSource[] = [];
+    const mergeChannel = (ch: Channel, id: string): boolean => {
+      const identity = channelExactStreamIdentity(ch);
+      const index = streamIndex();
+      const existing = index.get(identity);
+      if (existing) {
+        // One row in All, but still visible in each source's own tab.
+        if (!existing.playlistIds.includes(id)) existing.playlistIds.push(id);
+        return false;
+      }
+      ch.playlistIds = [id];
+      index.set(identity, ch);
+      allChannels.push(ch);
+      return true;
+    };
+    const epgSources: EpgSource[] = base
+      ? base.epgSources.map(source => ({ ...source, playlistIds: source.playlistIds.slice() }))
+      : [];
     let failedPlaylists = 0;
     let loadedSources = 0;
     const failedSourceIds = new Set<string>();
@@ -525,10 +636,10 @@ class PlaylistServiceImpl {
       epgSources.push({ url, playlistIds: [playlistId], kind });
     };
 
-    for (let playlistIndex = 0; playlistIndex < playlists.length; playlistIndex++) {
+    for (let playlistIndex = 0; playlistIndex < sources.length; playlistIndex++) {
       // A newer load took over: the rest of this one would be thrown away.
-      if (progressive && this.progressive !== progressive) break;
-      const pl = playlists[playlistIndex];
+      if ((progressive && this.progressive !== progressive) || signal?.aborted) break;
+      const pl = sources[playlistIndex];
       const load = playlistIndex + 1;
       const source = pl.source === 'xtream' ? 'xtream' : 'm3u';
       const sourceStarted = Date.now();
@@ -564,7 +675,7 @@ class PlaylistServiceImpl {
         let allowedOutputFormats: string[] = [];
         if (pl.xtream.liveOutput === 'auto') {
           allowedOutputFormats =
-            (await client.getAccountInfo())?.allowedOutputFormats ?? [];
+            (await client.getAccountInfo(signal))?.allowedOutputFormats ?? [];
         }
         xtreamOutput = resolveXtreamLiveOutput(pl.xtream.liveOutput, allowedOutputFormats);
         const catalogStarted = Date.now();
@@ -574,7 +685,13 @@ class PlaylistServiceImpl {
           `load=${String(load)}`,
           'endpoint=get_live_streams',
         );
-        const liveCatalog = await client.getLiveStreamsResult();
+        let liveCatalog: XtreamLiveCatalogResult;
+        try {
+          liveCatalog = await client.getLiveStreamsResult(signal);
+        } catch (err) {
+          if (signal?.aborted) break;
+          throw err;
+        }
         xtreamCatalogAvailable = liveCatalog.available;
         xtreamStreams = liveCatalog.streams;
         log[liveCatalog.available ? 'info' : 'warn'](
@@ -597,7 +714,7 @@ class PlaylistServiceImpl {
             `total=${String(xtreamStreams.length)}`,
           );
         } else if (categoryFilter) {
-          const categories = await client.getLiveCategories();
+          const categories = await client.getLiveCategories(signal);
           xtreamGroupFilter = liveCategoryGroupFilter(categoryFilter, categories) ?? undefined;
           log.warn(
             xtreamGroupFilter
@@ -625,6 +742,7 @@ class PlaylistServiceImpl {
       // Channels the worker keeps to write the cache; any change here drops them.
       let workerChannels: Channel[] | null = null;
       let streamed = false;
+      let failureReason = 'request_failed';
       try {
         let parsed: ParsedPlaylist | null = null;
         let workerDuplicates: number | null = null;
@@ -649,7 +767,7 @@ class PlaylistServiceImpl {
               sourceKept = Math.max(sourceKept, progress.channelsKept);
               onProgress?.({
                 sourceNumber: load,
-                sourceCount: playlists.length,
+                sourceCount: sources.length,
                 inputBytes: progress.inputBytes,
                 ...(progress.totalBytes ? { totalBytes: progress.totalBytes } : {}),
                 channelsProcessed: completedProcessed + sourceProcessed,
@@ -658,7 +776,7 @@ class PlaylistServiceImpl {
             },
             xtreamGroupFilter,
             plKey,
-            playlists.length === 1,
+            !base && sources.length === 1,
             xtreamCredentials && xtreamCatalogAvailable
               ? {
                   accountId: plKey,
@@ -669,6 +787,7 @@ class PlaylistServiceImpl {
                 }
               : undefined,
             onChannels,
+            signal,
           );
           parsed = loaded.data;
           workerChannels = parsed.channels;
@@ -676,7 +795,7 @@ class PlaylistServiceImpl {
           workerCatchup = loaded.metrics.catchup;
         } catch (err) {
           playlistError = err;
-          if (!xtreamCredentials) throw err;
+          if (!xtreamCredentials || signal?.aborted) throw err;
           log.warn(
             'Xtream playlist failed; trying the Player API live catalog',
             'event=xtream.live_fallback.used',
@@ -696,10 +815,10 @@ class PlaylistServiceImpl {
             );
           }
           const client = createXtreamClient(xtreamCredentials);
-          const categories = await client.getLiveCategories();
+          const categories = await client.getLiveCategories(signal);
           const allStreams = xtreamCatalogAvailable
             ? xtreamStreams ?? []
-            : await client.getLiveStreams();
+            : await client.getLiveStreams(signal);
           fallbackStreams = allStreams;
           const streams = filterLiveStreams(categoryFilter, allStreams);
           log.info(
@@ -742,6 +861,7 @@ class PlaylistServiceImpl {
             plKey,
             xtreamOutput,
             fallbackStreams ?? xtreamStreams,
+            signal,
           );
           if (changed) releaseHeldRecord(parsed.channels);
         }
@@ -749,6 +869,11 @@ class PlaylistServiceImpl {
           log.warn('Playlist diagnostics:',
             parsed.issues.slice(0, 5).map(issue => `${issue.code}@${issue.line}`).join(', '));
         }
+        if ((pl.source === 'upload' || options.retainFailedSources) && isErrorDocument(parsed)) {
+          failureReason = 'parse_error';
+          throw new Error('Invalid playlist response');
+        }
+        noteConnectionLimit(plKey, parsed.maxConnections);
         log.info('Parsed', parsed.channels.length, 'channels,', parsed.groups.length, 'groups',
           parsed.epgUrl ? `| epg: ${parsed.epgUrl}` : '');
         // The worker already dropped this playlist's own copies.
@@ -766,21 +891,8 @@ class PlaylistServiceImpl {
           releaseHeldRecord(allChannels);
           releaseHeldRecord(parsed.channels);
           for (const ch of parsed.channels) {
-            const identity = channelExactStreamIdentity(ch);
-            const index = streamIndex();
-            const existing = index.get(identity);
-            if (existing) {
-              // Same stream in an earlier playlist: keep the one channel object
-              // (so "All" stays de-duplicated), but record this playlist too so
-              // its own tab still appears and shows the channel.
-              if (!existing.playlistIds.includes(plKey)) existing.playlistIds.push(plKey);
-              dupes++;
-            } else {
-              ch.playlistIds = [plKey];
-              index.set(identity, ch);
-              allChannels.push(ch);
-              added++;
-            }
+            if (mergeChannel(ch, plKey)) added++;
+            else dupes++;
           }
         }
         loadedSources++;
@@ -817,6 +929,7 @@ class PlaylistServiceImpl {
         );
       } catch (err) {
         releaseHeldRecord(workerChannels);
+        if (signal?.aborted) break;
         // The next source streams in place of the failed one's partial list.
         if (progressive && streamed && this.progressive === progressive) {
           this.clearProgressive();
@@ -824,12 +937,22 @@ class PlaylistServiceImpl {
         }
         failedPlaylists++;
         failedSourceIds.add(plKey);
+        if (options.retainFailedSources) {
+          // Copy only this source's share: a sibling may have been removed.
+          releaseHeldRecord(allChannels);
+          for (const ch of this.allChannels) {
+            if (ch.playlistIds.includes(plKey)) mergeChannel({ ...ch }, plKey);
+          }
+          for (const epg of this.epgSources) {
+            if (epg.playlistIds.includes(plKey)) addEpgSource(epg.url, plKey, epg.kind);
+          }
+        }
         log.error(
           'Playlist source load failed',
           'event=playlist.source.load.failed',
           `load=${String(load)}`,
           `source=${source}`,
-          'reason=request_failed',
+          `reason=${failureReason}`,
           `elapsedMs=${String(Date.now() - sourceStarted)}`,
           err,
         );
@@ -849,8 +972,12 @@ class PlaylistServiceImpl {
       plDone();
     }
 
+    if (signal?.aborted) {
+      log.info('Playlist load stopped for a newer one', 'event=playlist.load.aborted',
+        `loaded=${String(loadedSources)}`, `sources=${String(sources.length)}`);
+    }
     // reset(), a cache hit, or a newer load took over while this one ran.
-    if (progressive && this.progressive !== progressive) {
+    if ((progressive && this.progressive !== progressive) || signal?.aborted) {
       releaseHeldRecord(allChannels);
       done();
       return this.channels;
@@ -867,10 +994,11 @@ class PlaylistServiceImpl {
       done();
       return this.channels;
     }
-    const refreshTimestamp = Date.now();
+    // The merged list is as old as the cached part of it.
+    const refreshTimestamp = base ? Math.min(base.timestamp, Date.now()) : Date.now();
     // A later source merged into the shown channels changes their playlists.
     const adopted = progressive
-      ? this.endProgressive(progressive, allChannels, loadedSources <= 1)
+      ? this.endProgressive(progressive, allChannels, !base && loadedSources <= 1)
       : false;
     this.allChannels = allChannels;
     // A newer load still streaming keeps the list partial.
@@ -889,7 +1017,9 @@ class PlaylistServiceImpl {
         playlists.map(pl => pl.id),
       );
     } else {
-      this.refreshTimestamp = null;
+      // An upload already retained the failed sources. A zero-delay regular
+      // refresh would immediately undo its playback and focus protections.
+      this.refreshTimestamp = options.retainFailedSources ? Date.now() : null;
       releaseHeldRecord(allChannels);
       log.warn('Skipping cache write because one or more playlists failed');
     }
@@ -931,9 +1061,10 @@ class PlaylistServiceImpl {
     accountId: string,
     output: XtreamLiveOutput,
     knownStreams?: XtreamLiveStream[],
+    signal?: AbortSignal,
   ): Promise<number> {
     const client = createXtreamClient(credentials);
-    const streams = knownStreams ?? await client.getLiveStreams();
+    const streams = knownStreams ?? await client.getLiveStreams(signal);
     const archived = new Map(streams
       .filter(stream => stream.archive)
       .map(stream => [stream.streamId, stream]));
@@ -1159,6 +1290,11 @@ class PlaylistServiceImpl {
     return this.unconcealedChannels;
   }
 
+  /** Edit mode lists hidden channels too. */
+  get includesHidden(): boolean {
+    return this.includeHidden;
+  }
+
   /** Edit mode reveals hidden channels so they can be un-hidden again. */
   setIncludeHidden(include: boolean): void {
     if (this.includeHidden === include) return;
@@ -1337,7 +1473,7 @@ class PlaylistServiceImpl {
     // including a playlist that loaded zero channels (empty/unreachable feed), so
     // it stays visible. Derived from the registry, not the cached channels, so a
     // stale/desynced channel cache can never blank out the tab bar.
-    const configured = StorageService.getPlaylists().filter(isSourceEnabled);
+    const configured = StorageService.getLoadedPlaylists();
     this.playlistTabs = configured.map(pl => ({ id: pl.id, name: pl.name || pl.url }));
   }
 
@@ -1384,13 +1520,14 @@ class PlaylistServiceImpl {
     fuzzyFill?: number,
     multilingual = false,
     strict = false,
+    byScript = false,
   ): RankedSearchResult<Channel> {
     if (!query.trim()) return { items: [] };
     this.ensureLocalSearchIndexes();
     const index = playlist
       ? this.channelSearchByPlaylist.get(playlist) ?? []
       : this.channelSearchIndex;
-    return rankPreparedTopK(index, query, limit, fuzzyFill, multilingual, strict);
+    return rankPreparedTopK(index, query, limit, fuzzyFill, multilingual, strict, byScript);
   }
 
   getPlaylistIdsForGroup(group: ChannelGroupId): string[] {
@@ -1419,6 +1556,13 @@ class PlaylistServiceImpl {
 
   indexOf(channel: Channel): number {
     return this.indexMap.get(channel) ?? -1;
+  }
+
+  indexAfterReload(previous: Channel): number {
+    return this.resolveChannelKey(
+      channelKey(previous), channelStreamIdentity(previous),
+      ch => ch.group === previous.group, channelExactStreamIdentity(previous),
+    )?.channelIndex ?? -1;
   }
 
   /** The indexes of every channel carrying this per-stream key. */

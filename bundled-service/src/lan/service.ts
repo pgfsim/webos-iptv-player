@@ -7,13 +7,44 @@
  */
 
 import * as http from 'http';
+import * as fs from 'fs';
+import * as path from 'path';
 import { SetupActionStore } from '../setup/actions';
 import { SetupStateStore } from '../setup/state';
+import { CompanionBridge } from '../companion/bridge';
+import { createVolumeControl, type VolumeControl } from '../companion/audio';
 import { startServer, type ServiceChangeEvent } from './server';
+import { loadSetupCredentials } from './credentials';
 import { createKeepAlive, type ActivityManagerLike } from '../keep-alive';
 import { createLogger } from '../logger';
 
 const log = createLogger('lan');
+
+// Easy-to-type ports for the phone page, tried in order; the OS picks one
+// when all are taken. All sit below Linux's ephemeral range (32768+), so
+// the TV's own outgoing connections never hold them.
+export const LAN_PORTS: readonly number[] = [16888, 13579, 19999];
+
+// The bound port outlives the process too: a phone keeps its token per
+// origin, port included, so a new port would mean pairing again.
+const PORT_FILE = '.lan-port';
+
+function loadPort(dataDir: string): number {
+  try {
+    const port = parseInt(String(fs.readFileSync(path.join(dataDir, PORT_FILE), 'utf-8')), 10);
+    return port > 0 && port < 65536 ? port : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function savePort(dataDir: string, port: number): void {
+  try {
+    fs.writeFileSync(path.join(dataDir, PORT_FILE), String(port));
+  } catch (e) {
+    log.warn('event=lan.port_save_failed reason=' + String((e as NodeJS.ErrnoException).code || 'unknown'));
+  }
+}
 
 // Minimal shape of the webos-service Service object this module uses.
 interface LunaService {
@@ -39,24 +70,35 @@ export function startLanStandalone(dataDir: string): void {
 }
 
 // Wire the shared LAN feature onto the Luna service.
-export function registerLanService(service: LunaService, dataDir: string): void {
+export function registerLanService(
+  service: LunaService,
+  dataDir: string,
+  volume: VolumeControl = createVolumeControl(null),
+  preferredPorts: readonly number[] = LAN_PORTS,
+): void {
   let server: http.Server | null = null;
   let actualPort: number | null = null;
-  // Buffer for `start` messages that arrive before the HTTP server has finished
-  // binding. We respond synchronously once the bind resolves to avoid using
-  // `await` inside the Luna handler — async handlers break the message/activity
-  // scoping in webos-service and cause the service process to exit after the
-  // first respond().
+  // `start` messages that arrive while the HTTP server is binding; each is
+  // answered once the bind settles.
   const pendingStarts: Array<{ respond: (r: unknown) => void }> = [];
   // Subscribers to the `serviceEvents` push channel. Each entry is a Luna msg
   // retained from a subscribe request; the service calls msg.respond() to push.
   const subscribers: LunaMsg[] = [];
   const setupActions = new SetupActionStore();
   const setupState = new SetupStateStore();
-  // The HTTP server is bound eagerly at wire-up AND lazily on `start` after a
-  // `stop`, since the service process stays alive across the cycle (webos-service
-  // holds the Luna bus connection, keeping Node's event loop running even after
-  // we close the HTTP server and complete the keepAlive activity).
+  const companion = new CompanionBridge();
+  // The token outlives the process, so a bookmarked phone page stays paired.
+  const credentials = loadSetupCredentials(dataDir);
+  // The bound port is tried first again, so a phone page open on it keeps
+  // its saved token (stored per origin, port included) and reconnects when
+  // the app returns to the foreground.
+  let lastPort = loadPort(dataDir);
+  // Whether the app wants the server: a stop that lands while a bind is in
+  // flight closes what that bind opens.
+  let wanted = false;
+  // The HTTP server binds only on `start`, never at wire-up: other methods
+  // (e.g. a dev-mode reminder at air time) spawn this process with the app
+  // closed, and must not open a LAN port.
   const keepAlive = createKeepAlive(() => service.activityManager, 'keepAlive', log);
   let bindInProgress = false;
 
@@ -79,10 +121,30 @@ export function registerLanService(service: LunaService, dataDir: string): void 
     if (server || bindInProgress) return;
     bindInProgress = true;
     log.info('(re)binding HTTP server');
-    startServer(0, dataDir, broadcastChange, setupActions, setupState).then((r) => {
+    const bind = (port: number): Promise<{ server: http.Server; port: number }> =>
+      startServer(port, dataDir, broadcastChange, setupActions, setupState, companion, volume, credentials);
+    const candidates = lastPort ? [lastPort] : [];
+    for (const port of preferredPorts) if (port !== lastPort) candidates.push(port);
+    candidates.push(0);
+    // Any refusal moves on, since firmware may deny a port with more than EADDRINUSE.
+    const bindFrom = (i: number): Promise<{ server: http.Server; port: number }> =>
+      bind(candidates[i]).catch((err: NodeJS.ErrnoException) => {
+        if (i + 1 >= candidates.length) throw err;
+        log.info('event=lan.port_taken port=' + candidates[i] + ' code=' + String(err.code || 'unknown'));
+        return bindFrom(i + 1);
+      });
+    bindFrom(0).then((r) => {
       bindInProgress = false;
+      if (!wanted) {
+        r.server.close();
+        for (const m of pendingStarts) m.respond({ running: false, error: 'stopped' });
+        pendingStarts.length = 0;
+        return;
+      }
       server = r.server;
       actualPort = r.port;
+      if (r.port !== lastPort) savePort(dataDir, r.port);
+      lastPort = r.port;
       log.info('HTTP server ready on port ' + actualPort);
       keepAlive.hold();
       // Drain any `start` calls that arrived before this bind finished.
@@ -97,12 +159,9 @@ export function registerLanService(service: LunaService, dataDir: string): void 
     });
   }
 
-  // Eager bind at wire-up — keeps cold-start latency low for the first
-  // `start` call (most common case).
-  ensureServer();
-
   service.register('start', (msg) => {
     log.info('start method invoked');
+    wanted = true;
     if (actualPort !== null) {
       msg.respond({ running: true, port: actualPort });
     } else {
@@ -125,11 +184,14 @@ export function registerLanService(service: LunaService, dataDir: string): void 
   // to respawn us.
   service.register('stop', (msg) => {
     log.info('stop method invoked');
+    wanted = false;
     // Drop all push subscribers — their connections are scoped to this
     // service lifetime and would be stale after a restart anyway.
     const droppedSubs = subscribers.length;
     subscribers.length = 0;
     keepAlive.release();
+    // Held phone requests would keep the closing server's sockets open.
+    companion.reset();
     const wasRunning = !!server;
     if (server) {
       const s = server;

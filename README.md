@@ -44,11 +44,18 @@ account blocked (HTTP 403). In this fork:
 - **Off the UI thread.** Upstream's huge-playlist engine is used: each
   catalog downloads and is parsed in the app's background worker, keeping
   only the fields the app uses, and Search queries run in that worker too.
-- **Compact saved catalogs.** Upstream saves one record per title, which
-  for 185,000 movies is about 50 MB, more than the TV's whole quota, so the
-  save always failed. This fork saves catalogs by column: field names and
-  the account id are stored once, and poster URLs share their start. The
-  movie catalog saves at about 20 MB.
+- **Compact saved catalogs.** Upstream saves a large catalog in chunks of
+  4,000 titles, one object per title, which for 185,000 movies is about
+  50 MB, more than the TV's whole quota, so the save always failed. This
+  fork stores each chunk by column: field names and the account id are
+  stored once, and poster URLs share their start. The movie catalog saves
+  at about 20 MB, and the cache budget counts it at that size. Movies and
+  Series still read their pages a few chunks at a time.
+- **Search index saved when it fits.** Upstream now saves Search's index
+  with the catalogs, so Search opens without rebuilding it. With a 20 MB
+  channel list and both catalogs, the roughly 12 MB movie index does not
+  fit a 48 MB quota, so on the test panel Search still rebuilds it on
+  open (about 30 seconds).
 - **Preloaded in the background.** About 10 seconds after the app starts,
   the catalogs download in the background. By the time you open Search it
   is usually instant. Search and the preload share one download, and closing
@@ -137,31 +144,31 @@ the TV's own setting, and returning to Auto corrects it again.
 
 | Catch-up resume | Channel info |
 | --- | --- |
-| ![Catch-up resume](https://github.com/user-attachments/assets/cd0ea029-4442-45d5-a2aa-5be8f8866d7a) | ![Channel info](https://github.com/user-attachments/assets/b6a469ff-8a57-4d8a-895f-48d44963c672) |
+| ![Catch-up resume](https://github.com/user-attachments/assets/5c621701-63e7-489c-8183-5bbfdbd35fa1) | ![Channel info](https://github.com/user-attachments/assets/a10818cc-551e-445e-b980-1b4e8a1d31d5) |
 
 | Playback overlays | Subtitles |
 | --- | --- |
-| ![Playback overlays](https://github.com/user-attachments/assets/212bb843-fe74-4cd3-be2a-c91d797bd170) | ![Subtitles](https://github.com/user-attachments/assets/5d1fab57-1087-414b-9a20-f900589eac4a) |
+| ![Playback overlays](https://github.com/user-attachments/assets/86a7c6f8-4036-4b1e-a5de-bdbd21dbc16a) | ![Subtitles](https://github.com/user-attachments/assets/781fe633-fed7-4cf1-9415-7b89f6c7ac01) |
 
 | Subtitle search | Movies |
 | --- | --- |
-| ![Subtitle search](https://github.com/user-attachments/assets/4ef9c97e-131b-4e4f-bf9a-c753d66f2956) | ![Movies](https://github.com/user-attachments/assets/58292e7a-7c64-4eaa-bbb0-0ac4e0bb6486) |
+| ![Subtitle search](https://github.com/user-attachments/assets/4ef9c97e-131b-4e4f-bf9a-c753d66f2956) | ![Movies](https://github.com/user-attachments/assets/d7f96e75-6e9c-433e-8281-77932ebddb66) |
 
 | Movie detail | Series detail |
 | --- | --- |
-| ![Movie detail](https://github.com/user-attachments/assets/51231a97-9fc2-4f17-9512-7f4d1cdc0731) | ![Series detail](https://github.com/user-attachments/assets/d773b92d-26c0-4b37-893e-95810a146ea6) |
+| ![Movie detail](https://github.com/user-attachments/assets/5ca33557-a326-4bf8-ad44-7d722546bd4c) | ![Series detail](https://github.com/user-attachments/assets/46d324de-0671-42cf-809b-8e238d693a32) |
 
 | Search | Settings |
 | --- | --- |
-| ![Search](https://github.com/user-attachments/assets/0c6c54e2-6fb3-4fb2-a0da-7f6459815390) | ![Settings](https://github.com/user-attachments/assets/b4933b0f-b64a-427d-a612-539cf4c099a1) |
+| ![Search](https://github.com/user-attachments/assets/0c6c54e2-6fb3-4fb2-a0da-7f6459815390) | ![Settings](https://github.com/user-attachments/assets/73f3c171-3f79-4886-aedb-46b877bc1d02) |
 
 | Theme picker | Reminder manager |
 | --- | --- |
-| ![Theme picker](https://github.com/user-attachments/assets/80b0daa3-cdef-4335-bdcc-8689386b76fd) | ![Reminder manager](https://github.com/user-attachments/assets/76ed121f-61eb-4c36-93a9-9aa6abdb0132) |
+| ![Theme picker](https://github.com/user-attachments/assets/0b8202c9-ff20-483e-ac41-b3fd6ecba920) | ![Reminder manager](https://github.com/user-attachments/assets/76ed121f-61eb-4c36-93a9-9aa6abdb0132) |
 
-| Parental controls | LAN setup |
+| Parental controls | Phone remote |
 | --- | --- |
-| ![Parental controls](https://github.com/user-attachments/assets/4ad9c1fe-df4c-4820-b180-903b0c44f612) | ![LAN setup](https://github.com/user-attachments/assets/23f59103-d638-483e-a2c1-cc181f6118b9) |
+| ![Parental controls](https://github.com/user-attachments/assets/10b96316-c798-44da-b252-f30af7b47175) | ![Phone remote](https://github.com/user-attachments/assets/11c38098-d1b9-468f-999f-87463c3727f3) |
 
 ## Features
 
@@ -169,7 +176,8 @@ the TV's own setting, and returning to Auto corrects it again.
 
 - **M3U playlists** — load multiple M3U/M3U8 lists, auto-deduplicated, and temporarily disable a source without deleting its setup
 - **Xtream Codes accounts** — add or temporarily disable accounts, or switch between accounts from the top-bar avatar; playlists and EPG data are derived from their credentials
-- **LAN setup** — configure sources and online subtitle settings or upload `.m3u` files from a phone on the same network by scanning a QR code ([LAN service](docs/lan-service.md))
+- **LAN setup** — scan a QR code to configure playlists, Xtream accounts, XMLTV guides, online subtitles, and the AI server, or upload `.m3u` files, from a phone or computer on the same network ([LAN service](docs/lan-service.md))
+- **Phone remote** — the same QR code turns the phone into a remote: D-pad, section shortcuts, volume and mute, channels, audio and subtitle tracks, recent and favorite channels, and a search whose results play, replay, or set reminders on the TV ([phone remote](docs/lan-service.md#phone-remote))
 - **Scheduled refresh** — refresh channel lists, program guides, and Xtream Movies/Series catalogs on separate schedules, turn channel-list or guide refresh off, or reload everything on demand with Refresh All Data
 
 **Live TV & on-demand**
@@ -183,9 +191,10 @@ the TV's own setting, and returning to Auto corrects it again.
 - **Movies & Series** — browse an Xtream account's VOD catalogs, with Continue Watching and account-scoped Watchlist rails
 - **Catalog sorting** — sort Movies and Series by name, date added, rating, or year in either direction; each section remembers its choice
 - **Category filters, watched & hidden** — narrow a category by genre or by a search within it; a movie or episode is marked watched when it plays to the end, and you can mark a movie, a whole series, a season, or one episode (Green) by hand; hide a movie or series from browsing and find it again under Show: Hidden
+- **Trailers** — when the Xtream panel lists a YouTube trailer, a movie's or series' details page opens it in the TV's YouTube app
 - **Continue Watching & Watchlist management** — remove individual titles, clear a whole list, or clear a movie's saved progress from its details page
 - **Automatic VOD queues** — continue through series episodes or remaining Watchlist movies, removing completed titles from the Watchlist; an Up Next card counts down to the next title, and the player menu jumps to the previous or next episode
-- **Catch-up & Live DVR** — replay past programs, and pause / rewind / return to the live edge on live streams; M3U catch-up supports the `default`, `append`, `shift`, `archive`, `timeshift`, `vod` (XMLTV `catchup-id`), Flussonic, and Xtream (`xc`) formats ([details](docs/catchup-formats.md))
+- **Catch-up & Live DVR** — replay past programs, start the program on air over from its archive, and pause / rewind / return to the live edge on live streams; M3U catch-up supports the `default`, `append`, `shift`, `archive`, `timeshift`, `vod` (XMLTV `catchup-id`), Flussonic, and Xtream (`xc`) formats ([details](docs/catchup-formats.md))
 - **Seek-bar previews** — press or hold Left/Right to move a seek target in steps that grow while held, then seek once; the bubble shows a preview frame when the server publishes thumbnails (OTT Navigator `seek_preview`, Flussonic, Nimble, HLS/DASH image tracks) ([details](docs/seek-preview.md))
 - **Parental controls** — lock Live TV groups, movie and series categories, or individual titles with a PIN, with adult groups suggested for locking; locked content can stay listed with a lock or be hidden, and you choose when the PIN is asked again
 
@@ -194,21 +203,21 @@ the TV's own setting, and returning to Auto corrects it again.
 - **Native HDR & Dolby passthrough** — the stream goes straight to the TV's decoder, so HDR10, HLG, Dolby Vision®, and Dolby Atmos® pass through untouched — **[Why native instead of hls.js? See the on-device comparison](docs/native-vs-hls.js.md)**
 - **MPEG-DASH playback** — play clear and PlayReady `.mpd` channels through the native webOS pipeline, or Widevine/ClearKey through an on-demand Shaka MSE/EME path, with MPD track metadata, live DVR, and subtitle support ([details](docs/mpeg-dash.md))
 - **Native PlayReady DRM** — play protected MPEG-DASH channels on compatible webOS TVs through LG's DRM service and native hardware media pipeline, with license settings supplied by Kodi-style M3U properties ([details](docs/mpeg-dash.md))
-- **Widevine / ClearKey DRM** — load Shaka DASH-only on demand, with Kodi-style license URLs and request headers or validated inline ClearKey keys ([details](docs/mpeg-dash.md))
-- **Channel HTTP headers** — channels whose M3U sets a Referer, User-Agent, Cookie, or Authorization play through the TV's media service, or optionally a local proxy, with those headers ([details](docs/http-header-playback.md))
+- **Widevine / ClearKey DRM** — load Shaka DASH-only on demand, with Kodi-style license URLs and request headers or validated inline ClearKey keys; Shaka sends the channel's custom headers, such as a token, on the MPD and its segments ([details](docs/mpeg-dash.md#channel-http-headers-on-shaka))
+- **Channel HTTP headers** — channels whose M3U sets a Referer, User-Agent, Cookie, Authorization, or a custom header (`#EXTVLCOPT`, `#KODIPROP` `stream_headers`/`manifest_headers`, `#EXTHTTP`, or a Kodi-style `URL|Name=value&Name2=value2` suffix) play through the TV's media service, or optionally a local proxy, with those headers ([details](docs/http-header-playback.md))
 - **Audio & subtitle tracks** — pick from the player menu, remembered per channel or VOD item; subtitles cover in-manifest WebVTT and CEA-608/708 (live), in-container / sidecar SRT/WebVTT/ASS (VOD), and online search (SubDL, OpenSubtitles, and Assrt) with a manual title box; online search remains available when bundled tracks exist, and subtitle timing can be adjusted live
 - **Playback speed** — choose 0.5×–2× for movies and episodes in file formats such as MP4 and MKV; live TV, catch-up, and HLS/DASH streams play at normal speed because the webOS native pipeline ignores rate changes for them
 - **Aspect ratio** — choose Auto, 16:9, 4:3, or Zoom from the player menu, remembered per channel, movie, or series; on the TV it sets the TV's own aspect ratio for the app, whose Aspect Ratio menu still offers finer adjustment
 - **Video quality** — a default in Settings (Auto, Highest, Up to 4K, Up to 1080p, Up to 720p, or Lowest), and a specific variant per channel, movie, or series from the player menu; it covers HLS and DASH on every playback path, including HTTP-header channels and DRM streams
 - **On-screen display** — program title, progress, and a live stream-info readout (resolution, HDR, frame rate, codec, audio channels), with adjustable auto-hide and number-entry timeouts
-- **Automatic playback recovery** — detect streams that fail to start or stall, reload transient failures, and advance to the next live channel after an adjustable number of reconnect attempts
+- **Automatic playback recovery** — detect streams that fail to start or stall, reload transient failures with capped backoff, and either keep retrying (Unlimited) or stop on the channel with an error until you press OK to try again
 - **Resync A/V** (🔄) — one tap on the playback bar re-locks audio and video that drift apart during a long catch-up or on-demand stream
 
 **Navigation**
 
 - **Search** — across channels, EPG programs, movies, and series, listing the 100 best matches of each, with direct live, catch-up, and reminder actions; recent searches drop down under the search box for one-press repeat searches; the search index is prebuilt in the background and cached, so Search is ready almost instantly
 - **Channel sidebar** — switch channels over the video with current-program info, organized by group
-- **Channel customization** — reorder, hide, rename, regroup, manage favorites, and correct per-channel EPG matching or timing
+- **Channel customization** — reorder, hide, rename, regroup, manage favorites, and correct per-channel EPG matching or timing; **Tidy up channels** suggests cleaner names, hides duplicate streams, and moves channels out of catch-all groups, each applied only after review
 - **Auto-play and genre group icons** for faster browsing
 - **Number-key channel entry** — press the remote's number keys to tune by channel number from the channel list or while watching, with on-screen digit feedback
 - **Full remote & Magic Remote** — spatial D-pad navigation and pointer control across every view
@@ -225,7 +234,8 @@ Off by default: turn on **Use AI features** and enter an OpenAI-compatible serve
 
 - **Translation** — subtitles (SRT, WebVTT, and ASS, keeping their styling), program info in the Guide, Live, Search, and the player, and movie and series descriptions
 - **AI search** — find channels, programs, movies, and series from a request such as "football tonight", with AI-enhanced multilingual search and AI program genres
-- **AI suggestions** — for EPG mapping and parental controls, and cleaner titles for online subtitle search
+- **AI suggestions** — for EPG mapping, parental controls, and channel tidy-up, and cleaner titles for online subtitle search
+- **Phone remote requests** — ask in your own words to find and play something, set a reminder, replay an aired program, seek or start over, switch episodes, or add favorites and Watchlist titles; most actions can be undone ([phone remote](docs/lan-service.md#phone-remote))
 - **Privacy** — each feature sends only the text it needs, never viewing history, login details, stream URLs, or hidden or locked items; daily limits cap usage
 
 **Development**
@@ -387,11 +397,11 @@ Opens at http://localhost:3000. Video playback uses HLS.js, mpegts.js, and Shaka
 Open with the **Blue** key or the **Settings** tab in the top bar. Sections:
 
 - **Language** — follow the TV's system language when supported, or choose a language explicitly.
-- **Device Setup** — scan the QR code to configure the app from a phone, or open the shown URL on a computer and enter the pairing code.
+- **Remote and setup from your phone or computer** — scan the QR code to use a phone as a remote or set up sources, or open the shown URL on a computer and enter the pairing code. A phone stays paired, so a bookmark of the page keeps working; **Reset pairing** makes every phone and computer pair again. The player menu's **Phone Remote** row shows the same QR code during playback.
 - **Parental controls** — set a PIN; lock Live TV groups, movie and series categories, or individual titles; show locked content with a lock or hide it; and choose when the PIN is asked again.
 - **Xtream Accounts** — add, edit, remove, or temporarily disable accounts; check credentials, connection usage, and expiry; choose TS, HLS, or Auto for live streams; and pick the **Live categories** to load, optionally showing new ones automatically. The playlist and EPG are derived from the account credentials on Save.
 - **Playlists** — add, edit, remove, or temporarily disable M3U URLs. Re-applied on Save.
-- **Upload Playlists** — lists playlists uploaded through Device Setup, with controls to temporarily disable or remove each upload. New uploads appear automatically through Luna push.
+- **Upload Playlists** — lists playlists uploaded through Remote and setup from your phone or computer, with controls to temporarily disable or remove each upload. New uploads appear automatically through Luna push.
 - **Channels** — check live-stream health; reorder, hide, rename, regroup, manually map entries to XMLTV channels (similar names are listed when no name contains the search, and with AI features on, AI suggestions come first), or correct one channel's EPG time; show hidden channels or reset customizations.
 - **Manual XMLTV sources** — add several program guide URLs, prioritized from top to bottom, and apply each to all playlists or to specific ones. Guide URLs are also discovered automatically from `url-tvg`, `x-tvg-url`, or `tvg-url` in M3U playlists.
 - **Program guide layout** — **Channel schedule** shows one channel's programs for the day; **Timeline** shows many channels side by side.
@@ -440,6 +450,7 @@ some of the features above:
 - [`docs/audio-track-selection.md`](docs/audio-track-selection.md) — how audio-track switching works on the native webOS player
 - [`docs/hls-subtitles.md`](docs/hls-subtitles.md) — how live HLS subtitles are handled on webOS (in-manifest types and their render paths)
 - [`docs/mpeg-dash.md`](docs/mpeg-dash.md) — how DASH detection, native playback, subtitles, and live DVR work
+- [`docs/mpeg-ts.md`](docs/mpeg-ts.md) — how MPEG-TS plays on webOS, and how webOS 26 keeps it playing on providers that allow one connection
 - [`docs/http-header-playback.md`](docs/http-header-playback.md) — how channels that need a Referer, User-Agent, Cookie, or Authorization play through the TV's media service or the local proxy
 - [`docs/catchup-formats.md`](docs/catchup-formats.md) — the M3U catch-up attributes and formats, and how each builds its archive URL
 - [`docs/seek-preview.md`](docs/seek-preview.md) — how the seek target and its acceleration work, and which servers' preview thumbnails are supported

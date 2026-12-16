@@ -144,7 +144,17 @@ broken.
   `SCREENS` in `e2e/navigation-sweep.spec.ts`: each arrow key from what it
   shows must stay on screen, keep Left/Right on the line, change line on
   Up/Down, and reach everything. Fix what it reports with the attributes
-  above, not by listing it in `KNOWN_FAILING`.
+  above, not by listing it in `KNOWN_FAILING`. A new focus scope goes in
+  `SCOPES` (`src/navigation/scope-ids.ts`), or it won't typecheck. A scope
+  whose root shows different surfaces by turns (an edit mode, a detail
+  page, a menu or picker that takes the keys inside it) lists its modes
+  there and reports one with `mode`, marked `id:mode`; `mode` is typed by
+  that list, so the state it reads can't take a value left out. Each
+  surface is then named by a sweep screen's `scope` and a focus fuzz
+  family's `scope` (`e2e/focus-fuzz.spec.ts`), or listed in
+  `SWEEP_GAPS`/`FUZZ_GAPS` as a `todo` or covered `elsewhere`. CI fails on
+  one left out. Each sweep screen asserts in CI that its surface owns the
+  keys; each fuzz family asserts it only under `npm run test:fuzz`.
 - **Styling.** Focus is the **`.focused` class**, not `:focus` or
   `:focus-visible` (Chromium 53, and the remote never moves DOM focus).
   The base ring lives in `css/navigation.css`: `--focus-ring` border plus a
@@ -257,8 +267,15 @@ performance setting, not a no-animation preference.
 
 - Gate only animations with a measured cost: smooth scrolling (opt-in
   under `full`), layout-driven transitions (width, padding, `max-height`,
-  scrollbar position), focus transitions on long lists (channel rows,
-  sidebar channel rows), the recent-searches fade (a full-screen scrim),
+  scrollbar position), focus transitions on lists (Live groups and channels,
+  Schedule channels, Settings categories, player menu choices, and player
+  sidebar channels each move one prepainted band between nearby rows while visible; on
+  re-entry, long jumps, a change in row height, or a reorder of the focused
+  row it snaps into place; after a deferred ring is shown, it can slide
+  from that row on the next frame; variable-height Schedule program rows
+  switch their inset outline and fill without a transition),
+  the sidebar's group-picker nudge (three times per opening, never in essential mode),
+  the recent-searches fade (a full-screen scrim),
   and the playing pulse — on the webOS 4 emulator even one small
   infinite loop keeps the compositor drawing every frame.
   Other status loops — live pulse, marquee — stay in every

@@ -8,7 +8,7 @@ const { pipeline, tracks, osd, playlist, health } = vi.hoisted(() => ({
     currentLoadToken: vi.fn(() => 1), videoLabel: vi.fn(() => 'video'),
     isLunaActive: vi.fn(() => false), isLunaPending: vi.fn(() => false), isSourcePending: vi.fn(() => false), isProxyPending: vi.fn(() => false),
     canEscalate: vi.fn(() => false),
-    isLunaStarting: vi.fn(() => false), lunaClock: vi.fn(() => null), setLunaDisplay: vi.fn(), lunaStreamUrl: vi.fn(() => ''), escalate: vi.fn(() => false),
+    isLunaStarting: vi.fn(() => false), lunaClock: vi.fn(() => null), setLunaDisplay: vi.fn(), lunaStreamUrl: vi.fn(() => ''), escalate: vi.fn(() => false), retryTsOnPlex: vi.fn(() => false), noteTsFailure: vi.fn(() => false),
     notePlaying: vi.fn(), isProxied: vi.fn(() => false),
   },
   tracks: {
@@ -31,6 +31,12 @@ const { pipeline, tracks, osd, playlist, health } = vi.hoisted(() => ({
   },
 }));
 
+// The DVR tests drive the window mechanics with minute-long windows, which
+// the real five-minute floor would treat as a plain live buffer.
+vi.mock('../config', async (importOriginal) => {
+  const { CONFIG } = await importOriginal<typeof import('../config')>();
+  return { CONFIG: { ...CONFIG, PLAYER: { ...CONFIG.PLAYER, DVR_MIN_WINDOW: 10 } } };
+});
 vi.mock('./player-pipeline', () => ({
   PlayerPipeline: vi.fn(function () { return pipeline; }),
 }));
@@ -168,7 +174,7 @@ describe('Player live preview', () => {
     expect(player.getVideoElement()).toBe(video);
     player.play(0);
     expect(player.getLivePlaybackSnapshot()).toEqual({
-      channel: channels[0], muted: false, status: 'loading',
+      channel: channels[0], muted: false, status: 'loading', failure: null,
     });
     player.enterLivePreview();
     expect(player.getLivePlaybackSnapshot()?.channel).toBe(channels[0]);
@@ -236,6 +242,33 @@ describe('Player live preview', () => {
     expect(player.getCurrentIndex()).toBe(1);
     expect(StorageService.setLastChannel).toHaveBeenCalledWith({ ...saved, index: 1 });
     vi.mocked(StorageService.getLastChannel).mockReturnValue(null);
+  });
+
+  it('defers a signed URL change on upload until the stream reconnects', () => {
+    const original = { ...channels[0], url: `${channels[0].url}?token=old` };
+    playlist.channels = [original];
+    player.play(0);
+    emit('playing');
+    const replacement = { ...original, url: `${channels[0].url}?token=new` };
+    playlist.channels = [channels[1], replacement];
+    pipeline.load.mockClear();
+
+    player.syncCurrentIndex('upload');
+    expect(player.getCurrentIndex()).toBe(1);
+    expect(pipeline.load).not.toHaveBeenCalled();
+    emit('error');
+    vi.advanceTimersByTime(5000);
+    expect(pipeline.load).toHaveBeenCalledWith(replacement.url, replacement.extras,
+      expect.objectContaining({ reload: true }));
+  });
+
+  it('keeps the playing index when an upload adds a second source for the same stream', () => {
+    player.play(0);
+    playlist.channels = [channels[1], { ...channels[0], playlistIds: [...channels[0].playlistIds, 'p3'] }];
+    pipeline.load.mockClear();
+    player.syncCurrentIndex('upload');
+    expect(player.getCurrentIndex()).toBe(1);
+    expect(pipeline.load).not.toHaveBeenCalled();
   });
 
   it('retunes a replacement channel when its signed URL was refreshed', () => {
@@ -612,7 +645,7 @@ describe('Player live preview', () => {
     expect(osd.show).not.toHaveBeenCalled();
     expect(osd.resetTimer).not.toHaveBeenCalled();
     expect(player.getLivePlaybackSnapshot()).toEqual({
-      channel: channels[0], muted: false, status: 'loading',
+      channel: channels[0], muted: false, status: 'loading', failure: null,
     });
   });
 });

@@ -47,6 +47,7 @@ describe('StorageService', () => {
       expect(StorageService.getLiveReconnectAttempts()).toBe(attempts);
     }
     expect(() => StorageService.setLiveReconnectAttempts(6)).toThrow(RangeError);
+    expect(() => StorageService.setLiveReconnectAttempts(-2)).toThrow(RangeError);
     expect(() => StorageService.setLiveReconnectAttempts(NaN)).toThrow(RangeError);
     StorageService.set('live_reconnect_attempts', '5');
     expect(StorageService.getLiveReconnectAttempts())
@@ -232,6 +233,17 @@ describe('StorageService', () => {
       .toThrow(RangeError);
     StorageService.set('animation_mode', 'invalid');
     expect(StorageService.getAnimationMode()).toBe('reduced');
+  });
+
+  it('reports every change to the live history or the favorites', () => {
+    const changed = vi.fn<() => void>();
+    StorageService.setChannelListsChangedHandler(changed);
+    StorageService.touchRecentlyWatchedLive('ch1');
+    StorageService.toggleFavorite('ch1');
+    StorageService.setFavorites([]);
+    StorageService.clearRecentlyWatched();
+    expect(changed).toHaveBeenCalledTimes(4);
+    StorageService.setChannelListsChangedHandler(() => {});
   });
 
   it('reports each source change with the list it replaced', () => {
@@ -1185,9 +1197,18 @@ describe('StorageService catchup progress store', () => {
   it('clears one entry explicitly without touching others', () => {
     StorageService.setCatchupProgress(mkEntry({ channelKey: 'ck1' }), 7, baseNow);
     StorageService.setCatchupProgress(mkEntry({ channelKey: 'ck2' }), 7, baseNow);
-    StorageService.clearCatchupProgress('ck1', baseNow - HOUR);
+    StorageService.clearCatchupProgress('ck1', { start: baseNow - HOUR });
     expect(StorageService.getCatchupProgress('ck1', baseNow - HOUR, baseNow)).toBeNull();
     expect(StorageService.getCatchupProgress('ck2', baseNow - HOUR, baseNow)).not.toBeNull();
+  });
+
+  it('keeps the progress of another program starting at the same time when clearing', () => {
+    StorageService.setCatchupProgress(mkEntry({ title: 'Program Alpha', catchupId: 'p1' }), 7, baseNow);
+    StorageService.clearCatchupProgress('ck1', { start: baseNow - HOUR, title: 'Program Bravo', catchupId: 'p2' });
+    StorageService.clearCatchupProgress('ck1', { start: baseNow - HOUR, title: 'Program Bravo' });
+    expect(StorageService.getCatchupProgress('ck1', baseNow - HOUR, baseNow)?.title).toBe('Program Alpha');
+    StorageService.clearCatchupProgress('ck1', { start: baseNow - HOUR, title: 'Program Alpha', catchupId: 'p1' });
+    expect(StorageService.getCatchupProgress('ck1', baseNow - HOUR, baseNow)).toBeNull();
   });
 
   it('expires an entry at progEnd + catchupDays', () => {

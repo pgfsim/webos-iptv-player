@@ -89,6 +89,64 @@ function videoElement(): HTMLVideoElement {
   return video;
 }
 
+type ShakaFilter = (type: number, request: { headers: Record<string, string>; uris?: string[] }) => void;
+
+// A Shaka stand-in that keeps its request filters, loads, and error listener.
+function stubShaka() {
+  const filters: ShakaFilter[] = [];
+  const listeners: Record<string, (event: Event) => void> = {};
+  const configs: Array<Record<string, unknown>> = [];
+  const load = vi.fn<(url: string) => Promise<void>>().mockResolvedValue(undefined);
+  class Player {
+    addEventListener(type: string, listener: (event: Event) => void): void {
+      listeners[type] = listener;
+    }
+    attach(): Promise<void> {
+      return Promise.resolve();
+    }
+    configure(config: Record<string, unknown>): boolean {
+      configs.push(config);
+      return true;
+    }
+    destroy(): Promise<void> {
+      return Promise.resolve();
+    }
+    getAudioTracks(): [] {
+      return [];
+    }
+    getNetworkingEngine(): { registerRequestFilter: (filter: ShakaFilter) => void } {
+      return { registerRequestFilter: filter => { filters.push(filter); } };
+    }
+    getTextTracks(): [] {
+      return [];
+    }
+    getVariantTracks(): [] {
+      return [];
+    }
+    load = load;
+    selectAudioTrack(): void {}
+    selectTextTrack(): void {}
+  }
+  vi.stubGlobal('__shaka', {
+    Player,
+    net: { NetworkingEngine: { RequestType: { MANIFEST: 0, SEGMENT: 1, LICENSE: 2 } } },
+    util: { Error: { Severity: { CRITICAL: 2 } } },
+  });
+  return {
+    load,
+    configs,
+    // The headers the filters put on one request of a type.
+    send(type: number, uri: string): Record<string, string> {
+      const request = { headers: {} as Record<string, string>, uris: [uri] };
+      for (const filter of filters) filter(type, request);
+      return request.headers;
+    },
+    error(detail: Record<string, unknown>): void {
+      listeners.error?.(new CustomEvent('error', { detail }));
+    },
+  };
+}
+
 describe('PlayerPipeline webOS stream MIME cache', () => {
   beforeEach(() => {
     vi.resetModules();
@@ -211,6 +269,155 @@ describe('PlayerPipeline webOS stream MIME cache', () => {
 
     expect(video.querySelector('source')?.src).toBe('http://host/live/ch2.ts');
     expect(video.play).toHaveBeenCalledOnce();
+  });
+});
+
+describe('PlayerPipeline webOS TS transport', () => {
+  const WEBOS_26 = 'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 '
+    + '(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 WebAppManager';
+  const PLEX_TYPE = `video/mp2t;mediaOption=${encodeURIComponent('{"mediaTransportType":"PLEX"}')}`;
+
+  let logs: string[];
+
+  beforeEach(() => {
+    vi.resetModules();
+    cacheMocks.getCachedStreamMime.mockReset();
+    cacheMocks.setCachedStreamMime.mockReset();
+    logs = [];
+    const record = (...args: unknown[]) => { logs.push(args.join(' ')); };
+    vi.spyOn(console, 'log').mockImplementation(record);
+    vi.spyOn(console, 'info').mockImplementation(record);
+    vi.spyOn(console, 'warn').mockImplementation(record);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  async function tsPipeline(userAgent = WEBOS_26) {
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: userAgent });
+    const { PlayerPipeline } = await import('./player-pipeline');
+    const pipeline = new PlayerPipeline(callbacks());
+    const video = videoElement();
+    pipeline.setVideoElement(video);
+    const type = () => video.querySelector('source')?.getAttribute('type') ?? null;
+    return { pipeline, video, type };
+  }
+
+  it('keeps URI for TS on webOS 26 by default', async () => {
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+    expect(type()).toBe('video/mp2t');
+    pipeline.load('http://host/movie/m1.ts', null, { direct: true });
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('plays a single-connection channel\'s TS over PLEX', async () => {
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null, { singleConnection: true });
+    expect(type()).toBe(PLEX_TYPE);
+    expect(logs.join('\n')).toContain('event=playback.ts.plex');
+    expect(logs.join('\n')).toContain('reason=single_connection');
+  });
+
+  it('plays a single-connection TS route probed by Content-Type over PLEX', async () => {
+    cacheMocks.getCachedStreamMime.mockResolvedValue(null);
+    cacheMocks.setCachedStreamMime.mockResolvedValue(undefined);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      new Response('', { headers: { 'content-type': 'video/mp2t' } }),
+    ));
+    const { pipeline, video, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1', null, { singleConnection: true });
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
+    expect(type()).toBe(PLEX_TYPE);
+  });
+
+  it('keeps the plain TS type before webOS 26', async () => {
+    const { pipeline, type } = await tsPipeline(WEBOS_26.replace('Chrome/132', 'Chrome/120'));
+    pipeline.load('http://host/live/ch1.ts', null, { singleConnection: true });
+    expect(type()).toBe('video/mp2t');
+    expect(pipeline.retryTsOnPlex()).toBe(false);
+  });
+
+  it('replays a URI TS that never started over PLEX, keeping its route once PLEX plays', async () => {
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+
+    expect(pipeline.retryTsOnPlex()).toBe(true);
+    expect(type()).toBe(PLEX_TYPE);
+    expect(logs.join('\n')).toContain('reason=startup');
+    expect(pipeline.retryTsOnPlex()).toBe(false);
+    pipeline.notePlaying();
+    expect(logs.join('\n')).toContain('event=playback.ts.plex.route');
+
+    pipeline.load('http://host/live/ch2.ts', null);
+    expect(type()).toBe(PLEX_TYPE);
+    expect(logs.join('\n')).toContain('reason=route');
+    pipeline.load('http://other/live/ch1.ts', null);
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('keeps URI for a route whose PLEX replay did not play either', async () => {
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+    pipeline.retryTsOnPlex();
+
+    pipeline.load('http://host/live/ch2.ts', null);
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('does not replay a TS that already started', async () => {
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+    pipeline.notePlaying();
+    expect(pipeline.retryTsOnPlex()).toBe(false);
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('reloads a URI TS that ended soon after it started over PLEX', async () => {
+    vi.useFakeTimers();
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+    pipeline.notePlaying();
+    vi.advanceTimersByTime(CONFIG.PLAYER.TS_EARLY_END_MS - 1000);
+    expect(pipeline.noteTsFailure()).toBe(true);
+    expect(logs.join('\n')).toContain('reason=early_end');
+
+    pipeline.load('http://host/live/ch1.ts', null, { reload: true });
+    expect(type()).toBe(PLEX_TYPE);
+    // The trial did not play, so the route stays on URI.
+    pipeline.load('http://host/live/ch1.ts', null, { reload: true });
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('leaves an early end\'s PLEX trial to its reload, not to another channel', async () => {
+    vi.useFakeTimers();
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+    pipeline.notePlaying();
+    pipeline.noteTsFailure();
+
+    pipeline.load('http://host/live/ch2.ts', null);
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('keeps URI when a TS fails long after it started', async () => {
+    vi.useFakeTimers();
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+    pipeline.notePlaying();
+    vi.advanceTimersByTime(CONFIG.PLAYER.TS_EARLY_END_MS + 1000);
+    expect(pipeline.noteTsFailure()).toBe(false);
+
+    pipeline.load('http://host/live/ch1.ts', null, { reload: true });
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('does not replay a load that is not TS', async () => {
+    const { pipeline } = await tsPipeline();
+    pipeline.load('http://host/movie/m1.mp4', null, { direct: true });
+    expect(pipeline.retryTsOnPlex()).toBe(false);
   });
 });
 
@@ -1334,6 +1541,25 @@ describe('PlayerPipeline webOS Luna routing', () => {
       expect(logs.join('\n')).toMatch(/event=playback\.proxy\.opened load=1 format=dash/);
     });
 
+    it('leaves a proxied ClearKey MPD\'s headers to the proxy', async () => {
+      const shaka = stubShaka();
+      const pipeline = await proxyPipeline();
+      const proxiedMpd = `http://127.0.0.1:1/p/${TOKEN}/http/host/a.mpd`;
+
+      pipeline.load('http://host/a.mpd', {
+        'inputstream.adaptive.drm_legacy':
+          'org.w3.clearkey|00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100',
+      }, { headers: { 'X-Some-Token': 'abc123' } });
+      await vi.waitFor(() => expect(opened).toHaveLength(1));
+      expect(proxyService.openStreamProxy).toHaveBeenCalledWith('http://host/a.mpd',
+        expect.objectContaining({ 'X-Some-Token': 'abc123' }));
+      opened[0]({ ok: true, url: proxiedMpd, token: TOKEN });
+
+      await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith(proxiedMpd));
+      expect(shaka.send(0, proxiedMpd)).toEqual({});
+      expect(logs.join('\n')).not.toContain('event=playback.dash.headers');
+    });
+
     it('opens the proxy first for a stream Media service cannot play, and never plays it without its Referer', async () => {
       const video = videoElement();
       const pipeline = await proxyPipeline(video);
@@ -1346,6 +1572,42 @@ describe('PlayerPipeline webOS Luna routing', () => {
       expect(logs.join('\n')).toContain('event=playback.proxy.failed load=1 reason=timeout fallback=none');
       expect(video.querySelector('source')).toBeNull();
       expect(pipeline.escalate()).toBe(false);
+    });
+
+    it('keys a proxied TS\'s PLEX route by the channel\'s URL, not the proxy\'s', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true, value: WEBOS_25.replace('Chrome/120', 'Chrome/132'),
+      });
+      const plex = `video/mp2t;mediaOption=${encodeURIComponent('{"mediaTransportType":"PLEX"}')}`;
+      const video = videoElement();
+      const pipeline = await proxyPipeline(video);
+      const play = async (url: string, proxied: string, index: number) => {
+        pipeline.load(url, null, { headers: REFERER });
+        opened[index]({ ok: true, url: proxied, token: TOKEN });
+        await vi.waitFor(() => expect(video.querySelector('source')?.src).toBe(proxied));
+        return video.querySelector('source')?.getAttribute('type');
+      };
+
+      const proxied = (path: string) => `http://127.0.0.1:1/p/${TOKEN}/http/${path}`;
+      expect(await play('http://host/live/a.ts', proxied('host/live/a.ts'), 0)).toBe('video/mp2t');
+      expect(pipeline.retryTsOnPlex()).toBe(true);
+      pipeline.notePlaying();
+
+      expect(await play('http://other/live/b.ts', proxied('other/live/b.ts'), 1)).toBe('video/mp2t');
+      expect(await play('http://host/live/c.ts', proxied('host/live/c.ts'), 2)).toBe(plex);
+    });
+
+    it('does not replay a failed element step over PLEX while the proxy opens', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true, value: WEBOS_25.replace('Chrome/120', 'Chrome/132'),
+      });
+      const video = videoElement();
+      const pipeline = await proxyPipeline(video);
+      pipeline.load('http://host/live/a.ts', null, { headers: { 'User-Agent': 'ua1' } });
+      expect(video.querySelector('source')?.getAttribute('type')).toBe('video/mp2t');
+
+      expect(pipeline.escalate()).toBe(true);
+      expect(pipeline.retryTsOnPlex()).toBe(false);
     });
 
     it('names no next step when the proxy was the last one', async () => {
@@ -2160,6 +2422,196 @@ describe('PlayerPipeline webOS Luna routing', () => {
       expect(logs.join('\n')).toContain('event=playback.luna.skipped load=1 reason=drm_mse headers=referer');
       expect(luna.sessions).toHaveLength(0);
       expect(pipeline.isMseActive()).toBe(true);
+    });
+
+    describe('channel headers on Shaka', () => {
+      const CLEARKEY = {
+        'inputstream.adaptive.drm_legacy':
+          'org.w3.clearkey|00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100',
+      };
+      const HEADERS = { 'X-Some-Token': 'abc123', Authorization: 'Bearer t1', Referer: 'http://host/' };
+      const SENT = { 'X-Some-Token': 'abc123', Authorization: 'Bearer t1' };
+
+      it('sends the headers a script may set on manifest and segment requests, never on the license', async () => {
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+
+        pipeline.load('http://host/a.mpd', CLEARKEY, { headers: HEADERS });
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith('http://host/a.mpd'));
+        expect(shaka.send(0, 'http://host/a.mpd')).toEqual(SENT);
+        expect(shaka.send(1, 'http://host/v1/1.m4s')).toEqual(SENT);
+        // A segment on another server gets the token, not the credential.
+        expect(shaka.send(1, 'http://other/v1/1.m4s')).toEqual({ 'X-Some-Token': 'abc123' });
+        expect(shaka.send(2, 'http://host/a.mpd')).toEqual({});
+        // The app's own MPD read sends them too.
+        expect(fetch).toHaveBeenCalledWith('http://host/a.mpd', expect.objectContaining({ headers: SENT }));
+        const text = logs.join('\n');
+        expect(text).toContain('event=playback.luna.skipped load=1 reason=drm_mse headers=referer,authorization,other');
+        expect(text).toContain('event=playback.dash.headers load=1 sent=authorization,other withheld=referer');
+        expect(text).not.toContain('abc123');
+        expect(text).not.toContain('Bearer');
+      });
+
+      it('names the headers sent and the refused request when Shaka fails', async () => {
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+        pipeline.load('http://host/a.mpd', CLEARKEY, { headers: HEADERS });
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalled());
+
+        shaka.error({ severity: 2, category: 1, code: 1001, data: ['http://host/a.mpd', 403, 'denied', {}, 0] });
+
+        expect(logs.join('\n')).toContain(
+          'event=playback.dash.error load=1 category=1 code=1001 status=403 request=manifest headers=authorization,other');
+        expect(pipeline.opts.onError).toHaveBeenCalledOnce();
+        expect(logs.filter(line => line.includes('event=playback.dash.error')).join('\n'))
+          .not.toContain('http://host/');
+      });
+
+      it('names a refused license request without the channel headers it never carried', async () => {
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+        pipeline.load('http://host/a.mpd', CLEARKEY, { headers: HEADERS });
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalled());
+
+        shaka.error({
+          severity: 2, category: 6, code: 6007,
+          data: [{ category: 1, code: 1001, data: ['http://host/license', 401, 'denied', {}, 2] }],
+        });
+
+        const line = logs.find(text => text.includes('event=playback.dash.error')) ?? '';
+        expect(line).toContain('category=6 code=6007 status=401 request=license');
+        expect(line).not.toContain('headers=');
+        expect(line).not.toContain('http://host/');
+      });
+
+      it('sends no channel header with HTTP headers off', async () => {
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+        pipeline.opts.headerPlayback = () => 'off';
+
+        pipeline.load('http://host/a.mpd', CLEARKEY, { headers: HEADERS });
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith('http://host/a.mpd'));
+        expect(shaka.send(0, 'http://host/a.mpd')).toEqual({});
+        expect(logs.join('\n')).not.toContain('event=playback.dash.headers');
+      });
+
+      it('logs a channel whose only headers a script cannot set', async () => {
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+
+        pipeline.load('http://host/a.mpd', CLEARKEY, { headers: REFERER });
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalled());
+        expect(shaka.send(0, 'http://host/a.mpd')).toEqual({});
+        expect(logs.join('\n')).toContain('event=playback.dash.headers load=1 sent=none withheld=referer');
+      });
+    });
+
+    describe('a ClearKey license server the MPD does not name', () => {
+      const KID = '00112233445566778899aabbccddeeff';
+      const KEY = 'ffeeddccbbaa99887766554433221100';
+      const SERVER = {
+        'inputstream.adaptive.drm_legacy': 'org.w3.clearkey|http://host/license|X-Some-Token=abc123',
+      };
+      const protectedMpd = (scheme: string) => mpd(scheme).replace('<MPD ',
+        '<MPD xmlns:cenc="urn:mpeg:cenc:2013" ').replace('<AdaptationSet contentType="video" mimeType="video/mp4">',
+        '<AdaptationSet contentType="video" mimeType="video/mp4"><ContentProtection'
+          + ' schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"'
+          + ' cenc:default_KID="00112233-4455-6677-8899-aabbccddeeff"/>');
+      let license: Response;
+      let licenseBodies: string[];
+
+      beforeEach(() => {
+        license = new Response(JSON.stringify({
+          keys: [{ kty: 'oct', kid: 'ABEiM0RVZneImaq7zN3u_w', k: '_-7dzLuqmYh3ZlVEMyIRAA' }], type: 'temporary',
+        }));
+        licenseBodies = [];
+      });
+
+      function serve(manifest: string): void {
+        vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+          if (url !== 'http://host/license') return new Response(manifest);
+          licenseBodies.push(String(init?.body));
+          return license;
+        }));
+      }
+
+      it('asks the server for the MPD\'s key IDs and plays with the keys', async () => {
+        serve(protectedMpd(PLAYREADY_SCHEME));
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+
+        pipeline.load('http://host/a.mpd', SERVER);
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith('http://host/a.mpd'));
+        expect(licenseBodies.map(body => JSON.parse(body))).toEqual([
+          { kids: ['ABEiM0RVZneImaq7zN3u_w'], type: 'temporary' },
+        ]);
+        expect(shaka.configs[0].drm).toEqual({
+          preferredKeySystems: ['org.w3.clearkey'], servers: {}, clearKeys: { [KID]: KEY },
+        });
+        const text = logs.join('\n');
+        expect(text).toContain('event=playback.dash.clearkey.keys load=1 outcome=ok kids=1 keys=1');
+        expect(text).not.toContain(KEY);
+        expect(text).not.toContain('_-7dzLuqmYh3ZlVEMyIRAA');
+      });
+
+      it('leaves Shaka the server when the request fails', async () => {
+        serve(protectedMpd(WIDEVINE_SCHEME));
+        license = new Response('denied', { status: 403 });
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+
+        pipeline.load('http://host/a.mpd', SERVER);
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith('http://host/a.mpd'));
+        expect(shaka.configs[0].drm).toEqual({
+          preferredKeySystems: ['org.w3.clearkey'], servers: { 'org.w3.clearkey': 'http://host/license' },
+        });
+        expect(logs.join('\n')).toMatch(
+          /event=playback\.dash\.clearkey\.keys load=1 outcome=failed reason=http_403 kids=1 elapsedMs=\d+ fallback=shaka_server/);
+      });
+
+      it('aborts a pending key request when another channel loads', async () => {
+        let licenseSignal: AbortSignal | undefined;
+        vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+          if (url !== 'http://host/license') return Promise.resolve(new Response(protectedMpd(PLAYREADY_SCHEME)));
+          licenseSignal = init?.signal ?? undefined;
+          return new Promise<Response>((_resolve, reject) => {
+            licenseSignal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+          });
+        }));
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+
+        pipeline.load('http://host/a.mpd', SERVER);
+        await vi.waitFor(() => expect(licenseSignal).toBeDefined());
+        pipeline.load('http://host/b.mpd', {
+          'inputstream.adaptive.drm_legacy': `org.w3.clearkey|${KID}:${KEY}`,
+        });
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith('http://host/b.mpd'));
+        expect(licenseSignal?.aborted).toBe(true);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(shaka.load).not.toHaveBeenCalledWith('http://host/a.mpd');
+        expect(logs.join('\n')).not.toContain('event=playback.dash.clearkey.keys load=1');
+      });
+
+      it('leaves an MPD that names ClearKey to Shaka', async () => {
+        serve(protectedMpd('e2719d58-a985-b3c9-781a-b030af78d30e'));
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+
+        pipeline.load('http://host/a.mpd', SERVER);
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith('http://host/a.mpd'));
+        expect(licenseBodies).toEqual([]);
+        expect(shaka.configs[0].drm).toEqual({
+          preferredKeySystems: ['org.w3.clearkey'], servers: { 'org.w3.clearkey': 'http://host/license' },
+        });
+      });
     });
 
     it('keeps an MPD with an unknown DRM scheme off Luna', async () => {

@@ -168,7 +168,7 @@ eviction algorithm.
 | `stream-mime-cache` | `key` | `expiresAt`, `lastAccessedAt` | Normalized provider route mapped to detected MIME and probe time; accounted and evicted in the `catalog` category |
 | `subtitle-cache` | `key` | `expiresAt`, `lastAccessedAt` | Provider/result key and downloaded SRT, WebVTT, ASS, or SSA text |
 | `channel-health-cache` | `key` | `expiresAt`, `lastAccessedAt` | Per-channel healthy, suspect, or unavailable status from the latest stream check |
-| `search-index-cache` | `key` | `expiresAt`, `lastAccessedAt` | Folded Search text of one playlist, guide, or catalog cache record, keyed by source store, source key, source timestamp, and index format; one string plus `Uint32Array` offsets. A playlist index also holds each channel's tvg id, name, playlist ids, and channel key, and a guide index its channel names and aliases, so the worker matches channels to the guide without the page. Written by the app worker after the page reserves room; clearing a source store removes its indexes |
+| `search-index-cache` | `key` | `expiresAt`, `lastAccessedAt` | Folded Search text of one playlist, guide, or catalog cache record, keyed by source store, source key, source timestamp, and index format; one string plus `Uint32Array` offsets. A playlist index also holds each channel's tvg id, name, playlist ids, and channel key, and a guide index its channel names and aliases, so the worker matches channels to the guide without the page. Clearing a source store removes its indexes |
 | `cache-meta` | `category` | None | `{bytes, entries, updatedAt}` for `playlist`, `epg`, `catalog`, `subtitle`, `health`, `search`, and `total` |
 
 Known `catalog-cache` key families are:
@@ -214,6 +214,13 @@ concurrent updates cannot apply byte deltas to stale metadata. If metadata is
 missing or predates this envelope, the app scans all cache stores and rebuilds
 it.
 
+When the worker holds a new source, it can save the Search index in the
+source transaction. Movies and series each include their categories when
+available. This normally takes four cache transactions for one playlist,
+one guide, movies, and series. Category-only requests, missing indexes,
+quota recovery, and user data are independent. A matching catalog and its
+categories renew together without rewriting their contents.
+
 The combined playlist uses the key `combined-v5` and an
 FNV-1a signature of the configured playlist JSON. A source edit therefore
 invalidates a structurally valid but now unrelated parsed playlist. Changing
@@ -224,8 +231,8 @@ are parsed again from the source once.
 
 | Category | Refresh setting | Read behavior |
 | --- | --- | --- |
-| Playlist | Off, 1, 3, 6, 12, or 24 hours; default 6 | Requires the current cache key, a matching source signature, and non-empty channels. Startup uses a matching cache at any age; the current setting is compared with the stored timestamp to schedule the next refresh, which runs at once in the background when the cache is overdue. Off keeps a matching cache until its source configuration changes or the user refreshes all data |
-| Program guide | Off, 1, 3, 6, 12, or 24 hours; default 6 | Each source retains its own timestamp. Off stops periodic refresh and ignores age, but a missing or structurally invalid source is still downloaded once so a cold cache can populate |
+| Playlist | Off, 1, 3, 6, 12, or 24 hours; default 6 | Requires the current cache key, a matching source signature, and non-empty channels. Startup uses a matching cache at any age; the current setting is compared with the last refresh time to schedule the next refresh, which runs at once in the background when the cache is overdue. If sources, guides, and channels match the stored chunks exactly and in order, only the refresh, access, and expiry times change. The chunks, their timestamp, and the Search index stay. A missing or mismatched chunk rewrites the whole list. Off keeps a matching cache until its source configuration changes or the user refreshes all data |
+| Program guide | Off, 1, 3, 6, 12, or 24 hours; default 6 | Each source retains its own timestamp and last refresh time. A refresh that repeats the guide held in memory from that record, filter included, compares it with the stored blocks. An exact match updates only the refresh, access, and expiry times, keeping the record, its timestamp, and its Search index. Off stops periodic refresh and ignores age, but a missing or structurally invalid source is still downloaded once so a cold cache can populate |
 | Xtream catalog | 1, 3, 6, 12, or 24 hours; default 6 | Callers compare each entry's timestamp with the current setting. An expired list (categories, category items, or the whole Search catalog) is returned at once and re-fetched in the background for the next open; an expired detail is re-fetched before it is shown. There is no Off option, so Movies, Series, and Search cannot remain permanently stale |
 | Media probe | No expiry | Stored in the catalog category and still subject to LRU/budget cleanup |
 | Stream MIME probe | 7 days | Expired reads become misses; records participate in catalog LRU and accounting |
@@ -233,8 +240,9 @@ are parsed again from the source once.
 | Channel health result | 30 days | Expired results are discarded; a new health check replaces results for checked channels |
 | Search index | 7 days | Used only while its source record's key, timestamp, and the index format still match; otherwise rebuilt from the source record. Built ahead of Search while the UI is idle after startup and after each playlist, guide, catalog, or account change |
 
-Reads update `lastAccessedAt` in a best-effort follow-up transaction. Failure to
-write this bookkeeping does not turn a valid cache hit into a miss.
+Reads update eviction order in memory for the current record version only.
+They do not write to storage. A new session starts from the access times
+recorded when the entries were written or renewed.
 
 ### Refresh scheduling
 
@@ -265,6 +273,32 @@ Xtream credentials and source URLs are stored in the app's private webOS
 storage. They are isolated from other normal TV apps, but the app does not add
 its own encryption layer.
 
+### Program guide size limit
+
+One guide parse keeps at most `CONFIG.EPG.MAX_RETAINED_PROGRAMMES` programs
+(120,000), so a five-figure channel count cannot exhaust a TV's memory. Past
+the limit the guide keeps the programs nearest the present: one airing now
+first, then the others by how far they start ahead or ended ago, an ended one
+counting `CONFIG.EPG.RETAINED_PAST_WEIGHT` (2) times as far. A full guide
+therefore holds about twice as many hours ahead as behind, whether the feed
+lists its programs by time or by channel, and the channels late in the feed
+still show what is on. The parse reads the feed once; a program it gives back
+is freed as it goes.
+
+A guide that hit the limit logs `event=epg.budget.exhausted` and is shown but
+not cached. It is fetched again on its refresh schedule, when the channel
+selection changes, since hiding channels lets the same limit cover more of the
+rest, and before the hours it kept run out: an hour
+(`CONFIG.EPG.TRUNCATED_REFRESH_LEAD_MS`) before the latest start it could have
+kept, which for a feed that has gone stale lies past its real end, so the
+schedule comes first. That fetch waits at least
+`CONFIG.EPG.TRUNCATED_REFRESH_MIN_MS` (2 hours) after the previous one, since
+a very large feed keeps only an hour or two and reloading it more often would
+stall playback; its now and next may stay blank for a while until then. A
+refresh that fails is retried no sooner than `CONFIG.EPG.INCOMPLETE_RETRY_MS`.
+With the refresh schedule off, the refetch waits for the next time the Guide
+opens or the app starts, as it does for a guide whose feed ended early.
+
 ## Why the app uses a cache
 
 Program guides and catalogs can be much larger than settings or favorites.
@@ -291,8 +325,8 @@ breakdown:
 - Search index
 
 The second number is a **soft cache budget**, not reserved or currently used
-space. For example, `1.8 MiB / 75 MiB` means the managed cache currently uses
-about 1.8 MiB and may grow toward a 75 MiB target.
+space. For example, `1.8 MiB / 105 MiB` means the managed cache currently uses
+about 1.8 MiB and may grow toward a 105 MiB target.
 
 The budget follows the per-app quota webOS grants, which depends on the free
 space left on the TV, so it differs between TV models and over time. How the
@@ -300,7 +334,7 @@ app reads that quota depends on the engine:
 
 | Engine | Quota source | `share` |
 | --- | --- | --- |
-| Chromium 61+ (webOS 5 and later) | `navigator.storage.estimate()` | 0.5 |
+| Chromium 61+ (webOS 5 and later) | `navigator.storage.estimate()` | 0.7 |
 | Chromium 53 (webOS 4) | `navigator.webkitTemporaryStorage.queryUsageAndQuota()` | 0.25 |
 
 ```text
@@ -308,7 +342,7 @@ budget = min(floor(reportedQuota * share), 1 GiB)
 ```
 
 For example, on webOS 5 and later a quota of about 150 MiB gives a budget of
-75 MiB.
+105 MiB.
 
 On webOS 4 the quota is only a few MiB, and writes start failing well before
 it is reached. The API also reports no usage, so the app cannot tell how full
@@ -345,7 +379,9 @@ Cleanup removes data in this order:
 
 A Search index never causes other data to be removed: it replaces older
 indexes of the same source and is skipped when it would take more than 10% of
-the room left in the budget. A failed index write is dropped without a retry.
+the room left in the budget. If the combined write exceeds quota, the
+worker retries the source alone. Search can rebuild a missing index later
+and reserve space for it separately.
 
 This order favors quick startup and live TV while discarding content that is
 usually cheap to download again. Cleanup ahead of a write stops before the

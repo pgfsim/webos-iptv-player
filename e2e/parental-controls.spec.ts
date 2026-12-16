@@ -3,6 +3,7 @@ import {
   test,
   expect,
   enterTab,
+  fakePhoneSetup,
   isChromium53,
   neuterVideo,
   readUserDataStore,
@@ -12,8 +13,12 @@ import {
   seedPlaylist,
   scrollAndRender,
   afterQueuedTasks,
+  holdVideoReady,
+  trackWorkerTasks,
+  workerTasks,
 } from './helpers';
 import type { Page, Request } from '@playwright/test';
+import { startFaultServer } from './fixtures/fault-server';
 
 async function openManagerWithNewPin(page: Page): Promise<void> {
   await neuterVideo(page);
@@ -163,6 +168,63 @@ test('protects a live group and unlocks deferred playback with the PIN', async (
   await expect(page.locator('#view-player')).toBeVisible();
 });
 
+test('upload changes update parental sources without losing the browsed group and channel', async ({ page }) => {
+  await fakePhoneSetup(page);
+  await openManagerWithNewPin(page);
+  await expect(page.locator('[data-parental-group="0"]')).toHaveClass(/\bfocused\b/);
+  await page.keyboard.press('ArrowDown');
+  await expect(page.locator('[data-parental-item]')).toContainText('Channel Two');
+  await page.keyboard.press('ArrowRight');
+  const item = page.locator('[data-parental-item].focused');
+  await expect(item).toContainText('Channel Two');
+
+  const list = 'http://127.0.0.1:9999/uploads';
+  const url = `${list}/ch3.m3u`;
+  await page.route(url, route => route.fulfill({ body: '#EXTM3U\n#EXTINF:-1 group-title="Other",Charlie\nhttp://host/c' }));
+  const sync = async (revision: number | null) => {
+    await page.route(list, route => route.fulfill({ json: revision === null ? []
+      : [{ id: 'ch3', name: 'Playlist 3', count: 1, createdAt: revision, url }] }));
+    const loaded = page.waitForEvent('console', m => m.text().includes('[App] loadData:'));
+    await page.evaluate(() => (window as unknown as { __phonePush__: (event: unknown) => void })
+      .__phonePush__({ event: 'uploads-changed' }));
+    await loaded;
+  };
+  await sync(1);
+  await expect(item).toContainText('Channel Two');
+  await expect(page.locator('[data-parental-group].active')).toContainText('Movies');
+  const source = page.locator('[data-parental-source]').filter({ hasText: 'Playlist 3' });
+  await expect(source).toBeVisible();
+  await source.click();
+  await expect(page.locator('[data-parental-item]')).toContainText('Charlie');
+  // A failed replacement retains the old channels, not approval for the new file.
+  await page.route(url, route => route.fulfill({ status: 503 }), { times: 1 });
+  await sync(2);
+  await expect(source.locator('strong')).toHaveText('Locked');
+  await expect(page.locator('[data-parental-item]')).toContainText('Charlie');
+  await sync(null);
+  await expect(page.locator('[data-parental-source]')).toHaveCount(0);
+  await expect(page.locator('[data-parental-group].active')).toContainText('News');
+  await expect(page.locator('[data-parental-item]')).toContainText('Channel One');
+});
+
+test('a phone change that reloads the channels cancels a pending unlock', async ({ page }) => {
+  const phone = await fakePhoneSetup(page);
+  await openManagerWithNewPin(page);
+  const prompt = page.locator('.parental-pin-prompt');
+  const news = page.locator('[data-parental-group]').filter({ hasText: 'News' });
+  await news.click();
+  await expect(news).toContainText('Locked');
+  await leaveLocked(page);
+  await enterTab(page, 'live');
+  await page.locator('.channel-main .channel-item').first().click();
+  await expect(prompt).toBeVisible();
+
+  await phone([{ id: 1, type: 'manual-epg-sources', sources: [{ url: 'http://host/e.xml', playlistIds: ['p1'] }] }]);
+  await expect(prompt).toBeHidden();
+  await liveLoaded(page);
+  await expect(page.locator('#view-player')).toBeHidden();
+});
+
 test('a source added after turning on stays locked until the manager opens it', async ({ page }) => {
   await openManagerWithNewPin(page);
   await leaveLocked(page);
@@ -174,7 +236,11 @@ test('a source added after turning on stays locked until the manager opens it', 
 
   await enterTab(page, 'settings');
   await page.locator('#add-playlist').click();
+  // Clicked as a viewer would, so the ring moves with the caret: fill()
+  // alone moves only the caret, leaving two rings on screen.
+  await page.locator('.playlist-name').last().click();
   await page.locator('.playlist-name').last().fill('Second');
+  await page.locator('.playlist-url').last().click();
   await page.locator('.playlist-url').last().fill('http://host.example.com/second.m3u');
   await page.locator('.playlist-url').last().blur();
   await page.evaluate(() => {
@@ -407,25 +473,38 @@ test('locks and unlocks everything in a group from the item column', async ({ pa
   await expect(items.locator('.parental-exception')).toHaveCount(0);
 });
 
-test('lists live playlists in a column and switches the Xtream account from the avatar', async ({ page }) => {
+test('shows only the selected account, and its avatar switches the whole app', async ({ page }) => {
   await seedVodAccount(page);
+  const live = (name: string, group: string) =>
+    `#EXTM3U\n#EXTINF:-1 group-title="${group}",${name}\nhttp://streams.example.com/${name.replace(/ /g, '')}.m3u8\n`;
+  await page.route('**/get.php*', route => route.fulfill({
+    status: 200,
+    contentType: 'application/x-mpegurl',
+    body: route.request().url().includes('username=v') ? live('Y One', 'Y Group') : live('X One', 'X Group'),
+  }));
+  await page.route('**/list.m3u', route =>
+    route.fulfill({ status: 200, contentType: 'application/x-mpegurl', body: live('L One', 'L Group') }));
+  // No live catalog: every channel the playlist lists stays.
+  await page.route(url => url.pathname.endsWith('/player_api.php')
+    && url.searchParams.get('action') === 'get_live_streams', route =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }));
   await page.addInitScript(() => {
     const playlists = JSON.parse(localStorage.getItem('iptv_playlists') ?? '[]');
+    playlists.unshift({ id: 'm1', name: 'List', url: 'http://host.example.com/list.m3u', source: 'url' });
     playlists.push({ id: 'x2', name: 'Y Account', url: 'http://host.example.com:8080',
       source: 'xtream', xtream: { username: 'v', password: 'q' } });
     localStorage.setItem('iptv_playlists', JSON.stringify(playlists));
   });
+  const events: string[] = [];
+  page.on('console', msg => events.push(msg.text()));
   await page.goto('/');
-  await enterTab(page, 'settings');
-  await page.locator('#manage-parental-controls').click();
-  const prompt = page.locator('.parental-pin-prompt');
-  await prompt.locator('.parental-pin-input').fill('1234');
-  await expect(prompt.locator('h2')).toContainText('Confirm');
-  await prompt.locator('.parental-pin-input').fill('1234');
+  await liveLoaded(page);
+  await createPinFromSettings(page);
 
   const view = page.locator('#view-parental-controls');
   const playlists = view.locator('.parental-column-source [data-parental-source]');
-  await expect(playlists).toHaveText([/X Account/, /Y Account/]);
+  const groups = view.locator('[data-parental-group]');
+  await expect(playlists).toHaveText([/List/, /X Account/]);
   await expect(view.locator('.parental-account-name')).toHaveText('X Account');
 
   // The header rule ends on the groups column's divider, clear of the avatar.
@@ -435,21 +514,29 @@ test('lists live playlists in a column and switches the Xtream account from the 
   }));
   expect(Math.abs(edges.rule - edges.divider)).toBeLessThanOrEqual(1);
 
-  // Picking an account in Live selects its playlist.
+  await playlists.filter({ hasText: 'X Account' }).click();
+  await expect(groups).toHaveText([/X Group/]);
+
   await view.locator('.account-avatar').click();
   // Only the manager's own switcher answers, not the tab bar's.
   await expect(page.locator('.tab-bar-account .account-menu')).toHaveCount(0);
   await view.locator('.account-menu-item[data-account-id="x2"]').click();
   await expect(view.locator('.account-menu')).toHaveCount(0);
   await expect(view.locator('.parental-account-name')).toHaveText('Y Account');
+  await expect(playlists).toHaveText([/List/, /Y Account/]);
   await expect(playlists.filter({ hasText: 'Y Account' })).toHaveClass(/\bactive\b/);
+  await expect(groups).toHaveText([/Y Group/]);
+  await expect(page.locator('.tab-bar-account .account-avatar')).toHaveText('Y');
+  await expect(view).toBeVisible();
+  expect(events.filter(text => text.includes('event=xtream.account.switched')))
+    .toEqual([expect.stringContaining('reload=true relock=false')]);
 
   // Movies has one source per account, so the playlist column goes away.
   await view.locator('#parental-kind [data-value="vod"]').click();
   await expect(view.locator('#parental-kind [data-value="vod"]')).toHaveClass(/\bactive\b/);
   await expect(view.locator('.parental-column-source')).toHaveCount(0);
   await expect(view.locator('.parental-column-group h3')).toHaveText('Categories');
-  await expect(view.locator('[data-parental-group]').filter({ hasText: 'Cat A' })).toBeVisible();
+  await expect(groups.filter({ hasText: 'Cat A' })).toBeVisible();
 
   // Back closes the menu without leaving the manager.
   await view.locator('.account-avatar').click();
@@ -457,6 +544,132 @@ test('lists live playlists in a column and switches the Xtream account from the 
   await page.keyboard.press('Escape');
   await expect(view.locator('.account-menu')).toHaveCount(0);
   await expect(view).toBeVisible();
+});
+
+test('lists a disabled account like a disabled playlist, without its catalogs', async ({ page }) => {
+  await seedVodAccount(page);
+  await page.addInitScript(() => {
+    const playlists = JSON.parse(localStorage.getItem('iptv_playlists') ?? '[]');
+    playlists.push({ id: 'x2', name: 'Y Account', url: 'http://host.example.com:8080',
+      source: 'xtream', xtream: { username: 'v', password: 'q' } });
+    playlists.push({ id: 'x3', name: 'Z Account', url: 'http://host.example.com:8080',
+      source: 'xtream', xtream: { username: 'w', password: 'r' }, enabled: false });
+    localStorage.setItem('iptv_playlists', JSON.stringify(playlists));
+  });
+  await page.goto('/');
+  await liveLoaded(page);
+  await createPinFromSettings(page);
+
+  const view = page.locator('#view-parental-controls');
+  const playlists = view.locator('.parental-column-source [data-parental-source]');
+  await expect(playlists).toHaveText([/X Account/, /Z Account/]);
+  await expect(playlists.filter({ hasText: 'Z Account' })).toContainText('Disabled');
+  await expect(playlists.filter({ hasText: 'X Account' })).not.toContainText('Disabled');
+
+  await view.locator('.account-avatar').click();
+  await expect(view.locator('.account-menu-item')).toHaveCount(2);
+  await expect(view.locator('.account-menu-item[data-account-id="x3"]')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // Its playlist opens, but Movies stays the selected account's.
+  await playlists.filter({ hasText: 'Z Account' }).click();
+  await expect(playlists.filter({ hasText: 'Z Account' })).toHaveClass(/\bactive\b/);
+  await view.locator('#parental-kind [data-value="vod"]').click();
+  await expect(view.locator('.parental-account-name')).toHaveText('X Account');
+  await expect(view.locator('[data-parental-group]').filter({ hasText: 'Cat A' })).toBeVisible();
+});
+
+// Regression: a switch superseded by another ended the wait for the latest
+// one, and adopted its account from a half-loaded list, so a group that
+// arrived later was never locked.
+test('an account still loading after a superseded switch keeps late groups locked', async ({ page }) => {
+  const head = '#EXTM3U\n' + Array.from({ length: 3000 }, (_, i) =>
+    `#EXTINF:-1 group-title="Early",Early ${i}\nhttp://streams.example.com/e${i}.m3u8\n`).join('');
+  const body = head + '#EXTINF:-1 group-title="Late",Late One\nhttp://streams.example.com/late.m3u8\n';
+  const server = await startFaultServer((path) => {
+    if (path === '/get.php') {
+      return { headers: { 'content-type': 'application/x-mpegurl' }, body, stallAfterBytes: Buffer.byteLength(head) };
+    }
+    if (path === '/xmltv.php') return { headers: { 'content-type': 'application/xml' }, body: '<tv></tv>' };
+    return { headers: { 'content-type': 'application/json' }, body: '{}' };
+  });
+  let bravoCatalogs = 0;
+  let releaseBravo!: () => void;
+  const bravoGate = new Promise<void>(resolve => { releaseBravo = resolve; });
+  const live = (name: string, group: string) =>
+    `#EXTM3U\n#EXTINF:-1 group-title="${group}",${name}\nhttp://streams.example.com/${name.replace(/ /g, '')}.m3u8\n`;
+  // C's own server answers for it.
+  const examples = (url: URL) => url.hostname.endsWith('.example.com');
+  await page.route(url => examples(url) && url.pathname.endsWith('/get.php'), route => route.fulfill({
+    status: 200,
+    contentType: 'application/x-mpegurl',
+    body: route.request().url().includes('host2.example.com') ? live('B One', 'B Group') : live('A One', 'A Group'),
+  }));
+  await page.route(url => examples(url) && url.pathname.endsWith('/xmltv.php'), route =>
+    route.fulfill({ status: 200, contentType: 'application/xml', body: '<tv></tv>' }));
+  await page.route(url => examples(url) && url.pathname.endsWith('/player_api.php'), async route => {
+    const url = new URL(route.request().url());
+    // Bravo's live catalog stalls, so its load is still running at the switch.
+    if (url.hostname === 'host2.example.com' && url.searchParams.get('action') === 'get_live_streams') {
+      bravoCatalogs++;
+      await bravoGate;
+    }
+    await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }).catch(() => {});
+  });
+  await routeLiveManifest(page);
+  await page.addInitScript(() => {
+    if (localStorage.getItem('iptv_playlists')) return;
+    localStorage.setItem('iptv_playlists', JSON.stringify([
+      { id: 'x1', name: 'A Account', url: 'http://host.example.com:8080',
+        source: 'xtream', xtream: { username: 'u', password: 'p' } },
+      { id: 'x2', name: 'B Account', url: 'http://host2.example.com:8080',
+        source: 'xtream', xtream: { username: 'v', password: 'q' } },
+    ]));
+  });
+
+  try {
+    await page.goto('/');
+    await liveLoaded(page);
+    await createPinFromSettings(page);
+    // Added after the PIN, so it waits for the parent's review.
+    await page.evaluate((url) => {
+      const playlists = JSON.parse(localStorage.getItem('iptv_playlists') ?? '[]') as unknown[];
+      playlists.push({ id: 'x3', name: 'C Account', url, source: 'xtream', xtream: { username: 'w', password: 'r' } });
+      localStorage.setItem('iptv_playlists', JSON.stringify(playlists));
+    }, server.url(''));
+    await page.reload();
+    await liveLoaded(page);
+    await enterTab(page, 'settings');
+    await page.locator('#manage-parental-controls').click();
+    await page.locator('.parental-pin-prompt .parental-pin-input').fill('1234');
+
+    const view = page.locator('#view-parental-controls');
+    const groups = view.locator('[data-parental-group]');
+    await expect(groups).toHaveText([/A Group/]);
+    const pick = async (id: string): Promise<void> => {
+      await view.locator('.account-avatar').click();
+      await view.locator(`.account-menu-item[data-account-id="${id}"]`).click();
+      await expect(view.locator('.account-menu')).toHaveCount(0);
+    };
+    await pick('x2');
+    await expect.poll(() => bravoCatalogs).toBe(1);
+    // The switch stops Bravo's load, which ends while C's goes on.
+    const bravoEnded = page.waitForEvent('console', msg => msg.text().includes('[App] loadData:'));
+    await pick('x3');
+    await bravoEnded;
+    // The head of C's playlist has arrived.
+    await expect.poll(() => page.locator('.tab-bar-progress-fill').evaluate(
+      el => parseFloat((el as HTMLElement).style.transform.replace('scaleX(', '')) || 0)).toBeGreaterThan(0);
+    await afterQueuedTasks(page);
+    server.release();
+
+    await expect(groups).toHaveText([/Early/, /Late/]);
+    await expect(groups.filter({ hasText: 'Late' })).toContainText('Locked');
+    await expect(groups.filter({ hasText: 'Early' })).toContainText('Locked');
+  } finally {
+    releaseBravo();
+    await server.close();
+  }
 });
 
 test('the account menu opened from the D-pad shows one ring and Back returns it to the avatar', async ({ page }) => {
@@ -473,9 +686,9 @@ test('the account menu opened from the D-pad shows one ring and Back returns it 
 
   const view = page.locator('#view-parental-controls');
   const avatar = view.locator('.account-avatar');
-  await page.keyboard.press('ArrowDown');
+  // Up from the group column to the header tabs, then Right to the account avatar.
   for (let step = 0; step < 8 && !(await avatar.evaluate(el => el.classList.contains('focused'))); step++) {
-    await page.keyboard.press(step < 4 ? 'ArrowRight' : 'ArrowUp');
+    await page.keyboard.press(step < 4 ? 'ArrowUp' : 'ArrowRight');
   }
   await expect(avatar).toHaveClass(/\bfocused\b/);
 
@@ -599,6 +812,58 @@ test('a reminder launch for a hidden locked channel asks for the PIN and plays',
   await prompt.locator('.parental-pin-input').fill('1234');
   await expect(page.locator('#view-player')).toBeVisible();
   await expect(page.locator('#view-player')).toContainText('Channel One');
+});
+
+// Regression: a movie waiting for its PIN kept its prompt when a reminder
+// tuned a channel, and the PIN then went on with the movie over Live, whose
+// Back led to a Movies view already let go.
+test('a reminder tuning a channel drops a movie still waiting for its PIN', async ({ page }) => {
+  await neuterVideo(page);
+  await routeLiveManifest(page);
+  await routeVodCatalog(page, [{ category_id: '1', category_name: 'Cat A' }], () => [
+    { stream_id: 10, name: 'Movie One', stream_icon: '', container_extension: 'mp4', category_id: '1' },
+  ]);
+  await page.route('**/get.php*', route => route.fulfill({
+    status: 200, contentType: 'application/x-mpegurl',
+    body: '#EXTM3U\n#EXTINF:-1 group-title="News",Channel One\nhttp://streams.example.com/one.m3u8\n',
+  }));
+  // No live API answer, so the channels come from the M3U above.
+  await page.route('**/player_api.php*', route =>
+    (new URL(route.request().url()).searchParams.get('action') ?? '').startsWith('get_live')
+      ? route.fulfill({ status: 200, contentType: 'application/json', body: '{}' })
+      : route.fallback());
+  await page.goto('/');
+  await createPinFromSettings(page);
+  const view = page.locator('#view-parental-controls');
+  await view.locator('#parental-kind [data-value="vod"]').click();
+  const category = view.locator('[data-parental-group]').filter({ hasText: 'Cat A' });
+  // Cat A starts selected, so one click locks it.
+  await expect(category).toHaveClass(/\bactive\b/);
+  await category.click();
+  await expect(category).toContainText('Locked');
+  await leaveLocked(page);
+
+  await enterTab(page, 'movies');
+  const tile = page.locator('#view-movies .catalog-tile[data-item-id="10"]');
+  await expect(tile).toBeVisible();
+  await tile.click();
+  const play = page.locator('#view-movies [data-action="play"]');
+  await expect(play).toBeVisible();
+  await play.click();
+  const prompt = page.locator('.parental-pin-prompt');
+  await expect(prompt).toBeVisible();
+  await expect(prompt.locator('h2')).toContainText('Movie One');
+
+  await page.evaluate(() => {
+    const url = 'http://streams.example.com/one.m3u8';
+    let h = 0x811c9dc5;
+    for (let i = 0; i < url.length; i++) { h ^= url.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+    const reminderChannelKey = (h >>> 0).toString(16).padStart(8, '0');
+    document.dispatchEvent(new CustomEvent('webOSRelaunch', { detail: { reminderChannelKey } }));
+  });
+  await expect(page.locator('#view-player')).toBeVisible();
+  await expect(page.locator('#view-player')).toContainText('Channel One');
+  await expect(prompt).toBeHidden();
 });
 
 test('removing a source with locks asks for the PIN', async ({ page }) => {
@@ -862,6 +1127,8 @@ for (const key of ['ArrowLeft', 'Enter'] as const) {
     await view.locator('[data-parental-group]').filter({ hasText: 'Cat A' }).click();
     await expect(view.locator('[data-parental-item]').first()).toContainText('Movie 0');
     await page.mouse.move(0, 0);
+    // First key unconceals the clicked group; second Right enters the items column.
+    await page.keyboard.press('ArrowRight');
     await page.keyboard.press('ArrowRight');
     for (let step = 0; step < 5; step++) await page.keyboard.press('ArrowDown');
     await expect(view.locator('[data-parental-item].focused')).toHaveAttribute('data-parental-item', '5');
@@ -922,6 +1189,7 @@ test('a focused row scrolled away and back by the wheel still shows its ring', a
   await view.locator('[data-parental-group]').filter({ hasText: 'Cat A' }).click();
   await expect(view.locator('[data-parental-item]').first()).toContainText('Movie 0');
   await page.mouse.move(0, 0);
+  await page.keyboard.press('ArrowRight');
   await page.keyboard.press('ArrowRight');
   for (let step = 0; step < 5; step++) await page.keyboard.press('ArrowDown');
   const row = view.locator('[data-parental-item="5"]');
@@ -986,6 +1254,7 @@ test('Down from a scrolled-away last item leaves the list as it would in view', 
   await page.mouse.move(0, 0);
   await expect(view.locator('[data-parental-item]').first()).toContainText('Movie 0');
   await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowRight');
   for (let step = 0; step < 39; step++) await page.keyboard.press('ArrowDown');
   await expect(last).toHaveClass(/\bfocused\b/);
   const focusedKey = () => page.evaluate(() =>
@@ -993,7 +1262,7 @@ test('Down from a scrolled-away last item leaves the list as it would in view', 
 
   await page.keyboard.press('ArrowDown');
   const inView = await focusedKey();
-  expect(inView).not.toBe('vod:x1:40');
+  expect(inView).toBe('parental:back');
   await page.keyboard.press('ArrowUp');
   await expect(last).toHaveClass(/\bfocused\b/);
 
@@ -1424,8 +1693,15 @@ test('Lock now from the bar resumes Live on a row still shown', async ({ page })
 
 test('the pointer on the account menu keeps one ring, and Back returns to the avatar', async ({ page }) => {
   await seedVodAccount(page);
+  await page.route('**/list.m3u', route => route.fulfill({
+    status: 200,
+    contentType: 'application/x-mpegurl',
+    body: '#EXTM3U\n#EXTINF:-1 group-title="L Group",L One\nhttp://streams.example.com/l.m3u8\n',
+  }));
   await page.addInitScript(() => {
     const playlists = JSON.parse(localStorage.getItem('iptv_playlists') ?? '[]');
+    // Only the selected account shows, so the playlist column needs an M3U.
+    playlists.unshift({ id: 'm1', name: 'List', url: 'http://host.example.com/list.m3u', source: 'url' });
     playlists.push({ id: 'x2', name: 'Y Account', url: 'http://host.example.com:8080',
       source: 'xtream', xtream: { username: 'v', password: 'q' } });
     localStorage.setItem('iptv_playlists', JSON.stringify(playlists));
@@ -1572,7 +1848,10 @@ test('Find with AI suggests groups to review, and locks only what the parent pic
   await expect(view.locator('[data-parental-group]', { hasText: 'Cat Bravo' }).locator('strong.is-locked')).toHaveCount(1);
   await expect(view.locator('[data-parental-group]', { hasText: 'Cat Charlie' }).locator('strong.is-locked')).toHaveCount(0);
 
-  // A dismissed suggestion stays dismissed after the manager reopens.
+  // A dismissed suggestion stays dismissed after the manager reopens. The
+  // reload waits for the write, which a reload would otherwise abort.
+  await expect.poll(async () => (await readUserDataStore<{ dismissedSuggestions: string[] }>(
+    page, 'parental-control'))[0]?.value.dismissedSuggestions.length).toBe(1);
   await page.reload();
   await enterTab(page, 'settings');
   await page.locator('#manage-parental-controls').click();
@@ -2191,4 +2470,65 @@ test('a likely tag keeps its spacing whatever the stylesheet order', async ({ pa
   // The shared badge rule, loaded again after this dialog's stylesheet.
   await page.addStyleTag({ content: '.epg-mapping-ai, .suggestion-review-tags em.is-accent { margin-right: 10px; }' });
   expect(await tag.evaluate(el => getComputedStyle(el).marginRight)).toBe('0px');
+});
+
+// Regression: relocking on a detail a resumed Search opened (its box closed by
+// playback) left that Search's tiles showing the title unlocked on Back.
+test('relocking on a detail Search opened shows the title locked back in Search', async ({ page }) => {
+  await holdVideoReady(page);
+  await routeLiveManifest(page);
+  await seedVodAccount(page);
+  await trackWorkerTasks(page);
+  await page.goto('/');
+  await createPinFromSettings(page);
+  await page.locator('#view-parental-controls #parental-kind [data-value="vod"]').click();
+  const group = page.locator('#view-parental-controls [data-parental-group]').filter({ hasText: 'Cat A' });
+  await group.click();
+  await expect(group).toContainText('Locked');
+  await chooseOption(page, 'parental-duration', '5-minutes');
+  await page.locator('[data-parental-back]').click();
+
+  await enterTab(page, 'search');
+  const input = page.locator('.tab-bar-search-input');
+  // A query without other spellings: no settled expansion reruns it later.
+  await input.fill('one');
+  const tile = page.locator('#view-search .catalog-tile[data-stream-id="10"]');
+  await expect(tile.locator('.lock-badge.is-unlocked')).toHaveCount(1);
+  const open = async (): Promise<void> => {
+    await tile.evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
+    await page.keyboard.press('Enter');
+  };
+  await input.press('ArrowDown');
+  await open();
+  const play = page.locator('#view-movies .detail-btn-primary');
+  await expect(play).toBeVisible();
+  const ended: string[] = [];
+  page.on('console', (msg) => { if (msg.text().includes('event=worker.lifecycle.terminated')) ended.push(msg.text()); });
+  await play.click();
+  await expect(page.locator('#view-player')).toBeVisible();
+  // Playback let the worker go, so the resumed Search rebuilds its index
+  // and then posts its query once more.
+  await expect.poll(() => ended.length).toBeGreaterThan(0);
+  await remoteKey(page, 461);
+  await expect(play).toBeVisible();
+  const before = (await workerTasks(page)).posted.length;
+  await remoteKey(page, 461);
+  await expect(page.locator('#view-search')).toBeVisible();
+  // That query answered and its results rendered: a lock change finds
+  // nothing else about to repaint the tiles.
+  await expect.poll(async () => (await workerTasks(page)).posted.slice(before)).toContain('search.query');
+  await expect.poll(async () => (await workerTasks(page)).openSearch).toBe(0);
+  await expect(page.locator('#view-search .search-view[data-search-partial="false"]')).toHaveCount(1);
+  await expect(tile.locator('.lock-badge.is-unlocked')).toHaveCount(1);
+  await open();
+  await expect(play).toBeVisible();
+  await expect(page.locator('.tab-bar-search.expanded')).toHaveCount(0);
+
+  await page.locator('[data-lock-now]').click();
+  await expect(page.locator('[data-lock-now]')).toHaveCount(0);
+  await remoteKey(page, 40);
+  await remoteKey(page, 461);
+  await expect(page.locator('#view-search')).toBeVisible();
+  // Read at once: a later repaint must not be what shows the lock.
+  expect(await tile.locator('.lock-badge.is-locked').count()).toBe(1);
 });

@@ -5,55 +5,70 @@ import {
   transliterates,
   foldSearchText,
   namesHaveScript,
+  packedNamesHaveScript,
   preparedHaveScript,
   prepareFoldedSearchItem,
   rankExpanded,
-  rankPreparedNamesTopK,
   rankPreparedTopK,
   type PreparedNameSearchIndex,
   type PreparedSearchItem,
 } from '../utils/channel-search';
 import { CONFIG } from '../config';
-import { isPackedCatalog, unpackCatalog } from '../services/catalog-cache-codec';
-import { catalogConcealmentTest } from '../utils/catalog-concealment';
-import { shareCatalogFields } from './catalog-fields';
 import type { SeriesItem, VodItem } from '../types';
 import {
-  cacheEntryMetaId,
-  CACHE_META_STORE,
-  cacheRecordTimestamp,
-  SEARCH_INDEX_STORE,
-} from '../services/idb-schema';
-import {
   cachedChannelDocuments,
-  cachedNameDocuments,
   cachedProgrammeRuns,
   checkProgrammeRuns,
   foldDocuments,
   joinProgrammeRuns,
 } from './search-cache-documents';
 import { matchGuideRuns, type CachedChannelSource } from './search-guide-match';
+import { SearchCacheError, type CachedRecord, type SearchCacheReader } from './search-cache-reader';
+import type { SourceIndex } from './search-source-index';
 import {
-  SearchCacheError,
-  type CachedRecord,
-  type SearchCacheKey,
-  type SearchCacheReader,
-} from './search-cache-reader';
+  aiGenreMap,
+  catalogOp,
+  categoryTitles,
+  channelsOp,
+  exactTitles,
+  findProgrammes,
+  guardMask,
+  hiddenMask,
+  programmeTable,
+  ProgrammeReader,
+  vocabulary,
+  isPackedNames,
+  rankCatalogNames,
+  type AiGenreMap,
+  type CatalogList,
+  type CatalogNames,
+  type ChannelFacts,
+  type ProgrammeTable,
+} from './search-session-ops';
+import type { LiveProtection } from '../utils/live-protection';
 import {
-  buildSourceIndex,
-  parseSourceIndex,
-  sourceIndexCandidate,
-  sourceIndexKey,
-  sourceIndexPrefix,
-  sourceIndexRecord,
-  sourceIndexValue,
-  type SourceIndex,
-} from './search-source-index';
+  cachedCatalogNames,
+  failureReason,
+  foldedNames,
+  SharedSearchSources,
+  versionToken,
+  type CatalogView,
+  type LoadStats,
+  type ReadSource,
+} from './search-shared-sources';
 import type {
   CatalogMembersRequest,
   CatalogMembersResponse,
+  SearchAiGenres,
   SearchCacheRecord,
+  SearchCachedProgrammes,
+  SearchCatalogRequest,
+  SearchCatalogResponse,
+  SearchChannelsRequest,
+  SearchGuardRequest,
+  SearchChannelsResponse,
   SearchCatalogRecord,
+  SearchGuideProgrammes,
   SearchDeliveredItems,
   SearchIndexCandidate,
   SearchIndexChunk,
@@ -63,22 +78,40 @@ import type {
   SearchIndexResponse,
   SearchIndexSource,
   SearchIndexUnresolved,
+  SearchOwner,
   SearchProgrammeRuns,
+  SearchProgrammesRequest,
+  SearchProgrammesResponse,
   SearchPrewarmRequest,
   SearchPrewarmResponse,
-  SearchPrewarmSource,
   SearchQueryRequest,
   SearchQueryResponse,
   SearchRankedIndices,
+  SearchReleaseRequest,
+  SearchRulesRequest,
+  SearchVocabularyRequest,
+  SearchVocabularyResponse,
 } from './tasks';
 
-
-type ReadSource = (ref: SearchCacheKey) => Promise<CachedRecord | null>;
+const CATALOG_RECORD_STORE = 'catalog-cache';
 
 interface CatalogRead {
   source: 'movies' | 'series';
   record: SearchCatalogRecord;
   idField: 'streamId' | 'seriesId';
+}
+
+// Channel documents read from the playlist cache, which programmes join.
+interface SharedChannels {
+  documents: string[][];
+  source: CachedChannelSource;
+  items: PreparedSearchItem<number>[];
+}
+
+interface SharedProgrammes {
+  items: PreparedSearchItem<number>[];
+  runs: SearchProgrammeRuns | null;
+  table: ProgrammeTable | null;
 }
 
 // A posted name index takes precedence over the catalog record of its group.
@@ -93,36 +126,180 @@ function catalogReads(request: SearchIndexRequest): CatalogRead[] {
   return reads;
 }
 
+// The page's messages are untrusted input to the worker's shared state.
+function validSession(request: { owner?: unknown; sessionId?: unknown } | null | undefined): boolean {
+  if (!request || (request.owner !== 'search' && request.owner !== 'companion')) return false;
+  const id = request.sessionId;
+  return typeof id === 'number' && Number.isInteger(id) && id >= 0;
+}
+
+// The search index of every owner in the worker. Each owner's session is
+// isolated; what they read from the cache is shared.
 export class SearchWorkerIndex {
-  private sessionId: number | null = null;
+  private readonly shared: SharedSearchSources;
+  private readonly sessions = new Map<SearchOwner, SearchWorkerSession>();
+  // The latest parental rules the page announced.
+  private rulesEpoch: string | null = null;
+
+  constructor(cache: SearchCacheReader | null = null) {
+    this.shared = new SharedSearchSources(cache);
+  }
+
+  index(request: SearchIndexRequest): SearchIndexResponse | Promise<SearchIndexResponse> {
+    if (!validSession(request)) return { accepted: false };
+    this.shared.forgetOffers(request.reoffer);
+    let session = this.sessions.get(request.owner);
+    if (!session) {
+      if (!request.reset) return { accepted: false };
+      session = new SearchWorkerSession(this.shared, request.owner);
+      this.sessions.set(request.owner, session);
+    }
+    return session.index(request);
+  }
+
+  query(request: SearchQueryRequest): SearchQueryResponse | null | Promise<SearchQueryResponse | null> {
+    if (!validSession(request)) return null;
+    const session = this.sessions.get(request.owner);
+    return session ? this.underRules(request, () => session.query(request)) : null;
+  }
+
+  programmes(request: SearchProgrammesRequest): SearchProgrammesResponse | null | Promise<SearchProgrammesResponse | null> {
+    const session = validSession(request) ? this.sessions.get(request.owner) : undefined;
+    return session ? this.underRules(request, () => session.programmesFor(request)) : null;
+  }
+
+  vocabulary(request: SearchVocabularyRequest): SearchVocabularyResponse | null | Promise<SearchVocabularyResponse | null> {
+    const session = validSession(request) ? this.sessions.get(request.owner) : undefined;
+    return session ? this.underRules(request, () => session.vocabularyOf(request)) : null;
+  }
+
+  setGuard(request: SearchGuardRequest): boolean | Promise<boolean> {
+    const session = validSession(request) ? this.sessions.get(request.owner) : undefined;
+    return session ? session.setGuard(request) : false;
+  }
+
+  channels(request: SearchChannelsRequest): SearchChannelsResponse | null | Promise<SearchChannelsResponse | null> {
+    const session = validSession(request) ? this.sessions.get(request.owner) : undefined;
+    return session ? this.underRules(request, () => session.channelsOf(request)) : null;
+  }
+
+  catalog(request: SearchCatalogRequest): SearchCatalogResponse | null | Promise<SearchCatalogResponse | null> {
+    const session = validSession(request) ? this.sessions.get(request.owner) : undefined;
+    return session ? this.underRules(request, () => session.catalogOf(request)) : null;
+  }
+
+  /** The parental rules changed on the page: a request still queued under older ones answers nothing. */
+  rules(request: SearchRulesRequest): void {
+    if (request && typeof request.epoch === 'string') this.rulesEpoch = request.epoch;
+  }
+
+  // A request found under rules the page has since left answers nothing,
+  // checked again once its answer is in, as the rules may change meanwhile.
+  private underRules<T>(request: { rulesEpoch?: string }, run: () => T | null | Promise<T | null>): T | null | Promise<T | null> {
+    const stale = (): boolean => request.rulesEpoch !== undefined && this.rulesEpoch !== null
+      && request.rulesEpoch !== this.rulesEpoch;
+    if (stale()) return null;
+    const result = run();
+    return result instanceof Promise ? result.then(answer => (stale() ? null : answer)) : result;
+  }
+
+  /** Keeps a catalog list whose cache write was refused, so a session can rank it as if it were cached. */
+  adoptCatalogList(key: string, timestamp: number, data: unknown, state?: { complete: boolean }): boolean {
+    if (!Array.isArray(data)) return false;
+    // Its completeness travels with it, as in a cached record, so a list
+    // missing categories is never taken for a whole one.
+    this.shared.retainCatalogRecord(CATALOG_RECORD_STORE, { key, timestamp, data, ...(state ? { state } : {}) }, true);
+    return true;
+  }
+
+  release(request: SearchReleaseRequest): SearchIndexResponse | Promise<SearchIndexResponse> {
+    if (!validSession(request)) return { accepted: false };
+    const session = this.sessions.get(request.owner);
+    return session ? session.release(request.sessionId) : { accepted: false };
+  }
+
+  prewarm(request: SearchPrewarmRequest): Promise<SearchPrewarmResponse> {
+    return this.shared.prewarm(request);
+  }
+
+  persist(request: SearchIndexPersistRequest): Promise<SearchIndexPersistResponse> {
+    return this.shared.persist(request);
+  }
+
+  /** The catalog list stored under `ref`, or null when it is gone or unreadable. */
+  catalogList(ref: SearchCacheRecord, exact = false): Promise<unknown[] | null> {
+    return this.shared.catalogList(ref, exact);
+  }
+
+  catalogMembers(request: CatalogMembersRequest): Promise<CatalogMembersResponse | null> {
+    return this.shared.catalogMembers(request);
+  }
+
+  /** Keeps a catalog record the worker just wrote, so search need not read it back. */
+  retainCatalogRecord(store: string, record: CachedRecord): void {
+    this.shared.retainCatalogRecord(store, record);
+  }
+
+  retainStoredIndex(index: SourceIndex): void {
+    this.shared.retainStoredIndex(index);
+  }
+}
+
+// One owner's index: its sources reference the shared values they came
+// from, and its requests run in their own order.
+class SearchWorkerSession {
+  sessionId: number | null = null;
   private channels: PreparedSearchItem<number>[] = [];
   // Folded channel documents, which cached programme documents are joined with.
   private channelDocuments: string[][] = [];
   // Where the channel documents came from, when the worker read them itself;
   // guide matching needs the fields behind them.
   private channelSource: CachedChannelSource | null = null;
+  // The channel documents as the page posted them, before folding.
+  private postedChannels: string[][] | null = null;
+  // The page's post those documents came from.
+  private channelsPost: number | null = null;
   private programmes: PreparedSearchItem<number>[] = [];
-  private movies = emptyNames();
-  private series = emptyNames();
+  // Where each programme came from, when the worker read them itself.
+  private programmeTable: ProgrammeTable | null = null;
+  private programmeReader: ProgrammeReader | null = null;
+  // The protected channels and the channels and programmes left visible, for the rules last asked with.
+  private guard: {
+    rules: LiveProtection;
+    channels: PreparedSearchItem<number>[];
+    mask: Uint8Array;
+    visible: PreparedSearchItem<number>[];
+    programmes: PreparedSearchItem<number>[];
+  } | null = null;
+  // Every channel the page found guarded, for the channels it posted.
+  private guardList: { token: string; protected: number[]; covered: number } | null = null;
+  private aiGenres: { version: string; map: AiGenreMap } | null = null;
+  private movies: CatalogNames = emptyNames();
+  private series: CatalogNames = emptyNames();
   // The record items behind each catalog name when the worker read the
   // catalog itself; null when the page posted the names.
   private movieItems: VodItem[] | null = null;
   private seriesItems: SeriesItem[] | null = null;
+  // Whether each catalog the worker read held every category.
+  private readonly catalogComplete = { movies: true, series: true };
   // Which of those items the page has been sent since the epoch began.
   private delivery = newDelivery(0);
-  // The latest catalog record read or written, by key prefix, for this worker's life.
-  private readonly catalogRecords = new Map<string, CachedRecord>();
   private pending: Promise<void> | null = null;
   // Bumped by each reset and catalog request, so an older read never swaps in.
   private readonly catalogTickets = { movies: 0, series: 0 };
-  private readonly catalogReadsInFlight = new Map<string, Promise<CachedRecord>>();
   private staging: Partial<Record<SearchIndexSource, { documents: string[][]; names: string[] }>> = {};
-  // The latest index of each source record, by key prefix, for this worker's life.
-  private readonly sources = new Map<string, SourceIndex>();
-  // Index keys already stored or offered for storing, so none is offered twice.
-  private readonly offered = new Set<string>();
+  // The shared value each source ranks, which this session holds.
+  private readonly held: Partial<Record<SearchIndexSource, object>> = {};
 
-  constructor(private readonly cache: SearchCacheReader | null = null) {}
+  // The parental rules each catalog view was filtered by, when the page said.
+  private readonly catalogEpochs: { movies?: string; series?: string } = {};
+
+  constructor(private readonly shared: SharedSearchSources, private readonly owner: SearchOwner) {}
+
+  // A catalog filtered by other rules than the request's answers nothing.
+  private staleCatalog(kind: 'movies' | 'series', epoch: string | undefined): boolean {
+    return epoch !== undefined && this.catalogEpochs[kind] !== epoch;
+  }
 
   // Requests run in arrival order, so a query never sees a half-read cache.
   // A catalog record is read outside that order, so queries keep ranking the
@@ -147,35 +324,16 @@ export class SearchWorkerIndex {
     return this.serialize(() => this.runQuery(request));
   }
 
-  // One source per turn, so a Search open waits behind at most one build.
-  async prewarm(request: SearchPrewarmRequest): Promise<SearchPrewarmResponse> {
-    const persist: SearchIndexCandidate[] = [];
-    const skipped: NonNullable<SearchPrewarmResponse['skipped']> = [];
-    for (const source of request.sources) {
-      const record = await this.serialize(() => this.prewarmSource(source, persist, skipped));
-      if (record) await this.prewarmCatalog(record, persist, skipped);
-    }
-    return skipped.length ? { persist, skipped } : { persist };
-  }
-
-  async persist(request: SearchIndexPersistRequest): Promise<SearchIndexPersistResponse> {
-    const written: string[] = [];
-    const failed: NonNullable<SearchIndexPersistResponse['failed']> = [];
-    for (const entry of request.entries) {
-      const index = this.sources.get(entry.prefix);
-      if (!this.cache || !index || index.key !== entry.key) continue;
-      try {
-        await this.cache.write(
-          SEARCH_INDEX_STORE,
-          { ...sourceIndexRecord(index), ...entry.fields },
-          CONFIG.SEARCH.INDEX_WRITE_TIMEOUT_MS,
-        );
-        written.push(entry.key);
-      } catch (error) {
-        failed.push({ key: entry.key, reason: failureReason(error) });
-      }
-    }
-    return failed.length ? { written, failed } : { written };
+  // Lets go of every shared value, so records only this session ranked can go.
+  release(sessionId: number): SearchIndexResponse | Promise<SearchIndexResponse> {
+    return this.serialize(() => {
+      if (sessionId !== this.sessionId) return { accepted: false };
+      this.sessionId = null;
+      this.clearAll();
+      this.aiGenres = null;
+      this.programmeReader = null;
+      return { accepted: true };
+    });
   }
 
   private serialize<T>(work: () => T | Promise<T>): T | Promise<T> {
@@ -193,18 +351,20 @@ export class SearchWorkerIndex {
     return work;
   }
 
+  private clearAll(): void {
+    this.catalogTickets.movies++;
+    this.catalogTickets.series++;
+    this.staging = {};
+    this.clear('channels');
+    this.clear('programmes');
+    this.clear('movies');
+    this.clear('series');
+  }
+
   private applyIndex(request: SearchIndexRequest): SearchIndexResponse | Promise<SearchIndexResponse> {
     if (request.reset) {
       this.sessionId = request.sessionId;
-      this.catalogTickets.movies++;
-      this.catalogTickets.series++;
-      this.staging = {};
-      this.channels = [];
-      this.channelDocuments = [];
-      this.channelSource = null;
-      this.programmes = [];
-      this.clear('movies');
-      this.clear('series');
+      this.clearAll();
     } else if (request.sessionId !== this.sessionId) {
       return { accepted: false };
     }
@@ -223,7 +383,17 @@ export class SearchWorkerIndex {
   }
 
   private async applyCached(request: SearchIndexRequest): Promise<SearchIndexResponse> {
+    const release = this.shared.foreground();
+    try {
+      return await this.readCached(request);
+    } finally {
+      release();
+    }
+  }
+
+  private async readCached(request: SearchIndexRequest): Promise<SearchIndexResponse> {
     const deadline = Date.now() + CONFIG.SEARCH.CACHE_READ_TIMEOUT_MS;
+    const cache = this.shared.cache;
     let readFailure: string | null = null;
     // Each record is read on its own and dropped once its text is extracted,
     // so at most one raw record is alive at a time.
@@ -231,18 +401,23 @@ export class SearchWorkerIndex {
       if (readFailure) throw new SearchCacheError(readFailure);
       const remaining = deadline - Date.now();
       try {
-        if (!this.cache) throw new SearchCacheError('unavailable');
+        if (!cache) throw new SearchCacheError('unavailable');
         if (remaining <= 0) throw new SearchCacheError('read_timeout');
-        return await this.cache.read(ref, remaining);
+        // A catalog record shares the read, and the kept copy, of any other reader.
+        if (ref.store === CATALOG_RECORD_STORE && typeof (ref as SearchCacheRecord).timestamp === 'number') {
+          return await this.shared.catalogRecord(ref as SearchCacheRecord, false, false, remaining, true);
+        }
+        return await cache.read(ref, remaining);
       } catch (error) {
         const reason = failureReason(error);
+        if (reason === 'record_missing') return null;
         if (reason !== 'store_missing') readFailure = reason;
         throw error;
       }
     };
     const persist: SearchIndexCandidate[] = [];
-    const loaded = { persisted: 0, built: 0 };
-    const load = (ref: SearchCacheRecord) => this.loadSource(ref, read, persist, loaded);
+    const loaded: LoadStats = { persisted: 0, built: 0 };
+    const load = (ref: SearchCacheRecord) => this.shared.loadSource(ref, read, persist, loaded, deadline);
     const unresolved: SearchIndexUnresolved[] = [];
     const resolve = async (source: SearchIndexSource, build: () => Promise<void>): Promise<void> => {
       try {
@@ -259,10 +434,18 @@ export class SearchWorkerIndex {
     if (cachedChannels) {
       await resolve('channels', async () => {
         const index = await load(cachedChannels.record);
-        const documents = cachedChannelDocuments(index, cachedChannels);
-        this.channelDocuments = documents;
-        this.channelSource = { index, request: cachedChannels };
-        this.channels = prepareFolded(documents);
+        const channels = this.shared.take<SharedChannels>([index.key], cachedChannels, () => {
+          const documents = cachedChannelDocuments(index, cachedChannels);
+          return { documents, source: { index, request: cachedChannels }, items: prepareFolded(documents) };
+        });
+        this.hold('channels', channels);
+        this.channelDocuments = channels.documents;
+        this.channelSource = channels.source;
+        this.postedChannels = null;
+        this.channelsPost = null;
+        this.channels = channels.items;
+        this.guard = null;
+        this.guardList = null;
       });
     }
     if (cachedProgrammes) {
@@ -272,17 +455,9 @@ export class SearchWorkerIndex {
       } else {
         await resolve('programmes', async () => {
           checkProgrammeRuns(cachedProgrammes);
-          const runs: Array<string[][] | undefined> = [];
-          for (let record = 0; record < cachedProgrammes.records.length; record++) {
-            cachedProgrammeRuns(
-              await load(cachedProgrammes.records[record]),
-              record,
-              cachedProgrammes,
-              this.channelDocuments,
-              runs,
-            );
-          }
-          this.programmes = prepareFolded(joinProgrammeRuns(runs, cachedProgrammes));
+          const indexes: SourceIndex[] = [];
+          for (const record of cachedProgrammes.records) indexes.push(await load(record));
+          this.useProgrammes(this.programmesOf(indexes, [], cachedProgrammes, cachedProgrammes, null));
         });
       }
     }
@@ -298,67 +473,88 @@ export class SearchWorkerIndex {
             guides.push(source.record ? await load(source.record) : null);
           }
           const matched = matchGuideRuns(channelSource, guideProgrammes, guides);
-          const runs: Array<string[][] | undefined> = [];
-          for (let record = 0; record < matched.records.length; record++) {
-            cachedProgrammeRuns(
-              await load(matched.records[record]),
-              record,
-              matched,
-              this.channelDocuments,
-              runs,
-            );
-          }
-          this.programmes = prepareFolded(joinProgrammeRuns(runs, matched));
-          programmeRuns = { channels: matched.runChannels, counts: matched.runCounts };
+          const indexes: SourceIndex[] = [];
+          for (const record of matched.records) indexes.push(await load(record));
+          const matchedFrom = guides.filter((guide): guide is SourceIndex => !!guide);
+          const programmes = this.programmesOf(indexes, matchedFrom, guideProgrammes, matched, {
+            channels: matched.runChannels,
+            counts: matched.runCounts,
+          });
+          this.useProgrammes(programmes);
+          programmeRuns = programmes.runs;
         });
       }
     }
     if (cachedMovies) {
       await resolve('movies', async () => {
-        const names = foldedNames(cachedNameDocuments(await load(cachedMovies.record), cachedMovies));
+        const index = await load(cachedMovies.record);
+        const names = this.shared.take([index.key], cachedMovies, () => cachedCatalogNames(index, cachedMovies));
         this.clear('movies');
+        this.hold('movies', names);
         this.movies = names;
       });
     }
     if (cachedSeries) {
       await resolve('series', async () => {
-        const names = foldedNames(cachedNameDocuments(await load(cachedSeries.record), cachedSeries));
+        const index = await load(cachedSeries.record);
+        const names = this.shared.take([index.key], cachedSeries, () => cachedCatalogNames(index, cachedSeries));
         this.clear('series');
+        this.hold('series', names);
         this.series = names;
       });
     }
     const response: SearchIndexResponse = { accepted: true, loaded };
     if (unresolved.length) response.unresolved = unresolved;
     if (persist.length) response.persist = persist;
-    if (programmeRuns) response.programmeRuns = programmeRuns;
+    // The phone remote's runs would name guarded channels and their programme counts.
+    if (programmeRuns && this.owner === 'companion') response.programmesMatched = true;
+    else if (programmeRuns) response.programmeRuns = programmeRuns;
     return response;
   }
 
-  // A stored index skips reading and folding the source record; a missing or
-  // outdated one is rebuilt from the record and offered for storing.
-  private async loadSource(
-    ref: SearchCacheRecord,
-    read: ReadSource,
-    persist: SearchIndexCandidate[],
-    loaded: { persisted: number; built: number },
-  ): Promise<SourceIndex> {
-    const known = this.sources.get(sourceIndexPrefix(ref.store, ref.key));
-    if (known && known.sourceTimestamp === ref.timestamp) {
-      loaded.persisted++;
-      return known;
-    }
-    const stored = parseSourceIndex(ref, await readOptional(read, sourceIndexKey(ref)));
-    if (stored) {
-      this.offered.add(stored.key);
-      this.sources.set(stored.prefix, stored);
-      loaded.persisted++;
-      return stored;
-    }
-    const built = buildSourceIndex(ref, await read(ref));
-    this.sources.set(built.prefix, built);
-    this.offer(built, persist);
-    loaded.built++;
-    return built;
+  // Programme documents join the channel documents, so they are shared only
+  // with a session ranking the same channels.
+  private programmesOf(
+    indexes: SourceIndex[],
+    guides: SourceIndex[],
+    request: SearchCachedProgrammes | SearchGuideProgrammes,
+    runsRequest: SearchCachedProgrammes,
+    runs: SearchProgrammeRuns | null,
+  ): SharedProgrammes {
+    const channelDocuments = this.channelDocuments;
+    const deps = [versionToken(channelDocuments), ...guides.map(guide => guide.key), ...indexes.map(index => index.key)];
+    return this.shared.take<SharedProgrammes>(deps, request, () => {
+      const extracted: Array<string[][] | undefined> = [];
+      for (let record = 0; record < runsRequest.records.length; record++) {
+        cachedProgrammeRuns(indexes[record], record, runsRequest, channelDocuments, extracted);
+      }
+      return {
+        items: prepareFolded(joinProgrammeRuns(extracted, runsRequest)),
+        runs,
+        table: programmeTable(indexes, runsRequest),
+      };
+    });
+  }
+
+  private useProgrammes(programmes: SharedProgrammes): void {
+    this.hold('programmes', programmes);
+    this.setProgrammes(programmes.items, programmes.table);
+  }
+
+  private setProgrammes(items: PreparedSearchItem<number>[], table: ProgrammeTable | null): void {
+    this.programmes = items;
+    this.programmeTable = table;
+    this.programmeReader = null;
+    this.guard = null;
+  }
+
+  // Taken before the previous value is let go, so a value kept across the
+  // swap is never dropped and rebuilt.
+  private hold(source: SearchIndexSource, value: object | null): void {
+    const previous = this.held[source];
+    if (value) this.held[source] = value;
+    else delete this.held[source];
+    if (previous) this.shared.release(previous);
   }
 
   private async indexCatalogs(
@@ -372,25 +568,36 @@ export class SearchWorkerIndex {
     const unresolved = head.unresolved ? head.unresolved.slice() : [];
     for (let i = 0; i < catalogs.length; i++) {
       const { source, record, idField } = catalogs[i];
-      let catalog: { names: PreparedNameSearchIndex<number>; items: unknown[] } | null = null;
+      // Released or superseded meanwhile: the read would only be dropped.
+      if (this.sessionId !== request.sessionId || this.catalogTickets[source] !== tickets[i]) continue;
+      let catalog: CatalogView | null = null;
       let reason = '';
       try {
-        catalog = await this.readCatalog(record, idField, persist, loaded);
+        catalog = await this.shared.catalogView(record, idField, persist, loaded);
       } catch (error) {
         reason = failureReason(error);
       }
       await this.serialize(() => {
-        if (this.sessionId !== request.sessionId || this.catalogTickets[source] !== tickets[i]) return;
+        if (this.sessionId !== request.sessionId || this.catalogTickets[source] !== tickets[i]) {
+          if (catalog) this.shared.release(catalog);
+          return;
+        }
         if (!catalog) {
           unresolved.push({ source, reason });
         } else if (source === 'movies') {
           this.clear('movies');
+          this.hold('movies', catalog);
           this.movies = catalog.names;
           this.movieItems = catalog.items as VodItem[];
+          this.catalogComplete.movies = catalog.complete;
+          this.catalogEpochs.movies = record.epoch;
         } else {
           this.clear('series');
+          this.hold('series', catalog);
           this.series = catalog.names;
           this.seriesItems = catalog.items as SeriesItem[];
+          this.catalogComplete.series = catalog.complete;
+          this.catalogEpochs.series = record.epoch;
         }
       });
     }
@@ -400,218 +607,214 @@ export class SearchWorkerIndex {
     return response;
   }
 
-  // The names come from the record's search index and the items from the
-  // record itself, which is read once and kept for later sessions.
-  private async readCatalog(
-    request: SearchCatalogRecord,
-    idField: 'streamId' | 'seriesId',
-    persist: SearchIndexCandidate[],
-    loaded: { persisted: number; built: number },
-  ): Promise<{ names: PreparedNameSearchIndex<number>; items: unknown[] }> {
-    const record = await this.catalogRecord(request.record);
-    // The stored record may be newer than the page's reference; its names
-    // must come from the same version as its items.
-    const ref = { ...request.record, timestamp: cacheRecordTimestamp(record) };
-    // A large record can take the whole cache-read budget, so its index gets
-    // the catalog's own and does not fail the other sources' reads.
-    const read: ReadSource = async (key) => {
-      if (key.store === ref.store && key.key === ref.key) return record;
-      if (!this.cache) throw new SearchCacheError('unavailable');
-      try {
-        return await this.cache.read(key, CONFIG.SEARCH.CATALOG_READ_TIMEOUT_MS);
-      } catch (error) {
-        throw error instanceof SearchCacheError ? error : new SearchCacheError('read_failed');
-      }
-    };
-    const index = await this.loadSource(ref, read, persist, loaded);
-    const list = record.data as Array<Record<string, unknown>>;
-    if (index.length !== list.length) throw new SearchCacheError('record_changed');
-    if (!request.concealment) {
-      const names: string[] = new Array(list.length);
-      for (let i = 0; i < list.length; i++) names[i] = sourceIndexValue(index, i, 0);
-      return { names: foldedNames(names), items: list };
-    }
-    const concealed = catalogConcealmentTest(request.concealment);
-    const names: string[] = [];
-    const items: unknown[] = [];
-    for (let i = 0; i < list.length; i++) {
-      const item = list[i];
-      if (concealed(String(item[idField]), String(item.categoryId ?? ''), String(item.name ?? ''))) continue;
-      names.push(sourceIndexValue(index, i, 0));
-      items.push(item);
-    }
-    return { names: foldedNames(names), items };
-  }
-
-  /** The catalog list stored under `ref`, or null when it is gone or unreadable. */
-  async catalogList(ref: SearchCacheRecord): Promise<unknown[] | null> {
-    try {
-      return (await this.catalogRecord(ref)).data as unknown[];
-    } catch {
-      return null;
-    }
-  }
-
-  async catalogMembers(request: CatalogMembersRequest): Promise<CatalogMembersResponse | null> {
-    const list = await this.catalogList(request.record);
-    if (!list) return null;
-    const wanted = new Set(request.ids);
-    const members: Array<[string, string]> = [];
-    for (const item of list as Array<Record<string, unknown>>) {
-      const id = String(item[request.idField]);
-      if (wanted.has(id)) members.push([id, String(item.categoryId ?? '')]);
-    }
-    return { members };
-  }
-
-  /** Keeps a catalog record the worker just wrote, so search need not read it back. */
-  // Writes arrive in order, so the one just written wins even if a clock
-  // moved backwards gave it an older timestamp.
-  retainCatalogRecord(store: string, written: CachedRecord): void {
-    if (store !== CATALOG_RECORD_STORE) return;
-    // Fork: the worker writes catalogs packed; search wants the items.
-    const record = isPackedCatalog(written.data) ? { ...written, data: unpackCatalog(written.data) } : written;
-    if (!Array.isArray(record.data)) return;
-    // The put has already cloned the record, so sharing in place is safe.
-    shareCatalogFields(record.data);
-    const prefix = sourceIndexPrefix(store, String(record.key));
-    this.catalogRecords.delete(prefix);
-    this.keepCatalogRecord(prefix, record);
-  }
-
-  // A prewarm reads without keeping, so the record stays only once Search uses it.
-  private async catalogRecord(ref: SearchCacheRecord, keep = true): Promise<CachedRecord> {
-    const prefix = sourceIndexPrefix(ref.store, ref.key);
-    const kept = this.catalogRecords.get(prefix);
-    // A newer kept version serves as well; readCatalog takes its timestamp.
-    if (kept && cacheRecordTimestamp(kept) >= ref.timestamp) return kept;
-    // Two reads of one record at once would hold two copies of it.
-    const id = `${prefix}|${String(ref.timestamp)}`;
-    let read = this.catalogReadsInFlight.get(id);
-    if (!read) {
-      const started = this.readCatalogRecord(ref);
-      read = started;
-      this.catalogReadsInFlight.set(id, started);
-      const done = (): void => { this.catalogReadsInFlight.delete(id); };
-      started.then(done, done);
-    }
-    const record = await read;
-    if (keep) this.keepCatalogRecord(prefix, record);
-    return record;
-  }
-
-  private async readCatalogRecord(ref: SearchCacheRecord): Promise<CachedRecord> {
-    if (!this.cache) throw new SearchCacheError('unavailable');
-    let raw: CachedRecord | null;
-    try {
-      raw = await this.cache.read(ref, CONFIG.SEARCH.CATALOG_READ_TIMEOUT_MS);
-    } catch (error) {
-      throw error instanceof SearchCacheError ? error : new SearchCacheError('read_failed');
-    }
-    if (!raw) throw new SearchCacheError('record_missing');
-    if (!Array.isArray(raw.data)) throw new SearchCacheError('record_invalid');
-    shareCatalogFields(raw.data);
-    return raw;
-  }
-
-  // One account's movie and series lists; older ones go. A slow read of an
-  // older version never replaces a newer one kept meanwhile.
-  private keepCatalogRecord(prefix: string, record: CachedRecord): void {
-    const kept = this.catalogRecords.get(prefix);
-    if (kept && cacheRecordTimestamp(kept) > cacheRecordTimestamp(record)) return;
-    this.catalogRecords.delete(prefix);
-    this.catalogRecords.set(prefix, record);
-    while (this.catalogRecords.size > CATALOG_RECORD_LIMIT) {
-      this.catalogRecords.delete(this.catalogRecords.keys().next().value as string);
-    }
-  }
-
-  private offer(index: SourceIndex, persist: SearchIndexCandidate[]): void {
-    if (this.offered.has(index.key)) return;
-    this.offered.add(index.key);
-    persist.push(sourceIndexCandidate(index));
-  }
-
-  // A catalog record it must read comes back, to be read outside the queue.
-  private async prewarmSource(
-    source: SearchPrewarmSource,
-    persist: SearchIndexCandidate[],
-    skipped: NonNullable<SearchPrewarmResponse['skipped']>,
-  ): Promise<SearchCacheRecord | undefined> {
-    const cache = this.cache;
-    if (!cache) return;
-    const timeout = CONFIG.SEARCH.PREWARM_READ_TIMEOUT_MS;
-    const prefix = sourceIndexPrefix(source.store, source.key);
-    try {
-      let timestamp = source.timestamp;
-      if (timestamp === undefined) {
-        const meta = await cache.read({
-          store: CACHE_META_STORE,
-          key: cacheEntryMetaId(source.store, source.key),
-        }, timeout);
-        if (meta && typeof meta.timestamp === 'number') timestamp = meta.timestamp;
-      }
-      if (timestamp !== undefined) {
-        const ref: SearchCacheRecord = { store: source.store, key: source.key, timestamp };
-        const key = sourceIndexKey(ref);
-        const known = this.sources.get(prefix);
-        if (this.offered.has(key) && known?.key === key) return;
-        if (await cache.count({ store: SEARCH_INDEX_STORE, key }, timeout) > 0) {
-          this.offered.add(key);
-          return;
-        }
-        if (known?.key === key) {
-          this.offer(known, persist);
-          return;
-        }
-      }
-      if (source.store === CATALOG_RECORD_STORE && timestamp !== undefined) {
-        return { store: source.store, key: source.key, timestamp };
-      }
-      const raw = await cache.read(source, timeout);
-      if (!raw) {
-        skipped.push({ store: source.store, reason: 'missing' });
-        return undefined;
-      }
-      const built = buildSourceIndex({
-        store: source.store,
-        key: source.key,
-        timestamp: timestamp ?? cacheRecordTimestamp(raw),
-      }, raw);
-      this.sources.set(built.prefix, built);
-      this.offer(built, persist);
-    } catch (error) {
-      skipped.push({ store: source.store, reason: failureReason(error) });
-    }
-    return undefined;
-  }
-
-  // Through catalogRecord, so a Search open reading the record meanwhile
-  // shares this read; only the build waits in the queue.
-  private async prewarmCatalog(
-    ref: SearchCacheRecord,
-    persist: SearchIndexCandidate[],
-    skipped: NonNullable<SearchPrewarmResponse['skipped']>,
-  ): Promise<void> {
-    let raw: CachedRecord;
-    try {
-      raw = await this.catalogRecord(ref, false);
-    } catch (error) {
-      const missing = error instanceof SearchCacheError && error.reason === 'record_missing';
-      skipped.push({ store: ref.store, reason: missing ? 'missing' : failureReason(error) });
-      return;
-    }
-    await this.serialize(() => {
-      const key = sourceIndexKey({ ...ref, timestamp: cacheRecordTimestamp(raw) });
-      const known = this.sources.get(sourceIndexPrefix(ref.store, ref.key));
-      if (known?.key === key) {
-        this.offer(known, persist);
-        return;
-      }
-      const built = buildSourceIndex({ ...ref, timestamp: cacheRecordTimestamp(raw) }, raw);
-      this.sources.set(built.prefix, built);
-      this.offer(built, persist);
+  setGuard(request: SearchGuardRequest): boolean | Promise<boolean> {
+    return this.serialize(() => {
+      // A list found for other channels than these, as one sent again
+      // behind a newer post, would guard the wrong ones.
+      if (request.sessionId !== this.sessionId || this.channelsPost === null
+        || request.channelsPost !== this.channelsPost) return false;
+      // Channels past those the page checked count as guarded.
+      const covered = typeof request.covered === 'number' && request.covered >= 0 ? request.covered : 0;
+      this.guardList = { token: request.token, protected: request.protected, covered };
+      this.guard = null;
+      return true;
     });
+  }
+
+  programmesFor(request: SearchProgrammesRequest): SearchProgrammesResponse | null | Promise<SearchProgrammesResponse | null> {
+    return this.serialize(() => {
+      if (request.sessionId !== this.sessionId) return null;
+      if (this.genresMissing(request.aiGenres)) return { channels: [], starts: [], ordinals: [], genresMissing: true };
+      if (this.guardMissing(request.guard)) return { channels: [], starts: [], ordinals: [], unavailable: true, guardMissing: true };
+      const reader = this.reader();
+      if (!reader || !this.programmeTable || this.guardUnknown(request.guard)) {
+        return { channels: [], starts: [], ordinals: [], unavailable: true };
+      }
+      const guarded = this.guarded(request.guard);
+      const found = findProgrammes(
+        request,
+        this.facts(),
+        { items: this.programmes, table: this.programmeTable },
+        reader,
+        guarded ? guarded.mask : null,
+      );
+      const response: SearchProgrammesResponse = { channels: [], starts: [], ordinals: [] };
+      const table = this.programmeTable;
+      for (const programme of found) {
+        response.channels.push(table.runChannels[runAt(table, programme)]);
+        response.starts.push(reader.start(programme));
+        response.ordinals.push(reader.ordinal(programme));
+      }
+      return response;
+    });
+  }
+
+  vocabularyOf(request: SearchVocabularyRequest): SearchVocabularyResponse | null | Promise<SearchVocabularyResponse | null> {
+    return this.serialize(() => {
+      if (request.sessionId !== this.sessionId) return null;
+      if (this.genresMissing(request.aiGenres)) return { groups: [], genres: [], script: '', genresMissing: true };
+      if (this.guardMissing(request.guard)) {
+        return { groups: [], genres: [], script: '', unavailable: true, guardMissing: true };
+      }
+      if (this.guardUnknown(request.guard)) return { groups: [], genres: [], script: '', unavailable: true };
+      const facts = this.facts();
+      const hidden = request.exclude ? hiddenMask(facts, request.exclude) : null;
+      if (request.exclude && !hidden) return { groups: [], genres: [], script: '', unavailable: true };
+      const guarded = this.guarded(request.guard);
+      const reader = this.reader();
+      const answer: SearchVocabularyResponse = vocabulary(
+        facts,
+        { items: this.programmes, table: this.programmeTable },
+        reader,
+        guarded ? guarded.mask : null,
+        hidden,
+      );
+      // Without programme times the guide's genres are unknown here; the channels' names still are.
+      if (!this.programmeTable) answer.genresUnknown = true;
+      return answer;
+    });
+  }
+
+  channelsOf(request: SearchChannelsRequest): SearchChannelsResponse | null | Promise<SearchChannelsResponse | null> {
+    return this.serialize(() => {
+      if (request.sessionId !== this.sessionId) return null;
+      if (this.guardMissing(request.guard)) return { unavailable: true, guardMissing: true };
+      if (this.guardUnknown(request.guard)) return { unavailable: true };
+      const guarded = this.guarded(request.guard);
+      return channelsOp(
+        request.op,
+        this.facts(),
+        guarded ? guarded.visible : this.channels,
+        guarded ? guarded.mask : null,
+      );
+    });
+  }
+
+  catalogOf(request: SearchCatalogRequest): SearchCatalogResponse | null | Promise<SearchCatalogResponse | null> {
+    return this.serialize(async () => {
+      if (request.sessionId !== this.sessionId) return null;
+      const lists: Array<CatalogList | null> = [
+        request.movies && this.movieItems && !this.staleCatalog('movies', request.rulesEpoch)
+          ? { items: this.movieItems as unknown as CatalogList['items'], names: this.movies, idField: 'streamId' }
+          : null,
+        request.series && this.seriesItems && !this.staleCatalog('series', request.rulesEpoch)
+          ? { items: this.seriesItems as unknown as CatalogList['items'], names: this.series, idField: 'seriesId' }
+          : null,
+      ];
+      const response: SearchCatalogResponse = {
+        movies: [],
+        series: [],
+        counts: { movies: lists[0]?.items.length ?? 0, series: lists[1]?.items.length ?? 0 },
+      };
+      if ((request.movies && !lists[0]) || (request.series && !lists[1])) {
+        response.unavailable = true;
+        response.missing = { movies: request.movies && !lists[0], series: request.series && !lists[1] };
+      }
+      const incomplete = {
+        movies: !!lists[0] && !this.catalogComplete.movies,
+        series: !!lists[1] && !this.catalogComplete.series,
+      };
+      if (incomplete.movies || incomplete.series) response.incomplete = incomplete;
+      if (request.op.kind === 'exact') {
+        const [movies, series] = await exactTitles(lists, request.op.names);
+        response.movies = [movies as unknown as VodItem[]];
+        response.series = [series as unknown as SeriesItem[]];
+        return response;
+      }
+      if (request.op.kind === 'categories') {
+        const op = request.op;
+        const [movies, series] = lists.map((list, at) => (list ? categoryTitles(op, list, at ? 'series' : 'movies') : null));
+        if (movies) response.movies = [movies.titles as unknown as VodItem[]];
+        if (series) response.series = [series.titles as unknown as SeriesItem[]];
+        response.matched = { movies: movies?.matched ?? 0, series: series?.matched ?? 0 };
+        return response;
+      }
+      if (lists[0]) response.movies = await catalogOp(request.op, lists[0], 'movies') as unknown as VodItem[][];
+      if (lists[1]) response.series = await catalogOp(request.op, lists[1], 'series') as unknown as SeriesItem[][];
+      return response;
+    });
+  }
+
+  // A version whose entries the worker lacks must be sent again; one with
+  // entries replaces the table.
+  private genresMissing(genres: SearchAiGenres | null | undefined): boolean {
+    if (!genres) {
+      if (genres === null && this.aiGenres) {
+        this.aiGenres = null;
+        this.programmeReader = null;
+      }
+      return false;
+    }
+    if (genres.entries) {
+      this.aiGenres = { version: genres.version, map: aiGenreMap(genres.entries) };
+      this.programmeReader = null;
+      return false;
+    }
+    return !this.aiGenres || this.aiGenres.version !== genres.version;
+  }
+
+  private reader(): ProgrammeReader | null {
+    const table = this.programmeTable;
+    if (!table) return null;
+    if (!this.programmeReader) {
+      this.programmeReader = new ProgrammeReader(table, this.aiGenres?.map ?? null);
+    }
+    return this.programmeReader;
+  }
+
+  private facts(): ChannelFacts {
+    const posted = this.postedChannels;
+    const source = this.channelSource;
+    const overrides = new Map<number, string[]>();
+    if (source) {
+      const { overrideIndices, overrides: documents } = source.request;
+      for (let i = 0; i < overrideIndices.length; i++) overrides.set(overrideIndices[i], documents[i]);
+    }
+    return {
+      count: this.channelDocuments.length,
+      documents: this.channelDocuments,
+      raw: channel => (posted ? posted[channel] ?? null : overrides.get(channel) ?? null),
+      source,
+    };
+  }
+
+  // Rules the worker can't apply: it reads each channel's playlist and group
+  // only from the playlist cache, not from channels the page posted.
+  private guardUnknown(rules: LiveProtection | null | undefined): boolean {
+    if (!rules) return false;
+    return rules.exhaustive ? this.guardMissing(rules) : !this.channelSource;
+  }
+
+  // Rules naming a guarded channels' list the page has not sent for these channels.
+  private guardMissing(rules: LiveProtection | null | undefined): boolean {
+    return !!rules?.exhaustive && this.guardList?.token !== rules.exhaustive;
+  }
+
+  // The channels and programmes the rules leave visible; null without rules.
+  private guarded(rules: LiveProtection | null | undefined): SearchWorkerSession['guard'] {
+    if (!rules) return null;
+    const held = this.guard;
+    if (held && held.channels === this.channels && sameRules(held.rules, rules)) return held;
+    const list = rules.exhaustive ? this.guardList : null;
+    const mask = guardMask(this.facts(), list ? { ...rules, protected: list.protected, covered: list.covered } : rules)!;
+    const visible = this.channels.filter(item => !mask[item.item]);
+    let programmes: PreparedSearchItem<number>[];
+    const table = this.programmeTable;
+    if (!table) {
+      // Programmes the worker cannot place on their channels show none of them.
+      programmes = mask.some(Boolean) ? [] : this.programmes;
+    } else {
+      programmes = [];
+      for (let run = 0; run < table.runChannels.length; run++) {
+        if (mask[table.runChannels[run]]) continue;
+        const first = table.runFirst[run];
+        for (let programme = first; programme < first + table.runCounts[run]; programme++) {
+          programmes.push(this.programmes[programme]);
+        }
+      }
+    }
+    this.guard = { rules, channels: this.channels, mask, visible, programmes };
+    return this.guard;
   }
 
   // Channels and programmes are empty from their first slice until their
@@ -635,8 +838,8 @@ export class SearchWorkerIndex {
     if (chunk.names) for (const name of chunk.names) staged.names.push(name);
     if (count + incoming.length < chunk.total) return true;
     delete this.staging[source];
-    if (source === 'channels') this.setChannels(staged.documents);
-    else if (source === 'programmes') this.programmes = prepareFolded(foldDocuments(staged.documents));
+    if (source === 'channels') this.setChannels(staged.documents, true, chunk.post);
+    else if (source === 'programmes') this.setProgrammes(prepareFolded(foldDocuments(staged.documents)), null);
     else if (source === 'movies') {
       this.clear('movies');
       this.movies = foldedNames(staged.names.map(foldSearchText));
@@ -648,40 +851,62 @@ export class SearchWorkerIndex {
   }
 
   private clear(source: SearchIndexSource): void {
+    this.hold(source, null);
     if (source === 'channels') this.setChannels([]);
-    else if (source === 'programmes') this.programmes = [];
+    else if (source === 'programmes') this.setProgrammes([], null);
     else if (source === 'movies') {
       this.movies = emptyNames();
       if (this.movieItems) this.delivery = newDelivery(this.delivery.epoch + 1);
       this.movieItems = null;
+      delete this.catalogEpochs.movies;
     } else {
       this.series = emptyNames();
       if (this.seriesItems) this.delivery = newDelivery(this.delivery.epoch + 1);
       this.seriesItems = null;
+      delete this.catalogEpochs.series;
     }
   }
 
-  private setChannels(documents: string[][]): void {
+  private setChannels(documents: string[][], posted = false, post?: number): void {
+    this.hold('channels', null);
     this.channelSource = null;
+    this.postedChannels = posted ? documents : null;
+    this.channelsPost = posted ? post ?? null : null;
     this.channelDocuments = foldDocuments(documents);
     this.channels = prepareFolded(this.channelDocuments);
+    this.guard = null;
+    this.guardList = null;
   }
 
   private runQuery(request: SearchQueryRequest): SearchQueryResponse | null {
     if (request.sessionId !== this.sessionId) return null;
+    const titles = !!request.catalogOnly;
+    if (!titles && this.guardMissing(request.guard)) {
+      return { channels: emptyResult(), programmes: emptyResult(), movies: emptyResult(), series: emptyResult(), guardMissing: true };
+    }
+    if (!titles && this.guardUnknown(request.guard)) return null;
+    const guarded = titles ? null : this.guarded(request.guard);
+    const channels = guarded ? guarded.visible : this.channels;
+    const programmes = guarded ? guarded.programmes : this.programmes;
     const expanded = new Set<string>();
     const fields = (index: PreparedSearchItem<number>[]): SearchRankedIndices =>
       rankedFields(index, request, expanded);
-    const names = (index: PreparedNameSearchIndex<number>): SearchRankedIndices =>
+    const names = (index: CatalogNames): SearchRankedIndices =>
       rankedNames(index, request, expanded);
     const response: SearchQueryResponse = {
-      channels: fields(this.channels),
-      programmes: request.includeProgrammes === false ? emptyResult() : fields(this.programmes),
-      movies: request.includeCatalog ? names(this.movies) : emptyResult(),
-      series: request.includeCatalog ? names(this.series) : emptyResult(),
+      channels: titles ? emptyResult() : fields(channels),
+      programmes: titles || request.includeProgrammes === false ? emptyResult() : fields(programmes),
+      movies: request.includeCatalog && !this.staleCatalog('movies', request.rulesEpoch)
+        ? names(this.movies) : emptyResult(),
+      series: request.includeCatalog && !this.staleCatalog('series', request.rulesEpoch)
+        ? names(this.series) : emptyResult(),
     };
-    if (expanded.size) response.expanded = setValues(expanded);
-    if (!request.settled && this.settlingAdds(request)) response.moreWhenSettled = true;
+    // What other spellings would add comes from every channel and programme,
+    // guarded ones too: the phone remote is told none of it.
+    if (this.owner !== 'companion') {
+      if (expanded.size) response.expanded = setValues(expanded);
+      if (!request.settled && this.settlingAdds(request)) response.moreWhenSettled = true;
+    }
     if (this.movieItems || this.seriesItems) response.items = this.deliver(request, response);
     return response;
   }
@@ -695,7 +920,7 @@ export class SearchWorkerIndex {
       script => preparedHaveScript(this.programmes, script),
     ];
     if (request.includeCatalog) {
-      lists.push(script => namesHaveScript(this.movies, script), script => namesHaveScript(this.series, script));
+      lists.push(script => catalogHasScript(this.movies, script), script => catalogHasScript(this.series, script));
     }
     return lists.some(hasTarget => transliterates(request.query, hasTarget));
   }
@@ -719,8 +944,25 @@ export class SearchWorkerIndex {
   }
 }
 
-const CATALOG_RECORD_STORE = 'catalog-cache';
-const CATALOG_RECORD_LIMIT = 2;
+function runAt(table: ProgrammeTable, programme: number): number {
+  let low = 0;
+  let high = table.runFirst.length - 1;
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if (table.runFirst[middle] <= programme) low = middle;
+    else high = middle - 1;
+  }
+  return low;
+}
+
+function sameRules(left: LiveProtection, right: LiveProtection): boolean {
+  // A list of every guarded channel names none by rule, and is known by its token.
+  if (left.exhaustive || right.exhaustive) return left.exhaustive === right.exhaustive;
+  const same = (a: Array<string | number>, b: Array<string | number>): boolean =>
+    a.length === b.length && a.every((value, index) => value === b[index]);
+  return same(left.allowed, right.allowed) && same(left.protected, right.protected)
+    && same(left.lockedGroups, right.lockedGroups) && same(left.approvedPlaylists, right.approvedPlaylists);
+}
 
 function newDelivery(epoch: number): { epoch: number; movies: Set<number>; series: Set<number> } {
   return { epoch, movies: new Set(), series: new Set() };
@@ -736,27 +978,8 @@ function newItems<T>(indices: number[], items: T[], sent: Set<number>): Array<[n
   return fresh;
 }
 
-function failureReason(error: unknown): string {
-  return error instanceof SearchCacheError ? error.reason : 'read_failed';
-}
-
-async function readOptional(read: ReadSource, key: string): Promise<CachedRecord | null> {
-  try {
-    return await read({ store: SEARCH_INDEX_STORE, key });
-  } catch (error) {
-    if (failureReason(error) === 'store_missing') return null;
-    throw error;
-  }
-}
-
 function prepareFolded(documents: string[][]): PreparedSearchItem<number>[] {
   return documents.map((fields, index) => prepareFoldedSearchItem(index, fields));
-}
-
-function foldedNames(values: string[]): PreparedNameSearchIndex<number> {
-  const items: number[] = new Array(values.length);
-  for (let i = 0; i < values.length; i++) items[i] = i;
-  return { items, values };
 }
 
 function rankedFields(
@@ -773,30 +996,39 @@ function rankedFields(
     indices: rankExpanded(
       queries,
       request.limit,
-      query => rankPreparedTopK(index, query, request.limit, CONFIG.SEARCH.FUZZY_FILL, request.settled, request.strict).items,
+      query => rankPreparedTopK(
+        index, query, request.limit, request.fuzzyFill ?? CONFIG.SEARCH.FUZZY_FILL, request.settled, request.strict,
+        request.settled || query !== queries[0],
+      ).items,
       expanded,
     ),
   };
 }
 
 function rankedNames(
-  index: PreparedNameSearchIndex<number>,
+  index: CatalogNames,
   request: SearchQueryRequest,
   expanded: Set<string>,
 ): SearchRankedIndices {
   const queries = expandedQueries(
     request.query,
     request.alternatives,
-    request.settled ? script => namesHaveScript(index, script) : null,
+    request.settled ? script => catalogHasScript(index, script) : null,
   );
   return {
     indices: rankExpanded(
       queries,
       request.limit,
-      query => rankPreparedNamesTopK(index, query, request.limit, request.strict).items,
+      query => rankCatalogNames(
+        index, query, request.limit, request.strict, request.settled || query !== queries[0],
+      ).items,
       expanded,
     ),
   };
+}
+
+function catalogHasScript(index: CatalogNames, script: SearchScript): boolean {
+  return isPackedNames(index) ? packedNamesHaveScript(index, script) : namesHaveScript(index, script);
 }
 
 function setValues(values: Set<string>): string[] {

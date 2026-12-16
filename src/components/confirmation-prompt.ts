@@ -1,5 +1,6 @@
 import type { Action } from '../types';
 import { Focus, type FocusScope, type Via } from '../navigation/focus-scope';
+import type { ScopeId } from '../navigation/scope-ids';
 import { html, raw } from '../utils/dom';
 import { morph } from '../utils/morph';
 
@@ -14,6 +15,10 @@ interface ConfirmationOptions {
   busy?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
+  // Back, when it means something other than the cancel button.
+  onBack?: () => void;
+  // Where focus starts, when not where the action's kind puts it.
+  defaultFocus?: 'confirm' | 'cancel';
 }
 
 export class ConfirmationPrompt {
@@ -23,7 +28,7 @@ export class ConfirmationPrompt {
   private scope: FocusScope | null = null;
 
   // `id` names the focus scope, registered on the first show.
-  constructor(private readonly id: string) {}
+  constructor(private readonly id: ScopeId) {}
 
   get visible(): boolean {
     return this.el !== null && !this.el.classList.contains('hidden');
@@ -64,7 +69,9 @@ export class ConfirmationPrompt {
 
   // A destructive action defaults to Cancel, as does one still busy; anything else to the action.
   private defaultFocus(): 'confirm' | 'cancel' {
-    return this.options?.danger === false && !this.options.busy ? 'confirm' : 'cancel';
+    if (this.options?.busy) return 'cancel';
+    if (this.options?.defaultFocus) return this.options.defaultFocus;
+    return this.options?.danger === false ? 'confirm' : 'cancel';
   }
 
   hide(): void {
@@ -87,7 +94,13 @@ export class ConfirmationPrompt {
         this.focus === 'confirm' && !this.options?.busy ? this.confirm() : this.cancel();
         break;
       case 'back':
-        this.cancel();
+        if (this.options?.onBack) {
+          const onBack = this.options.onBack;
+          this.hide();
+          onBack();
+        } else {
+          this.cancel();
+        }
         break;
     }
   }

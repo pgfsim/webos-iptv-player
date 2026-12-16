@@ -5,6 +5,7 @@ import { CONFIG } from '../config';
 import { StorageService } from '../services/storage-service';
 import type { Channel, Programme, VodQueueItem } from '../types';
 import type { DvrState } from '../utils/dvr';
+import { formatTime } from '../utils/time';
 import { PlayerOsd, upNextCard, vodHeading, type PlayerOsdOptions, type PlayerOsdSnapshot } from './player-osd';
 import { normalizeLlmConfig } from '../services/llm/config';
 import { ParentalControlService } from '../services/parental-control';
@@ -48,6 +49,7 @@ function snapshot(overrides: Partial<PlayerOsdSnapshot> = {}): PlayerOsdSnapshot
     playback: null,
     channel: CHANNEL,
     channelNumber: 1,
+    failure: null,
     catchup: null,
     movieFile: false,
     vodTitle: null,
@@ -220,8 +222,8 @@ describe('PlayerOsd', () => {
     expect(container.textContent).not.toContain('Audio Track: Audio Track 1');
   });
 
-  it('refreshes progress and switches an open Live OSD to the DVR layout', () => {
-    state = snapshot({ playback: playback(Infinity, 30), nowPlaying: PROGRAMME });
+  it('refreshes progress and switches an open Live OSD to the DVR window bar without a guide', () => {
+    state = snapshot({ playback: playback(Infinity, 30) });
     osd.show();
     expect(container.querySelector('[data-golive]')).toBeNull();
 
@@ -243,6 +245,38 @@ describe('PlayerOsd', () => {
     osd.refreshProgress();
     expect(container.querySelector<HTMLElement>('.osd-progress-bar')?.style.width).toBe('75%');
     expect(container.querySelector('.osd-dvr-behind')?.textContent).toBe('-0:15');
+  });
+
+  it('lays a DVR window on the program timeline, with the playhead\'s time and how far behind', () => {
+    vi.setSystemTime(new Date('2026-01-01T10:30:00Z'));
+    // A 10-minute window, 5 minutes behind live: 10:20 to 10:30, playing 10:25.
+    const dvr: DvrState = {
+      start: 0, end: 600, length: 600, position: 300, fraction: 0.5, behindLive: 300, atLiveEdge: false,
+    };
+    state = snapshot({ playback: playback(Infinity, 300), nowPlaying: PROGRAMME, dvr });
+    osd.show();
+    const bar = container.querySelector<HTMLElement>('.osd-progress-bar')!;
+    expect(parseFloat(bar.style.marginLeft)).toBeCloseTo(100 / 3);
+    expect(parseFloat(bar.style.width)).toBeCloseTo(100 / 12);
+    expect(container.querySelector('.osd-dvr-behind')?.textContent).toBe(formatTime(new Date('2026-01-01T10:25:00Z')));
+    expect(container.querySelector('.osd-dvr-offset')?.textContent).toBe('-5:00');
+    expect(container.querySelector('.osd-time-end')?.textContent).toBe(formatTime(PROGRAMME.stop));
+
+    state = { ...state, dvr: { ...dvr, position: 600, behindLive: 0, atLiveEdge: true } };
+    osd.refreshProgress();
+    expect(parseFloat(bar.style.width)).toBeCloseTo(100 / 6);
+    expect(container.querySelector('.osd-dvr-behind')?.textContent).toBe(formatTime(new Date('2026-01-01T10:30:00Z')));
+    expect(container.querySelector('.osd-dvr-offset')?.textContent).toBe('');
+    expect(container.querySelector('.osd-dvr-live')?.classList.contains('is-live')).toBe(true);
+  });
+
+  it('keeps a message up when the program changes beneath it', () => {
+    state = snapshot({ playback: playback(Infinity, 0), nowPlaying: PROGRAMME });
+    osd.show();
+    osd.updateMessage('Reconnecting');
+    state = { ...state, nowPlaying: { ...PROGRAMME, start: PROGRAMME.stop, stop: new Date(PROGRAMME.stop.getTime() + 3600_000) } };
+    osd.refreshProgress();
+    expect(container.querySelector('#player-osd')?.textContent).toContain('Reconnecting');
   });
 
   it('switches an open Live OSD to a movie file\'s seek bar once its length is known', () => {
@@ -318,6 +352,19 @@ describe('PlayerOsd', () => {
     state = snapshot({ playback: playback(600, 60), dvr: state.dvr });
     osd.refreshProgress();
     expect(container.querySelector('[data-scrub]')).toBeNull();
+  });
+
+  it('names a live scrub target on the program bar by its clock time, as the bar\'s ends are', () => {
+    const clock = new Date('2026-01-01T10:18:00Z');
+    state = snapshot({
+      playback: playback(Infinity, 600),
+      dvr: { start: 0, end: 1800, length: 1800, position: 1800, fraction: 1, behindLive: 0, atLiveEdge: true },
+      nowPlaying: PROGRAMME,
+      liveEdgeAt: new Date('2026-01-01T10:30:00Z').getTime(),
+      scrub: { fraction: 0.3, target: 1080, delta: -720, behindLive: 720, clock, thumbnail: null },
+    });
+    osd.show();
+    expect(container.querySelector('.osd-scrub-time')?.textContent).toBe(formatTime(clock));
   });
 
   it('centers the bubble on the knob, pushed inward only at the ends', () => {
@@ -567,9 +614,12 @@ describe('PlayerOsd program translation', () => {
   const description = () => container.querySelector('.osd-description')?.textContent;
   const hint = () => container.querySelector('[data-osd-translate]')?.textContent?.trim();
 
-  it('translates the shown program on Green and shows the original on Green again', async () => {
+  it('translates both visible programs on Green and restores both originals on Green again', async () => {
+    translateProgram.mockResolvedValueOnce({ title: 'Programm 1', description: 'Beschreibung 1' })
+      .mockResolvedValueOnce({ title: 'Programm 2', description: '' });
     state = snapshot({ nowPlaying: PROGRAMME, upcoming: { ...PROGRAMME, title: 'Programme 2' } });
     osd.show();
+    const nextTime = container.querySelector('.osd-next-time')?.textContent;
     expect(hint()).toBe('Translate program info with AI');
     osd.toggleTranslation();
     expect(hint()).toBe('Show original');
@@ -577,13 +627,73 @@ describe('PlayerOsd program translation', () => {
     expect(translateProgram).toHaveBeenCalledWith({ title: 'Programme 1', description: 'Description 1' }, 'en', expect.anything());
     expect(title()).toBe('Programm 1');
     expect(description()).toBe('AI translation · Beschreibung 1');
-    expect(translateProgram).toHaveBeenCalledTimes(1);
-    expect(container.querySelector('.osd-next-title')?.firstChild?.textContent?.trim()).toBe('Programme 2');
+    expect(container.querySelector('.osd-next-title')?.textContent).toContain('Programm 2');
+    expect(container.querySelector('.osd-next-time')?.textContent).toBe(nextTime);
 
     osd.toggleTranslation();
     expect(title()).toBe('Programme 1');
     expect(description()).toBe('Description 1');
+    expect(container.querySelector('.osd-next-title')?.textContent).toContain('Programme 2');
     expect(hint()).toBe('Translate program info with AI');
+  });
+
+  it('offers Green for the next title when the current program has no text', async () => {
+    state = snapshot({ nowPlaying: { ...PROGRAMME, title: '', description: '' }, upcoming: PROGRAMME });
+    osd.show();
+    expect(hint()).toBe('Translate program info with AI');
+    osd.toggleTranslation();
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(translateProgram).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.osd-next-title')?.textContent).toContain('Programm 1');
+    expect(container.querySelector('.osd-next-title .ai-icon')).not.toBeNull();
+    expect(container.querySelector('.osd-next .program-translation-label')).toBeNull();
+  });
+
+  it('shows progress and failure beside Next when it is the only translation target', async () => {
+    state = snapshot({ nowPlaying: { ...PROGRAMME, title: '', description: '' }, upcoming: PROGRAMME });
+    translateProgram.mockRejectedValueOnce(new Error('network'));
+    const status = () => container.querySelector('.osd-next .program-translation-label')?.textContent;
+    osd.show();
+    osd.toggleTranslation();
+    vi.advanceTimersByTime(TRANSLATION_DWELL_MS);
+    expect(status()).toBe('Translating…');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status()).toBe('Translation failed');
+    expect(container.querySelector('.osd-next-title')?.textContent).toContain('Programme 1');
+    osd.toggleTranslation();
+    expect(status()).toBeUndefined();
+  });
+
+  it('does not mark the next title when only its description was translated', async () => {
+    state = snapshot({ nowPlaying: PROGRAMME, upcoming: { ...PROGRAMME, title: 'Programme 2' } });
+    translateProgram.mockResolvedValueOnce({ title: 'Programm 1', description: 'Beschreibung 1' })
+      .mockResolvedValueOnce({ title: 'Programme 2', description: 'Beschreibung 2' });
+    osd.show();
+    osd.toggleTranslation();
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(container.querySelector('.osd-next-title')?.textContent).toContain('Programme 2');
+    expect(container.querySelector('.osd-next-title .ai-icon')).toBeNull();
+
+    state = snapshot({ nowPlaying: state.upcoming });
+    osd.render();
+    expect(description()).toBe('AI translation · Beschreibung 2');
+  });
+
+  it('translates the next program only when catch-up shows it', async () => {
+    state = snapshot({
+      catchup: { start: 1_000_000, end: 1_000_120, title: 'Programme 2', description: '', icon: '' },
+      upcoming: PROGRAMME,
+    });
+    osd.show();
+    osd.toggleTranslation();
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(translateProgram).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('.osd-next-title')).toBeNull();
+
+    state = { ...state, catchupClock: true };
+    osd.render();
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(container.querySelector('.osd-next-title')?.textContent).toContain('Programm 1');
   });
 
   it('takes a click on its hint', () => {
@@ -615,6 +725,34 @@ describe('PlayerOsd program translation', () => {
       expect(hint()).toBeUndefined();
       osd.toggleTranslation();
       expect(ProgramTranslation.active).toBe(false);
+    } finally {
+      protects.mockRestore();
+    }
+  });
+
+  it('neither shows cached translations nor sends new programs after tuning to a guarded channel', async () => {
+    state = snapshot({ nowPlaying: PROGRAMME, upcoming: { ...PROGRAMME, title: 'Programme 2' } });
+    osd.show();
+    osd.toggleTranslation();
+    await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+    expect(title()).toBe('Programm 1');
+    expect(container.querySelector('.osd-next-title .ai-icon')).not.toBeNull();
+    translateProgram.mockClear();
+
+    const protects = vi.spyOn(ParentalControlService, 'protects').mockReturnValue(true);
+    try {
+      state = { ...state, channel: { ...CHANNEL, id: 'ch2' } };
+      osd.render();
+      expect(title()).toBe('Programme 1');
+      expect(description()).toBe('Description 1');
+      expect(container.querySelector('.osd-next-title')?.textContent).toContain('Programme 2');
+      expect(container.querySelector('.ai-icon')).toBeNull();
+
+      state = { ...state, nowPlaying: { ...PROGRAMME, title: 'Programme 3' }, upcoming: { ...PROGRAMME, title: 'Programme 4' } };
+      osd.render();
+      await vi.advanceTimersByTimeAsync(TRANSLATION_DWELL_MS);
+      expect(ProgramTranslation.active).toBe(true);
+      expect(translateProgram).not.toHaveBeenCalled();
     } finally {
       protects.mockRestore();
     }

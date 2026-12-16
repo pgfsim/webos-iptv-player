@@ -2,7 +2,9 @@ import type { Action, AudioTrackOption, Channel, SubtitleTrackOption, Translatio
 import { CONFIG } from '../config';
 import { $, html, inShownView, onceTransitionEnd, raw, withInstantScroll, type Safe } from '../utils/dom';
 import { morph } from '../utils/morph';
-import { AI_ICON, ASPECT_ICON, AUDIO_ICON, QUALITY_ICON, SPEED_ICON, SUBTITLE_ICON } from './icons';
+import { AI_ICON, ASPECT_ICON, AUDIO_ICON, PHONE_ICON, QUALITY_ICON, SPEED_ICON, SUBTITLE_ICON } from './icons';
+import { qrDataUrl } from '../utils/qr';
+import type { ServiceInfo } from '../../shared/setup';
 import { t } from '../i18n';
 import {
   PLAYBACK_RATES,
@@ -10,6 +12,7 @@ import {
   type PlaybackRateState,
 } from '../services/playback-rate';
 import { Focus, type FocusScope, type Via } from '../navigation/focus-scope';
+import { positionRowRing, rowFocusLayer } from '../navigation/row-focus-band';
 import { ASPECT_RATIOS, type AspectRatio } from '../services/aspect-ratio';
 import { tierRate, type QualityOverride, type QualityTier, type VideoQuality } from '../utils/video-quality';
 import { qualityTierLabel, videoQualityLabel } from './video-quality-labels';
@@ -25,6 +28,9 @@ export interface QualityMenuState {
 }
 
 const AUTO_HIDE_MS = 5000;
+const MENU_FOCUS_LAYER = rowFocusLayer('menu-focus-band');
+// Long enough to fetch a phone and scan, short enough to spare an OLED panel.
+const PHONE_HIDE_MS = 60000;
 
 const MENU_ITEMS = [
   { action: 'red', color: 'red', labelKey: 'player.guide' },
@@ -55,6 +61,7 @@ const OPEN_ASPECT = '__aspect_open__';
 const PICK_ASPECT = '__aspect_ratio__';
 const OPEN_QUALITY = '__quality_open__';
 const PICK_QUALITY = '__quality_pick__';
+const OPEN_PHONE = '__phone_open__';
 
 function qualityValue(state: QualityMenuState): string {
   if (state.override === 'auto') return t('player.qualityAuto');
@@ -74,6 +81,10 @@ function aspectLabel(mode: AspectRatio): string {
   if (mode === 'auto') return t('player.aspectAuto');
   if (mode === 'zoom') return t('player.aspectZoom');
   return mode === '16x9' ? '16:9' : '4:3';
+}
+
+function menuChoices(rows: Safe): Safe {
+  return html`<div class="menu-items menu-choices">${rows}${MENU_FOCUS_LAYER}</div>`;
 }
 
 /**
@@ -111,7 +122,12 @@ export class PlayerMenu {
   private isVisible = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private focusIdx = 0;
-  private mode: 'main' | 'audio' | 'subtitles' | 'translate' | 'speed' | 'aspect' | 'quality' = 'main';
+  private mode: 'main' | 'audio' | 'subtitles' | 'translate' | 'speed' | 'aspect' | 'quality' | 'phone' = 'main';
+  // The phone remote's setup info: undefined until the first answer, null if
+  // the service is away. Kept between openings, so the QR code shows at once
+  // while a fresh answer loads.
+  private phoneInfo: ServiceInfo | null | undefined;
+  private phoneRequest = 0;
   private cancelHide: (() => void) | null = null;
   // Registered on the first show; focusIdx stays the model, the scope paints it.
   private scope: FocusScope | null = null;
@@ -142,6 +158,9 @@ export class PlayerMenu {
     private onVisibilityChange: () => void = () => {},
     // null hides the row that opens the translation language list.
     private getTranslateLanguages: () => TranslationLanguageOption[] | null = () => null,
+    // false hides the Phone Remote row.
+    private phoneRemoteAvailable: () => boolean = () => false,
+    private getPhoneRemote: () => Promise<ServiceInfo | null> = () => Promise.resolve(null),
   ) {
     this.getCurrentChannel = getCurrentChannel;
     this.onAction = onAction;
@@ -175,11 +194,13 @@ export class PlayerMenu {
       const el = this.el;
       this.scope = Focus.register({
         id: 'player.menu',
+        mode: () => this.mode,
         hoverOnSettle: true,
         root: el,
         restrict: 'self-first',
         when: () => inShownView(el),
         defaultKey: () => this.keyAt(this.focusIdx),
+        positionRing: row => positionRowRing(row, 'adjacent'),
         reveal: (key) => this.revealRow(key),
       });
     }
@@ -274,7 +295,7 @@ export class PlayerMenu {
         return;
       }
       this.hide();
-    }, AUTO_HIDE_MS);
+    }, this.mode === 'phone' ? PHONE_HIDE_MS : AUTO_HIDE_MS);
   }
 
   /** Back inside the menu: leave a sub-menu without closing. Returns whether it
@@ -384,6 +405,8 @@ export class PlayerMenu {
       this.openAspect();
     } else if (action === OPEN_QUALITY) {
       this.openQuality();
+    } else if (action === OPEN_PHONE) {
+      this.openPhone();
     } else if (action === BACK) {
       this.handleBack();
     } else if (action === PICK_AUDIO) {
@@ -496,6 +519,21 @@ export class PlayerMenu {
     this.resetTimer();
   }
 
+  private openPhone(): void {
+    this.mode = 'phone';
+    this.render();
+    this.openAt(0);
+    this.resetTimer();
+    // A slower earlier answer would bring back a code a reset replaced.
+    const request = ++this.phoneRequest;
+    void this.getPhoneRemote().then((info) => {
+      if (request !== this.phoneRequest) return;
+      const changed = JSON.stringify(info) !== JSON.stringify(this.phoneInfo);
+      this.phoneInfo = info;
+      if (changed && this.mode === 'phone') this.render();
+    });
+  }
+
   private qualityActiveKey(state: QualityMenuState): string {
     // With the setting on Auto, an Auto pick is the Default row.
     if (state.override === 'auto') return state.setting === 'auto' ? 'quality:default' : 'quality:auto';
@@ -517,6 +555,7 @@ export class PlayerMenu {
     else if (this.mode === 'speed') this.renderSpeed();
     else if (this.mode === 'aspect') this.renderAspect();
     else if (this.mode === 'quality') this.renderQuality();
+    else if (this.mode === 'phone') this.renderPhone();
     else this.renderMain();
   }
 
@@ -542,7 +581,7 @@ export class PlayerMenu {
         <h2>${t('player.menu')}</h2>
         ${chName ? html`<div class="menu-subtitle">${t('player.playing', { name: chName })}</div>` : ''}
       </div>
-      <div class="menu-items">
+      ${menuChoices(html`
         ${rows.map((item) => html`
           <div class="menu-item"
                data-key="${item.action}"
@@ -596,6 +635,47 @@ export class PlayerMenu {
             <span class="menu-item-value">${speed.rate}x</span>
           </div>
         ` : ''}
+        ${this.phoneRemoteAvailable() ? html`
+          <div class="menu-item"
+               data-key="${OPEN_PHONE}"
+               data-focusable data-menu-action="${OPEN_PHONE}">
+            <span class="menu-icon phone">${raw(PHONE_ICON)}</span>
+            <span class="menu-item-label">${t('player.phoneRemote')}</span>
+          </div>
+        ` : ''}
+      `)}
+    `);
+  }
+
+  private renderPhone(): void {
+    const el = this.el;
+    if (!el) return;
+    const info = this.phoneInfo;
+    const body = info === undefined
+      ? html`<div class="menu-phone-status">${t('settings.checkingSetup')}</div>`
+      : info === null
+        ? html`<div class="menu-phone-status">${t('settings.setupUnavailable')}</div>`
+        : html`
+          <img class="setup-qr menu-phone-qr" alt="${t('settings.qrAlt', { url: info.setupUrl })}"
+               src="${qrDataUrl(info.setupUrl)}">
+          <div class="menu-phone-text">${t('settings.setupScanQr')}</div>
+          <div class="menu-phone-text">${t('settings.setupOpenInBrowser')}</div>
+          <div class="menu-phone-value">${info.manualUrl}</div>
+          <div class="menu-phone-text">${t('settings.setupPairingPrompt')}</div>
+          <div class="menu-phone-value menu-phone-code">${info.pairingCode}</div>
+        `;
+
+    morph(el, html`
+      <div class="menu-header">
+        <h2>${t('player.phoneRemote')}</h2>
+      </div>
+      <div class="menu-items">
+        <div class="menu-item" data-key="${BACK}"
+             data-focusable data-menu-action="${BACK}">
+          <span class="menu-check menu-back">‹</span>
+          <span class="menu-item-label">${t('common.back')}</span>
+        </div>
+        <div class="menu-phone" data-key="phone-info">${body}</div>
       </div>
     `);
   }
@@ -609,7 +689,7 @@ export class PlayerMenu {
       <div class="menu-header">
         <h2>${t('player.aspectRatio')}</h2>
       </div>
-      <div class="menu-items">
+      ${menuChoices(html`
         <div class="menu-item" data-key="${BACK}"
              data-focusable data-menu-action="${BACK}">
           <span class="menu-check menu-back">‹</span>
@@ -623,7 +703,7 @@ export class PlayerMenu {
             <span class="menu-track-label">${aspectLabel(mode)}</span>
           </div>
         `)}
-      </div>
+      `)}
     `);
   }
 
@@ -639,7 +719,7 @@ export class PlayerMenu {
       <div class="menu-header">
         <h2>${t('player.videoQuality')}</h2>
       </div>
-      <div class="menu-items">
+      ${menuChoices(html`
         <div class="menu-item" data-key="${BACK}"
              data-focusable data-menu-action="${BACK}">
           <span class="menu-check menu-back">‹</span>
@@ -665,7 +745,7 @@ export class PlayerMenu {
             <span class="menu-track-label">${qualityTierLabel(tier)}</span>
           </div>
         `)}
-      </div>
+      `)}
     `);
   }
 
@@ -678,7 +758,7 @@ export class PlayerMenu {
       <div class="menu-header">
         <h2>${t('player.playbackSpeed')}</h2>
       </div>
-      <div class="menu-items">
+      ${menuChoices(html`
         <div class="menu-item" data-key="${BACK}"
              data-focusable data-menu-action="${BACK}">
           <span class="menu-check menu-back">‹</span>
@@ -692,7 +772,7 @@ export class PlayerMenu {
             <span class="menu-track-label">${rate}x</span>
           </div>
         `)}
-      </div>
+      `)}
     `);
   }
 
@@ -706,7 +786,7 @@ export class PlayerMenu {
       <div class="menu-header">
         <h2>${t('player.audioTrack')}</h2>
       </div>
-      <div class="menu-items">
+      ${menuChoices(html`
         <div class="menu-item" data-key="${BACK}"
              data-focusable data-menu-action="${BACK}">
           <span class="menu-check menu-back">‹</span>
@@ -719,7 +799,7 @@ export class PlayerMenu {
             <span class="menu-track-label">${t.label}</span>
           </div>
         `)}
-      </div>
+      `)}
     `);
   }
 
@@ -736,7 +816,7 @@ export class PlayerMenu {
       <div class="menu-header">
         <h2>${t('player.subtitles')}</h2>
       </div>
-      <div class="menu-items">
+      ${menuChoices(html`
         <div class="menu-item" data-key="${BACK}"
              data-focusable data-menu-action="${BACK}">
           <span class="menu-check menu-back">‹</span>
@@ -787,7 +867,7 @@ export class PlayerMenu {
               <span class="menu-item-value">${st.label}</span>
             </div>` : '';
         })()}
-      </div>
+      `)}
     `);
   }
 
@@ -800,8 +880,8 @@ export class PlayerMenu {
       <div class="menu-header">
         <h2>${t('player.translationLanguage')}</h2>
       </div>
-      <div class="menu-items">
-        <div class="menu-item" data-key="${BACK}"
+      ${menuChoices(html`
+        <div class="menu-item" data-key="translate-back"
              data-focusable data-menu-action="${BACK}">
           <span class="menu-check menu-back">‹</span>
           <span class="menu-item-label">${t('common.back')}</span>
@@ -813,7 +893,7 @@ export class PlayerMenu {
             <span class="menu-track-label">${language.label}</span>
           </div>
         `)}
-      </div>
+      `)}
     `);
   }
 

@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { SpatialNav, isFocusMove, type SpatialNavOptions } from './spatial-nav';
 import { Focus, type FocusScope } from './focus-scope';
 import { applyAnimationMode } from '../services/motion-service';
 import { morph } from '../utils/morph';
 import { html } from '../utils/dom';
+import { scopeId } from '../test/scope-id';
 
 // jsdom implements no layout: scrollIntoView is missing and getBoundingClientRect
 // returns zeros. Stub both so focus()/move() can be exercised deterministically.
@@ -42,7 +45,7 @@ function bound(container: HTMLElement, options: SpatialNavOptions = {}): { nav: 
   });
   let nav: SpatialNav | null = null;
   const scope = Focus.register({
-    id: 'nav.test',
+    id: scopeId('nav.test'),
     root: container,
     defaultKey: () => nav?.focused?.dataset.key ?? null,
   });
@@ -865,6 +868,29 @@ describe('SpatialNav', () => {
       listBottom.remove();
       nav.move('right');
       expect(nav.focused).toBe(listTop);
+    });
+
+    it('does not keep a container that left the page alive', async () => {
+      setFlagsFromString('--expose-gc');
+      const gc = runInNewContext('gc') as () => void;
+      const root = makeContainer();
+      const nav = new SpatialNav(root, undefined, { follow: false });
+      const gone = ((): WeakRef<HTMLElement> => {
+        const list = document.createElement('div');
+        list.setAttribute('data-nav-container', '');
+        const item = focusable({ x: 0, y: 0 });
+        list.appendChild(item);
+        root.appendChild(list);
+        nav.focus(item);
+        nav.focus(null);
+        list.remove();
+        return new WeakRef(list);
+      })();
+      // Past the observers' records and the job that made the reference.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      gc();
+      expect(gone.deref()).toBeUndefined();
+      root.remove();
     });
   });
 

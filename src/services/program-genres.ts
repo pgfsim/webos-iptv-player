@@ -1,4 +1,5 @@
 import type { Channel, Programme } from '../types';
+import { titleKey, titleKeyHashes } from '../utils/title-key';
 import { formatNumber, t, type TextMessageKey } from '../i18n';
 import { CONFIG } from '../config';
 import { createLogger } from '../utils/logger';
@@ -6,7 +7,7 @@ import { runInFrameSlices } from '../utils/frame-slices';
 import { EpgService } from './epg-service';
 import { getCachedLlmResult, setCachedLlmResult } from './idb-cache';
 import { LlmService } from './llm/llm-service';
-import { featureEnabled, replanAfterOverflow } from './llm/config';
+import { featureEnabled, replanAfterOverflow, ReplyBudget } from './llm/config';
 import { LlmError } from './llm/client';
 import { ParentalControlService, liveParentalRequest } from './parental-control';
 import { PlaylistService } from './playlist-service';
@@ -85,10 +86,7 @@ function today(): number {
   return Math.floor(Date.now() / DAY_MS);
 }
 
-/** A title as the store keys it: case, spacing, and punctuation folded, so repeats of a show match. */
-export function titleKey(title: string): string {
-  return title.toLowerCase().replace(/[\s.,:;!?¡¿'"`“”‘’«»()[\]{}\-–—_/\\|*#~+]+/g, ' ').trim();
-}
+export { titleKey };
 
 function keyOf(programme: Programme): string {
   let key = keys.get(programme);
@@ -226,6 +224,7 @@ function stopStale(stale: () => boolean = jobStale): boolean {
 // Visits each program of the unhidden, unprotected channels that is on in the
 // next 24 hours, a channel at a time; false when `current` stops it. Channels
 // the user hid stay out even while edit mode or "show hidden" lists them.
+// A visit sees the guide's own programme, its times before any offset.
 function walkWindow(visit: (programme: Programme) => void, current: () => boolean): Promise<boolean> {
   const now = Date.now();
   const end = now + WINDOW_MS;
@@ -240,9 +239,13 @@ function walkWindow(visit: (programme: Programme) => void, current: () => boolea
     const id = EpgService.findChannelId(channels[index++]);
     if (!id || listed.has(id)) return false;
     listed.add(id);
-    for (const programme of EpgService.getProgrammes(id) ?? []) {
-      if (programme.start.getTime() >= end) break;
-      if (programme.stop.getTime() > now) visit(programme);
+    const guide = EpgService.getUnshiftedProgrammes(id);
+    if (!guide) return false;
+    const from = now - guide.offsetMs;
+    const until = end - guide.offsetMs;
+    for (const programme of guide.programmes) {
+      if (programme.start.getTime() >= until) break;
+      if (programme.stop.getTime() > from) visit(programme);
     }
     return false;
   }, { shouldContinue: current });
@@ -294,6 +297,7 @@ async function runJob(signal: AbortSignal): Promise<void> {
   let planned = LlmService.contextTokens();
   const plan = (items: readonly GenreItem[], contextTokens: number) => planGenreBatches(items, contextTokens, LlmService.outputCap());
   const batches = plan(work.items, planned);
+  const reply = new ReplyBudget(genreReplyTokens);
   // Nothing new since a run that counted: the count stands.
   if (!batches.length && status.state === 'done') return;
   let cached = 0;
@@ -319,7 +323,7 @@ async function runJob(signal: AbortSignal): Promise<void> {
     }
     setStatus({ state: 'running', done: index, total: batches.length });
     try {
-      const result = await classifyBatch(batches[index], signal);
+      const result = await classifyBatch(batches[index], signal, reply.tokens(batches[index].length));
       // Stopped meanwhile (turned off, cache cleared): keep nothing.
       if (signal.aborted) return;
       if (result.cached) cached++;
@@ -340,6 +344,7 @@ async function runJob(signal: AbortSignal): Promise<void> {
     } catch (error) {
       // Too long for the model: the same titles go again in smaller batches, and so do the later ones.
       if (error instanceof LlmError && error.reason === 'context' && batches[index].length > 1) {
+        reply.cutOff(error.replyBudget, batches[index].length);
         planned = replanAfterOverflow(batches, index, planned, LlmService.contextTokens(), plan);
         index--;
         continue;
@@ -411,6 +416,20 @@ export function programGenre(programme: Programme): ProgramGenre | null {
   if (!active || programme.category.trim()) return null;
   const entry = entries.get(keyOf(programme));
   return entry && entry.g ? entry.g : null;
+}
+
+/**
+ * The AI genre of each program title without a category, as its label, keyed
+ * by the hash of the title's key, as the worker's guide index holds it; null
+ * while AI genres are off.
+ */
+export function aiGenreTable(): Array<[number, number, string]> | null {
+  if (!active) return null;
+  const table: Array<[number, number, string]> = [];
+  entries.forEach((entry, key) => {
+    if (entry.g) table.push([...titleKeyHashes(key), genreLabel(entry.g)]);
+  });
+  return table;
 }
 
 export function genreLabel(genre: ProgramGenre): string {

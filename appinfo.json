@@ -1,6 +1,6 @@
 {
   "id": "com.lennylxx.iptv",
-  "version": "1.18.0",
+  "version": "1.20.0",
   "vendor": "lennylxx",
   "type": "web",
   "main": "index.html",
@@ -14,6 +14,8 @@
   "transparent": false,
   "requiredACG": [
     "activity.operation",
+    "application.launcher",
+    "application.query",
     "drm.operation",
     "drm.query"
   ]

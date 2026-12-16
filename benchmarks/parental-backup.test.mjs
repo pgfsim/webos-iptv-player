@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { IDBFactory, IDBKeyRange, IDBObjectStore } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CACHE_FORMAT } from '../src/services/idb-schema.ts';
 import {
   cleanupBenchmarkFixture,
   clearParentalConfig,
@@ -10,6 +11,7 @@ import {
 
 const fixture = {
   scale: 50,
+  catalogFormat: CACHE_FORMAT.catalog,
   accountId: 'a1',
   epgUrl: 'http://host/epg',
   backupKey: 'backup',
@@ -169,5 +171,45 @@ describe('TV benchmark parental backup', () => {
     expect(results.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected']);
     await cleanupBenchmarkFixture(fixture);
     expect(await readConfig()).toEqual({ key: 'config', value: { pin: 'p1' } });
+  });
+});
+
+describe('TV benchmark channel-state backup', () => {
+  const key = 'live-categories:benchmark-large-playlist-refresh';
+  const states = run => new Promise((resolve, reject) => {
+    const open = indexedDB.open('iptv');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction('channel-state', 'readwrite');
+      const request = run(tx.objectStore('channel-state'));
+      tx.oncomplete = () => {
+        open.result.close();
+        resolve(request.result);
+      };
+      tx.onerror = () => reject(tx.error);
+    };
+  });
+  const withKeys = { ...fixture, channelStateKeys: [key] };
+
+  beforeEach(async () => {
+    globalThis.indexedDB = new IDBFactory();
+    globalThis.IDBKeyRange = IDBKeyRange;
+    localStorage.clear();
+    await rebuildBenchmarkDatabase();
+  });
+
+  it('removes the snapshot a benchmark account left on a device that had none', async () => {
+    await installBenchmarkFixture(withKeys);
+    await states(store => store.put({ key, value: { ids: ['1'] } }));
+    await cleanupBenchmarkFixture(fixture);
+    expect(await states(store => store.get(key))).toBeUndefined();
+  });
+
+  it('puts back a snapshot the device already had under that key', async () => {
+    await states(store => store.put({ key, value: { ids: ['device'] } }));
+    await installBenchmarkFixture(withKeys);
+    await states(store => store.put({ key, value: { ids: ['benchmark'] } }));
+    await cleanupBenchmarkFixture(fixture);
+    expect(await states(store => store.get(key))).toEqual({ key, value: { ids: ['device'] } });
   });
 });

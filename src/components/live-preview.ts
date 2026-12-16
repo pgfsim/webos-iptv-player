@@ -9,6 +9,7 @@ import type {
   Channel,
   ChannelScope,
   LivePlaybackSnapshot,
+  PlaylistEntry,
   Programme,
 } from '../types';
 import { channelExactStreamIdentity, channelKey } from '../utils/channel';
@@ -59,6 +60,7 @@ export class LivePreview {
   private channelSet: Channel[] | null = null;
   private channelKey = '';
   private channelAvailable = true;
+  private retainedUpload: Channel | null = null;
   // What airs now, then next, as the last render showed them.
   private shownPrograms: Array<Programme | null> = [];
 
@@ -205,6 +207,22 @@ export class LivePreview {
     return true;
   }
 
+  onSourcesChanged(previous: PlaylistEntry[], next: PlaylistEntry[]): void {
+    const channel = this.options.player.getLivePlaybackSnapshot()?.channel;
+    if (!channel) return;
+    for (const source of previous) {
+      if (source.source !== 'upload' || !channel.playlistIds.includes(source.id)) continue;
+      const replacement = next.find(entry => entry.id === source.id);
+      if (replacement && !isSourceEnabled(replacement)) {
+        this.retainedUpload = null;
+      } else if (!replacement || replacement.revision !== source.revision) {
+        // The file changed, not the active stream. Keep only this session.
+        this.retainedUpload = channel;
+        this.channelSet = null;
+      }
+    }
+  }
+
   canResumePlayback(): boolean {
     const { player } = this.options;
     if (!player.isInLivePreview()) return true;
@@ -221,6 +239,7 @@ export class LivePreview {
     const { channelView, player } = this.options;
     const currentView = this.options.getCurrentView();
     const state = player.getLivePlaybackSnapshot();
+    if (state?.channel !== this.retainedUpload) this.retainedUpload = null;
     if (state && player.isInLivePreview() && !StorageService.getLivePreview()) {
       player.stop();
       return;
@@ -333,6 +352,7 @@ export class LivePreview {
   }
 
   private isChannelAvailable(channel: Channel): boolean {
+    if (channel === this.retainedUpload) return true;
     const enabledSources = StorageService.getPlaylists()
       .filter(isSourceEnabled).map(source => source.id);
     if (!channel.playlistIds.some(id => enabledSources.includes(id))) return false;
@@ -421,7 +441,7 @@ export class LivePreview {
     const title = program ? programTitle(programView(source, program)) : '';
     const message = state.status === 'loading' ? t('common.loading')
       : state.status === 'buffering' ? t('preview.connecting')
-      : state.status === 'error' ? t('player.streamError') : '';
+      : state.status === 'error' ? state.failure ?? t('player.streamError') : '';
     morph(this.container, html`
       <div class="live-preview-heading" data-key="preview-heading">
         <span class="live-preview-channel">${state.channel.name}</span>
@@ -433,7 +453,7 @@ export class LivePreview {
         <time class="live-preview-clock" datetime="${formatTime(now)}">${formatTime(now)}</time>
       </div>
       <div class="live-preview-slot" data-key="preview-slot" aria-label="${t('preview.fullScreen')}">
-        ${liveBadge('live-preview-badge')}
+        ${message ? '' : liveBadge('live-preview-badge', 'preview-badge')}
         ${message ? html`
           <div class="live-preview-message"
                data-key="preview-message">${message}</div>` : ''}

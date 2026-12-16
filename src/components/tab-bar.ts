@@ -61,7 +61,8 @@ export function sectionForView(view: string): Section | null {
 interface TabBarHandlers {
   onSwitch: (section: Section) => void;
   // `pointer`: a click on the tab, which the pointer still rests on.
-  onEnter: (section: Section, via: 'key' | 'pointer') => void;
+  // `chosen`: OK picked the tab, rather than the keys only going back down.
+  onEnter: (section: Section, via: 'key' | 'pointer', chosen?: boolean) => void;
   // The search query changed (typed / cleared); the host shows the results view
   // over the current one only while the query is non-empty.
   onSearchQuery: (query: string) => void;
@@ -112,6 +113,7 @@ export class TabBar {
     this.handlers = handlers;
     this.scope = Focus.register({
       id: 'tabbar',
+      mode: () => this.searchExpanded ? 'search' : 'tabs',
       root: () => this.el,
       restrict: 'self-first',
       tier: Tier.bar,
@@ -168,6 +170,7 @@ export class TabBar {
   }
 
   setSections(hasXtream: boolean): void {
+    if (this.hasXtream === hasXtream) return;
     this.hasXtream = hasXtream;
     this.sections = hasXtream ? FULL_SECTIONS : LITE_SECTIONS;
     if (!this.sections.some((s) => s.id === this.active)) this.active = 'live';
@@ -395,7 +398,7 @@ export class TabBar {
         } else if (this.sections[this.focusIndex].id === 'search') {
           this.expandSearch('key');
         } else {
-          this.enterActive();
+          this.enterActive(action === 'select');
         }
         break;
       case 'back':
@@ -408,9 +411,10 @@ export class TabBar {
     }
   }
 
-  private enterActive(): void {
+  private enterActive(chosen = false): void {
     this.dropFocus();
-    this.handlers.onEnter(this.active, 'key');
+    if (chosen) this.handlers.onEnter(this.active, 'key', true);
+    else this.handlers.onEnter(this.active, 'key');
   }
 
   // Moving onto a section switches it live; moving onto the avatar or the

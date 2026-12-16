@@ -46,6 +46,7 @@ vi.mock('../services/playlist-service', () => ({
     playlistTabs: [{ id: 'PL1', name: 'PL1' }, { id: 'PL2', name: 'PL2' }],
     getByIndex: (i: number) => channels[i],
     indexOf: (channel: Channel) => channels.indexOf(channel),
+    indexAfterReload: (channel: Channel) => channels.indexOf(channel),
     getGroupsForPlaylist: (playlist?: string) => {
       const source = playlist ? channels.filter(ch => ch.playlistIds.includes(playlist)) : channels;
       return Array.from(new Set(source.map(ch => ch.group)));
@@ -95,6 +96,7 @@ import { setLocale } from '../i18n';
 import { Focus, Tier } from '../navigation/focus-scope';
 import { setInputMode } from '../navigation/input-mode';
 import { PlaylistService } from '../services/playlist-service';
+import { scopeId } from '../test/scope-id';
 
 let container: HTMLElement;
 let el: HTMLElement;
@@ -600,8 +602,8 @@ describe('Sidebar', () => {
         sidebar.refresh();
         sidebar.handleAction('left');
         expect(groupItems().length).toBeLessThan(60);
-        expect(el.querySelector<HTMLElement>('.sidebar-group-spacer')?.style.height)
-          .toBe('3200192px');
+        expect(el.querySelector('.sidebar-group-spacer')?.getAttribute('style'))
+          .toBe('height:3200192px');
       } finally {
         PlaylistService.getGroupsForPlaylist = originalGroups;
         PlaylistService.getGroupCount = originalCount;
@@ -1013,7 +1015,7 @@ describe('Sidebar', () => {
       expect(row.querySelector('.channel-health-dot')).toBeNull();
     });
 
-    it('marks only the exact recent playback as playing', () => {
+    it('distinguishes the playing and focused recent programs across an upload', () => {
       getCurrentCatchupStart.mockReturnValue(2000);
       recentMock.items = [
         {
@@ -1059,6 +1061,16 @@ describe('Sidebar', () => {
 
       expect(items().map(item => item.classList.contains('playing')))
         .toEqual([false, true, false]);
+      sidebar.handleAction('down');
+      expect(items()[1].classList.contains('focused')).toBe(true);
+      recentMock.items = [recentMock.items[2], recentMock.items[0], recentMock.items[1]];
+      sidebar.refresh(true);
+      expect(items()[2].classList.contains('focused')).toBe(true);
+      sidebar.handleAction('up');
+      sidebar.handleAction('up');
+      recentMock.items = [recentMock.items[1], recentMock.items[2], recentMock.items[0]];
+      sidebar.refresh(true);
+      expect(items()[2].classList.contains('focused')).toBe(true);
     });
   });
 
@@ -1102,7 +1114,7 @@ describe('Sidebar', () => {
       setInputMode('keys');
       const prompt = document.createElement('div');
       document.body.appendChild(prompt);
-      const above = Focus.register({ id: 'test.prompt', root: prompt, tier: Tier.prompt });
+      const above = Focus.register({ id: scopeId('test.prompt'), root: prompt, tier: Tier.prompt });
       Focus.push(above);
       Focus.flush();
       const reveal = vi.spyOn(sidebar as unknown as { reveal(key: string): boolean }, 'reveal');
@@ -1441,6 +1453,7 @@ describe('Sidebar', () => {
         channels.push({
           ...originalChannels[0],
           id: `ch${String(i)}`,
+          url: `http://host/${i}`,
           name: `Channel ${String(i + 1)}`,
           playlistIds: ['PL1'],
         });
@@ -1456,6 +1469,30 @@ describe('Sidebar', () => {
 
       expect(items()).toHaveLength(34);
       expect(el.querySelector<HTMLElement>('.sidebar-channel-spacer')?.style.height).toBe('105600px');
+    });
+
+    it('slides the same band to a neighbor but snaps after the virtual window changes', () => {
+      sidebar.show();
+      const band = el.querySelector<HTMLElement>('.sidebar-focus-band')!;
+      const style = vi.spyOn(window, 'getComputedStyle');
+      try {
+        sidebar.handleAction('down');
+        expect(band.style.transform).toBe(`translate3d(0px, ${items()[1].style.top}, 0px)`);
+        expect(style).not.toHaveBeenCalledWith(band);
+        const list = el.querySelector<HTMLElement>('.sidebar-channel-list')!;
+        Object.defineProperty(list, 'clientHeight', { value: 460, configurable: true });
+        list.scrollTop = 5000;
+        list.dispatchEvent(new Event('scroll'));
+        vi.advanceTimersByTime(40);
+        sidebar.handleAction('down');
+        const row = ringed()[0] as HTMLElement;
+        expect(Number(row.dataset.sidebarPos)).toBeGreaterThan(30);
+        expect(el.querySelector('.sidebar-focus-band')).toBe(band);
+        expect(style).toHaveBeenCalledWith(band);
+        expect(band.style.transform).toBe(`translate3d(0px, ${row.style.top}, 0px)`);
+      } finally {
+        style.mockRestore();
+      }
     });
 
     it('keeps remote focus and selection on global channel positions', () => {

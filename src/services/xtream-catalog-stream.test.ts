@@ -1,4 +1,3 @@
-import { packCatalog, readCatalogData } from './catalog-cache-codec';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   cancelXtreamCatalogStream,
@@ -8,7 +7,7 @@ import {
 } from './xtream-catalog-stream';
 import { writeHeldValue } from '../workers/held-values';
 import type { CacheWrite } from '../workers/search-cache-reader';
-import { serializedBytes } from '../utils/serialized-bytes';
+import { wholeCatalogBytes } from './catalog-chunks';
 import type { SeriesItem, VodItem } from '../types';
 
 const request = (categoryIds: string[]): XtreamCatalogStreamRequest => ({
@@ -58,15 +57,16 @@ describe('streamXtreamCatalogInWorker', () => {
 
   it('keeps items of unknown categories last when the categories are stale', async () => {
     serve(JSON.stringify([
-      movie(10, '1'), movie(30, '9'), movie(20, '2'), movie(10, '9'), movie(40, ''), movie(31, '8'),
+      movie(10, '9'), movie(30, '9'), movie(20, '2'), movie(10, '1'), movie(40, ''), movie(31, '8'),
     ]));
     const chunks: XtreamCatalogStreamChunk[] = [];
     await streamXtreamCatalogInWorker(
-      { ...request(['2', '1']), keepUnknownCategories: true },
+      { ...request(['2', '1', '2']), keepUnknownCategories: true },
       chunk => chunks.push(chunk),
     );
     expect(chunks.flatMap(chunk => chunk.items.map(item => 'streamId' in item && item.streamId)))
       .toEqual(['20', '10', '30', '31']);
+    expect(chunks[0].items[1].categoryId).toBe('1');
   });
 
   it('waits longer for the headers than for a stalled body', async () => {
@@ -131,10 +131,9 @@ describe('streamXtreamCatalogInWorker', () => {
       async batch => { writes.push(...batch); },
     );
     expect(result).toBe('written');
-    // Fork: held and written packed, to fit the TV's storage quota.
-    expect(writes[0].value).toEqual({ data: packCatalog(items) });
-    expect(readCatalogData((writes[0].value as { data: unknown }).data)).toEqual(items);
-    expect(response.held!.bytes).toBe(serializedBytes(packCatalog(items)));
+    expect(writes[0].value).toEqual({ data: items });
+    // Fork: counted as its chunks are stored, packed by column.
+    expect(response.held!.bytes).toBe(wholeCatalogBytes(items));
   });
 
   it('keeps a detached list in the worker and sends no items', async () => {

@@ -112,6 +112,29 @@ describe('PlayerMenu', () => {
   describe('handleAction', () => {
     beforeEach(() => menu.show());
 
+    it('moves one band between neighboring rows and snaps when a row changes height', () => {
+      const band = el.querySelector<HTMLElement>('.menu-focus-band')!;
+      expect(band).not.toBeNull();
+      const rows = items();
+      for (let i = 0; i < 3; i++) {
+        Object.defineProperty(rows[i], 'offsetTop', { value: 20 + i * 73 });
+        Object.defineProperty(rows[i], 'offsetHeight', { value: i === 2 ? 80 : 67 });
+      }
+      menu.handleAction('up');
+      const style = vi.spyOn(window, 'getComputedStyle');
+      try {
+        menu.handleAction('down');
+        expect(band.style.transform).toBe('translate3d(0px, 93px, 0px)');
+        expect(style).not.toHaveBeenCalledWith(band);
+        menu.handleAction('down');
+        expect(style).toHaveBeenCalledWith(band);
+        expect(el.querySelector('.menu-focus-band')).toBe(band);
+        expect(band.style.height).toBe('80px');
+      } finally {
+        style.mockRestore();
+      }
+    });
+
     it('down then up moves the focus highlight', () => {
       menu.handleAction('down');
       expect(items()[1].classList.contains('focused')).toBe(true);
@@ -297,6 +320,24 @@ describe('PlayerMenu', () => {
     it('adds the hidden class once the fade-out ends', () => {
       menu.show();
       menu.hide();
+      expect(el.classList.contains('hidden')).toBe(false);
+      transitionEnd();
+      expect(el.classList.contains('hidden')).toBe(true);
+    });
+
+    it('finishes a rapid close even if the panel never starts transitioning', () => {
+      const engine = ignoreListenerOptions();
+      menu.show();
+      menu.hide();
+      vi.advanceTimersByTime(500);
+      expect(el.classList.contains('hidden')).toBe(true);
+      expect(engine.attached()).toBe(0);
+    });
+
+    it('does not finish the panel slide when a focus band transition bubbles', () => {
+      menu.show();
+      menu.hide();
+      el.querySelector('.menu-focus-band')!.dispatchEvent(new Event('transitionend', { bubbles: true }));
       expect(el.classList.contains('hidden')).toBe(false);
       transitionEnd();
       expect(el.classList.contains('hidden')).toBe(true);
@@ -581,6 +622,7 @@ describe('PlayerMenu', () => {
       expect(container.querySelector('#player-menu h2')!.textContent).toBe('Translation language');
       expect(items().map(i => i.textContent!.replace(/\s+/g, ' ').trim())).toEqual(['‹ Back', 'Deutsch', '✓ Français']);
       expect(focused()!.dataset.key).toBe('translate:fr');
+      expect(focused()!.parentElement!.lastElementChild).toBe(el.querySelector('.row-focus-layer'));
 
       // Back returns to the subtitles, on the row that opened the list.
       expect(menu.handleBack()).toBe(true);
@@ -1002,6 +1044,137 @@ describe('PlayerMenu', () => {
       menu.handleAction('down');
       menu.handleAction('select'); // Settings (second row)
       expect(onAction).toHaveBeenCalledWith('blue');
+    });
+  });
+  describe('phone remote', () => {
+    const INFO = {
+      ip: '192.0.2.10', port: 16888, pairingCode: '1234',
+      setupUrl: 'http://192.0.2.10:16888/?token=t1', manualUrl: 'http://192.0.2.10:16888',
+    };
+
+    function withPhone(available: boolean, info: typeof INFO | null = INFO): void {
+      const fresh = el.cloneNode(false) as HTMLElement;
+      el.replaceWith(fresh);
+      el = fresh;
+      menu = new PlayerMenu(
+        container, getCurrentChannel, onAction,
+        getAudioTracks, selectAudioTrack,
+        getSubtitleTracks, selectSubtitleTrack,
+        getSubtitleOffsetState, openSubtitleOffset,
+        getPlaybackRateState, selectPlaybackRate,
+        subtitleSearchAvailable, openSubtitleSearch,
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        () => available, () => Promise.resolve(info),
+      );
+    }
+
+    const row = (): HTMLElement | null => el.querySelector('[data-menu-action="__phone_open__"]');
+
+    it('hides the Phone Remote row while the setup service is away', () => {
+      withPhone(false);
+      menu.show();
+      expect(row()).toBeNull();
+    });
+
+    it('shows the QR code, address, and pairing code, and stays up while a phone scans it', async () => {
+      withPhone(true);
+      menu.show();
+      expect(row()!.textContent).toContain('Phone Remote');
+      row()!.click();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(el.querySelector<HTMLImageElement>('.menu-phone-qr')!.src).toMatch(/^data:image\//);
+      expect(Array.from(el.querySelectorAll('.menu-phone-value')).map(node => node.textContent))
+        .toEqual(['http://192.0.2.10:16888', '1234']);
+      vi.advanceTimersByTime(59000);
+      expect(menu.visible).toBe(true);
+      menu.handleAction('down');
+      vi.advanceTimersByTime(59000);
+      expect(menu.visible).toBe(true);
+
+      menu.handleBack();
+      expect(row()).not.toBeNull();
+      vi.advanceTimersByTime(5000);
+      expect(menu.visible).toBe(false);
+    });
+
+    it('shows the last QR code at once when reopened, then updates a changed code', async () => {
+      const fresh = el.cloneNode(false) as HTMLElement;
+      el.replaceWith(fresh);
+      el = fresh;
+      let answer: (info: typeof INFO) => void = () => {};
+      const getInfo = vi.fn<() => Promise<typeof INFO | null>>()
+        .mockResolvedValueOnce(INFO)
+        .mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+      menu = new PlayerMenu(
+        container, getCurrentChannel, onAction,
+        getAudioTracks, selectAudioTrack,
+        getSubtitleTracks, selectSubtitleTrack,
+        getSubtitleOffsetState, openSubtitleOffset,
+        getPlaybackRateState, selectPlaybackRate,
+        subtitleSearchAvailable, openSubtitleSearch,
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        () => true, getInfo,
+      );
+      menu.show();
+      row()!.click();
+      await vi.advanceTimersByTimeAsync(0);
+      const qr = el.querySelector<HTMLImageElement>('.menu-phone-qr')!.src;
+      menu.handleBack();
+      row()!.click();
+
+      expect(el.querySelector<HTMLImageElement>('.menu-phone-qr')!.src).toBe(qr);
+      answer({ ...INFO, pairingCode: '5678' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(el.querySelector('.menu-phone-code')!.textContent).toBe('5678');
+    });
+
+    it('keeps the newest code when an earlier answer arrives last', async () => {
+      const fresh = el.cloneNode(false) as HTMLElement;
+      el.replaceWith(fresh);
+      el = fresh;
+      let answerOld: (info: typeof INFO) => void = () => {};
+      const getInfo = vi.fn<() => Promise<typeof INFO | null>>()
+        .mockImplementationOnce(() => new Promise((resolve) => { answerOld = resolve; }))
+        .mockResolvedValueOnce({ ...INFO, pairingCode: '5678' });
+      menu = new PlayerMenu(
+        container, getCurrentChannel, onAction,
+        getAudioTracks, selectAudioTrack,
+        getSubtitleTracks, selectSubtitleTrack,
+        getSubtitleOffsetState, openSubtitleOffset,
+        getPlaybackRateState, selectPlaybackRate,
+        subtitleSearchAvailable, openSubtitleSearch,
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        () => true, getInfo,
+      );
+      menu.show();
+      row()!.click();
+      menu.handleBack();
+      row()!.click();
+      await vi.advanceTimersByTimeAsync(0);
+      answerOld(INFO);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(el.querySelector('.menu-phone-code')!.textContent).toBe('5678');
+    });
+
+    it('closes the QR code a minute after the last key', async () => {
+      withPhone(true);
+      menu.show();
+      row()!.click();
+      await vi.advanceTimersByTimeAsync(0);
+      vi.advanceTimersByTime(60000);
+      expect(menu.visible).toBe(false);
+    });
+
+    it('says so when the setup service does not answer', async () => {
+      withPhone(true, null);
+      menu.show();
+      row()!.click();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(el.querySelector('.menu-phone-qr')).toBeNull();
+      expect(el.querySelector('.menu-phone-status')!.textContent).toBe('The setup service is currently unavailable.');
     });
   });
 });

@@ -16,7 +16,6 @@ const { subtitleSearchServiceMock } = vi.hoisted(() => {
   return {
     subtitleSearchServiceMock: {
       isAvailable: () => available,
-      preferredLanguage: () => '',
       search: vi.fn(),
       download: vi.fn(async () => ({
         text: 'WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\nhi\n',
@@ -1825,6 +1824,12 @@ describe('PlayerTracks', () => {
         activeIndex: 0,
       };
       trackInternals(tracks).vodSubs = vodSubs;
+      // What a menu redrawn by onChanged reads: the new track, already active.
+      const seen: Array<{ label: string; active: boolean }[]> = [];
+      const onChanged = vi.fn(() => {
+        seen.push(tracks.getSubtitleTracks().map(({ label, active }) => ({ label, active })));
+      });
+      (trackInternals(tracks).options as { onChanged?: () => void }).onChanged = onChanged;
 
       await (
         tracks as unknown as {
@@ -1843,6 +1848,8 @@ describe('PlayerTracks', () => {
       expect(tracks.getSubtitleTracks().some((item) => item.active)).toBe(true);
       // The full happy path ran (not the catch): the pick was persisted.
       expect(StorageService.setPickedOnlineSub).toHaveBeenCalled();
+      // A menu opened while it downloaded lists the new track.
+      expect(seen[seen.length - 1]).toContainEqual({ label: 'Track 1', active: true });
     });
 
     it('does not apply or persist an online result when the VOD changed mid-download', async () => {
@@ -1901,15 +1908,18 @@ describe('PlayerTracks', () => {
       vod = activeVod;
       video = { textTracks: [] } as unknown as HTMLVideoElement;
       const addOnline = vi.fn(() => 0);
-      trackInternals(tracks).vodSubs = {
+      const vodSubs = {
         addOnline,
-        show: vi.fn(),
+        show: vi.fn((index: number) => { vodSubs.activeIndex = index; }),
         hide: vi.fn(),
         setOffset: vi.fn(),
         owns: vi.fn(() => false),
         sourceOf: vi.fn(() => -1),
         activeIndex: -1,
       };
+      trackInternals(tracks).vodSubs = vodSubs;
+      // The pick was shown when it was saved, so it comes back shown.
+      vi.mocked(StorageService.getSubtitlePref).mockReturnValue({ off: false, name: 'Track 1', lang: 'l1' });
       // Seed the pick + cache-hit for exactly this restore; `Once` + reset
       // keeps these mocks from leaking into later VOD tests. Clear `download`'s
       // history because a prior test in this file exercised it.
@@ -1924,6 +1934,11 @@ describe('PlayerTracks', () => {
       vi.mocked(getCachedSubtitle).mockResolvedValueOnce(
         'WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\nhi\n',
       );
+      const seen: Array<{ label: string; active: boolean }[]> = [];
+      const onChanged = vi.fn(() => {
+        seen.push(tracks.getSubtitleTracks().map(({ label, active }) => ({ label, active })));
+      });
+      (trackInternals(tracks).options as { onChanged?: () => void }).onChanged = onChanged;
 
       await (
         tracks as unknown as {
@@ -1933,6 +1948,7 @@ describe('PlayerTracks', () => {
       expect(getCachedSubtitle).toHaveBeenCalledWith('subdl:9');
       expect(subtitleSearchServiceMock.download).not.toHaveBeenCalled();
       expect(addOnline).toHaveBeenCalled();
+      expect(seen[seen.length - 1]).toContainEqual({ label: 'Track 1', active: true });
     });
   });
 
@@ -2375,7 +2391,7 @@ describe('PlayerTracks subtitle translation', () => {
     const languages = tracks.subtitleTranslationLanguages()!;
     // The default target first, then the Settings languages and the UI's, once each.
     expect(languages.map(language => language.code)).toEqual(
-      ['de', 'en', 'zh-CN', 'zh-TW', 'es', 'fr', 'pt', 'ru', 'ja', 'ko']);
+      ['de', 'en', 'zh-CN', 'zh-TW', 'es', 'fr', 'pt-BR', 'ru', 'ja', 'ko', 'it', 'pl', 'tr', 'uk']);
     expect(languages.find(language => language.code === 'fr')).toEqual({ code: 'fr', label: 'Français', active: false });
 
     tracks.translateSubtitles('fr');
@@ -2422,8 +2438,9 @@ describe('PlayerTracks subtitle translation', () => {
     setLocale('pt-BR');
     try {
       await showSource();
-      const portuguese = tracks.subtitleTranslationLanguages()!.filter(language => language.label === 'Português');
-      expect(portuguese.map(language => language.code)).toEqual(['pt-BR']);
+      const portuguese = tracks.subtitleTranslationLanguages()!.filter(language => language.code.startsWith('pt'));
+      expect(portuguese).toEqual([{ code: 'pt-BR', label: 'Português (Brasil)', active: false }]);
+      expect(tracks.subtitleTranslationLabel()).toContain('Português (Brasil)');
     } finally {
       setLocale('en');
     }

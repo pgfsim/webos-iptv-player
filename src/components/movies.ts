@@ -2,6 +2,7 @@ import { syncTabBarOverArt } from './tab-bar';
 import type { PlaylistEntry, VodCategory, VodItem, VodInfo, ResumeKind, WatchlistEntry, VodQueueItem } from '../types';
 import { html, raw, Safe } from '../utils/dom';
 import { morph } from '../utils/morph';
+import { runtimeMinutes } from '../utils/time';
 import { StorageService } from '../services/storage-service';
 import { loadVodCategories, loadVodStreams, loadVodInfo } from '../services/xtream-catalog';
 import { xtreamVodUrl } from '../utils/xtream-url';
@@ -19,7 +20,7 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
   protected get kicker(): string { return t('common.movies'); }
   protected readonly resumeKind: ResumeKind = 'vod';
   protected readonly parentalKind = 'vod' as const;
-  protected scopeName(): string { return 'movies'; }
+  protected scopeName(): 'movies' { return 'movies'; }
   protected get emptyMessage(): string { return t('catalog.noMovies'); }
   protected get gridEmptyMessage(): string { return t('catalog.noMoviesCategory'); }
   protected itemCount(count: number): string { return tp('catalog.movieCount', count); }
@@ -54,6 +55,7 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
     this.detailController?.abort();
     this.detailController = null;
     this.currentVod = null;
+    this.currentInfo = null;
     this.openedFromWatchlist = false;
   }
   protected onRequestSessionReset(): void {
@@ -198,7 +200,10 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
     this.infoPending = true;
     this.renderDetail();
     try {
-      this.currentInfo = await loadVodInfo(account, vod.streamId, signal);
+      const info = await loadVodInfo(account, vod.streamId, signal);
+      // Left or replaced while the details were still being stored.
+      if (signal.aborted) return;
+      this.currentInfo = info;
     } catch (err) {
       if (!this.requestFailed('Movie detail load', err, signal)) return;
       this.currentInfo = null;
@@ -206,6 +211,26 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
       if (this.detailController?.signal === signal) this.infoPending = false;
     }
     if (this.mode === 'detail' && this.currentVod === vod) this.renderDetail();
+  }
+
+  // The phone remote's "play on TV": the detail, as Search opens it, then
+  // playback from where it was left, once the detail's info has loaded.
+  // `stillOpen` says whether the TV still shows Movies: any way it moved on
+  // while the detail loaded, or a play already started, cancels this play.
+  async openAndPlay(
+    account: PlaylistEntry,
+    vod: VodItem,
+    onDetailBack: () => void,
+    stillOpen: () => boolean = () => true,
+  ): Promise<void> {
+    const opening = this.openItem(account, vod, onDetailBack);
+    // openItem opens the detail at once, so this is this call's own request.
+    const own = this.detailController;
+    await opening;
+    // Leaving Movies or a newer open while the detail loaded drops its request:
+    // nothing to play.
+    const current = !!own && own === this.detailController && !own.signal.aborted && stillOpen();
+    if (current && this.mode === 'detail' && this.currentVod === vod && this.account?.id === account.id) this.play(true);
   }
 
   private play(resume: boolean): void {
@@ -278,6 +303,8 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
     return source && text ? { source, text } : null;
   }
 
+  protected trailerId(): string { return this.currentInfo?.trailer ?? ''; }
+
   protected renderDetail(): void {
     const vod = this.currentVod;
     const a = this.account;
@@ -289,7 +316,7 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
     const poster = info?.poster || vod.poster;
     const year = info ? (info.releaseDate.match(/\d{4}/) || [''])[0] : '';
     const mins = info && info.durationSecs > 0
-      ? t('catalog.minutes', { count: Math.floor(info.durationSecs / 60) })
+      ? t('catalog.minutes', { count: runtimeMinutes(info.durationSecs) })
       : '';
     const meta = [year, mins, info?.genre, vod.rating].filter((s) => !!s);
     const watchlisted = StorageService.isWatchlisted(a.id, 'vod', vod.streamId);
@@ -319,6 +346,7 @@ export class Movies extends CatalogView<VodCategory, VodItem> {
               <span class="detail-btn-icon">${raw(PLAY_ICON)}</span><span>${t(saved ? 'catalog.playFromStart' : 'catalog.play')}</span>
             </button>
             ${this.detailIconRow('actions', [
+              this.trailerButton(),
               this.detailIconButton('watchlist', watchlistIcon(watchlisted),
                 t(watchlisted ? 'catalog.removeWatchlist' : 'catalog.addWatchlist'), watchlisted ? 'on' : ''),
               this.detailIconButton('watched', CHECK_ICON,

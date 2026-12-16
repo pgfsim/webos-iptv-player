@@ -1,8 +1,9 @@
 import type { Action, ChannelCycleMode, EpgSource, GuideLayout, ManualEpgSource, NavDirection, PlaylistEntry, TzMode, XtreamLiveCategoryFilter, XtreamLiveCategorySnapshot } from '../types';
-import { $, $$, html, raw, type Safe } from '../utils/dom';
+import { $, $$, html, raw, withInstantScroll, type Safe } from '../utils/dom';
 import { morph } from '../utils/morph';
 import { SpatialNav, isFocusMove } from '../navigation/spatial-nav';
 import { Focus, type FocusScope, type Via } from '../navigation/focus-scope';
+import { positionRowRing, rowFocusLayer } from '../navigation/row-focus-band';
 import {
   NUMBER_ENTRY_OSD_TIMEOUT_MS_OPTIONS,
   LIVE_RECONNECT_ATTEMPT_OPTIONS,
@@ -47,8 +48,8 @@ import {
 import type { LlmCapabilities, LlmConfig } from '../services/llm/types';
 import { newLiveCategoryIds, normalizeLiveCategoryFilter } from '../utils/xtream-category-filter';
 import { LiveCategoryPicker } from './live-category-picker';
-import { normalizeXtreamBaseUrl, normalizeXtreamLiveOutputPreference } from '../utils/xtream-url';
-import { genPlaylistId, isSourceEnabled } from '../utils/playlist';
+import { normalizeXtreamBaseUrl, normalizeXtreamLiveOutputPreference, xtreamEpgUrl } from '../utils/xtream-url';
+import { genPlaylistId, isSourceEnabled, loadedSources } from '../utils/playlist';
 import { channelKey } from '../utils/channel';
 import { formatEpgOffset } from '../utils/epg-offset';
 import { CONFIG } from '../config';
@@ -67,9 +68,9 @@ import {
   dropdown,
   toggleDropdown,
 } from './dropdown';
-import qrcode from 'qrcode-generator';
+import { qrDataUrl } from '../utils/qr';
 import { createLogger } from '../utils/logger';
-import { SUBTITLE_LANGUAGES } from '../utils/subtitle-tracks';
+import { findSubtitleLanguage, searchSubtitleLanguages, SUBTITLE_PRESETS } from '../../shared/subtitle-languages';
 import { ParentalControlService, isResumeConcealed, isWatchlistConcealed } from '../services/parental-control';
 import { parentalPinSupported } from '../services/parental-pin';
 import { VIDEO_QUALITIES, isVideoQuality } from '../utils/video-quality';
@@ -109,16 +110,10 @@ const log = createLogger('Settings');
 const CATEGORY_SCROLL_STABLE_FRAMES = 4;
 const CATEGORY_SCROLL_IDLE_FRAMES = 8;
 const CATEGORY_SCROLL_MAX_FRAMES = 120;
+// Clears the 3px focus ring and 20px outer glow inside `.settings-scroll`.
+const SETTINGS_RING_MARGIN = 24;
 
 type EpgScopePlaylist = Pick<PlaylistEntry, 'id' | 'name' | 'url'>;
-
-/** Generate a PNG data URL containing a QR code for the given text. */
-function qrDataUrl(text: string): string {
-  const qr = qrcode(0, 'M');
-  qr.addData(text);
-  qr.make();
-  return qr.createDataURL(6, 4);
-}
 
 /** "UTC+08:00" / "UTC-05:00" / "UTC" for a feed offset in minutes. */
 function formatOffset(min: number): string {
@@ -174,13 +169,15 @@ function themeSwatch(theme: { id: string; name: string }, activeId: string): Saf
     </button>`;
 }
 
-/** Preferred-subtitle-language options for the online-subtitle search ranking.
- *  '' = no preference. */
-function subtitleLanguages(): { value: string; label: string }[] {
-  return [
+/** An empty preference includes every language in online searches. */
+function subtitleLanguagePicker(value: string): Safe {
+  const selected = findSubtitleLanguage(value);
+  return dropdown('os-pref-lang', [
     { value: '', label: t('settings.any') },
-    ...SUBTITLE_LANGUAGES.map(({ code, label }) => ({ value: code, label })),
-  ];
+    ...SUBTITLE_PRESETS.map(({ code, label }) => ({ value: code, label })),
+    ...(selected && !selected.preset ? [{ value, label: selected.label }] : []),
+    { value: 'more', label: t('settings.moreLanguages') },
+  ], value);
 }
 
 function languageOptions(): { value: LocalePreference; label: string }[] {
@@ -351,6 +348,8 @@ function settingsNavItem(category: typeof SETTINGS_CATEGORIES[number], active: b
     </button>
   `;
 }
+
+const CATEGORY_FOCUS_LAYER = rowFocusLayer('settings-nav-band');
 
 function disabledDropdown(id: string, label: string): Safe {
   return html`
@@ -631,6 +630,7 @@ export class Settings {
   private notedKey: string | null = null;
   // The control Settings came back to, until its first reveal.
   private landedKey: string | null = null;
+  private lastReveal: { key: string; at: number; hidden: number } | null = null;
   private currentRow: Element | null = null;
   // Pending theme selection (persisted on Save; live-previewed while browsing).
   private selectedTheme = '';
@@ -674,6 +674,7 @@ export class Settings {
     private authorizeSourceRemoval:
       (id: string, proceed: () => void, turnOff?: boolean) => void =
       (_id, proceed) => proceed(),
+    private readonly syncUploads: () => Promise<void> = () => this.refreshUploads(),
   ) {
     this.container = container;
     this.onSave = onSave;
@@ -689,16 +690,19 @@ export class Settings {
     });
     this.focusScope = Focus.register({
       id: 'view.settings',
+      mode: () => container.querySelector('.dropdown.open') ? 'menu' : 'pane',
       root: container,
       leaveFor: { up: 'tabbar' },
       defaultKey: () => this.defaultKey(),
       resolve: (key) => this.resolveKey(key),
-      reveal: (key) => this.revealLanded(key),
+      positionRing: row => { if (row.dataset.settingsTarget) positionRowRing(row, 'adjacent'); },
+      reveal: (key) => this.revealControl(key),
       // A caret left in a text field keeps the arrow keys from whatever owns
       // them. The control the pointer rests on is no longer picked as it goes:
       // Settings no longer owns the keys, and a swatch would preview its theme.
       onRelease: () => {
         this.notedKey = null;
+        this.lastReveal = null;
         this.caretInput()?.blur();
       },
     });
@@ -730,12 +734,19 @@ export class Settings {
       const back = e.key === 'Escape' || e.keyCode === CONFIG.KEYS.BACK;
       const up = e.key === 'ArrowUp' || e.keyCode === CONFIG.KEYS.UP;
       const down = e.key === 'ArrowDown' || e.keyCode === CONFIG.KEYS.DOWN;
-      if (e.key !== 'Enter' && !up && !down && !back) return;
+      if (e.key !== 'Enter' && !up && !down && !back) {
+        const key = this.keyOf(input);
+        if (key) this.revealControl(key);
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       this.notedKey = null;
       this.via = 'key';
-      if (e.key === 'Enter') {
+      if (input.id === 'os-language-search') {
+        const first = $('#os-language-results [data-language-choice]', this.container);
+        this.pick((down || e.key === 'Enter') && first ? first : input, 'key');
+      } else if (e.key === 'Enter') {
         // Commit and move to the next focusable element in DOM order.
         const all = Array.from(this.container.querySelectorAll<HTMLElement>('[data-focusable]'));
         this.pick(all[all.indexOf(input) + 1] ?? input, 'key');
@@ -761,7 +772,13 @@ export class Settings {
 
     this.container.addEventListener('input', (e: Event) => {
       const input = e.target as HTMLInputElement;
-      if (input.id === 'ai-base-url') {
+      if (input.tagName === 'INPUT') {
+        const key = this.keyOf(input);
+        if (key) this.revealControl(key);
+      }
+      if (input.id === 'os-language-search') {
+        this.renderLanguageResults(input.value);
+      } else if (input.id === 'ai-base-url') {
         this.guardAiSecrets(input.value);
         this.forgetStaleDetection();
         this.followDefaultContext();
@@ -931,6 +948,7 @@ export class Settings {
           <h2 class="settings-title">${t('common.settings')}</h2>
           <div class="settings-nav-list">
             ${SETTINGS_CATEGORIES.map((category, index) => settingsNavItem(category, index === 0))}
+            ${CATEGORY_FOCUS_LAYER}
           </div>
           <div class="settings-nav-help">
             <div class="settings-nav-help-row">
@@ -961,6 +979,10 @@ export class Settings {
                   <h3 class="settings-section-title">${t('settings.deviceSetup')}</h3>
                   <div class="source-box setup-box-info device-setup-card"
                        id="setup-info" data-morph-preserve>${t('settings.checkingSetup')}</div>
+                  <div class="settings-item settings-item--action device-setup-actions">
+                    <button class="btn btn-secondary" data-focusable
+                      data-key="reset-pairing" id="reset-pairing">${t('settings.resetPairing')}</button>
+                  </div>
                 </div>
               </div>
               <div class="settings-section">
@@ -1161,7 +1183,7 @@ export class Settings {
                 <h3 class="settings-section-title">${t('settings.onlineSubtitles')}</h3>
                 <div class="settings-item">
                   <div class="settings-item-title">${t('settings.preferredSubtitle')}</div>
-                  ${dropdown('os-pref-lang', subtitleLanguages(), os.preferredLanguage)}
+                  <div id="os-language-picker">${subtitleLanguagePicker(os.preferredLanguage)}</div>
                 </div>
                 <div class="settings-row">
                   <div class="settings-field wide">
@@ -1301,7 +1323,10 @@ export class Settings {
                     ${dropdown(
                       'live-reconnect-attempts',
                       LIVE_RECONNECT_ATTEMPT_OPTIONS.map(value => ({
-                        value: String(value), label: String(value),
+                        value: String(value),
+                        label: value === CONFIG.PLAYER.LIVE_RECONNECT_UNLIMITED
+                          ? t('settings.liveReconnectUnlimited')
+                          : String(value),
                       })),
                       String(liveReconnectAttempts),
                     )}
@@ -1470,10 +1495,8 @@ export class Settings {
 
     this.enter();
     void this.refreshSetupInfo();
-    // Sync uploads from the local service on every Settings open. Subsequent
-    // updates arrive via the Luna `serviceEvents` push channel (wired in
-    // app.ts → subscribeToServiceEvents) and call refreshUploads() directly.
-    void this.refreshUploads();
+    // The snapshot on open may succeed even when the upload push failed.
+    void this.syncUploads();
     void this.loadCacheUsage();
   }
 
@@ -1486,9 +1509,25 @@ export class Settings {
     });
   }
 
+  // The loaded sources' guides, plus the panel guide of each account the
+  // avatar has not selected, so its offset stays editable.
+  private discoveredEpgSources(playlists: PlaylistEntry[]): EpgSource[] {
+    const loaded = new Set(loadedSources(playlists, StorageService.getSelectedXtreamAccountId())
+      .map(source => source.id));
+    const unselected = playlists
+      .filter(source => source.source === 'xtream' && source.xtream
+        && isSourceEnabled(source) && !loaded.has(source.id))
+      .map((source): EpgSource => ({
+        url: xtreamEpgUrl({ baseUrl: source.url, ...source.xtream! }),
+        playlistIds: [source.id],
+        kind: 'xtream',
+      }));
+    return PlaylistService.epgSources.concat(unselected);
+  }
+
   private epgSources(manualSources: ManualEpgSource[], playlists: PlaylistEntry[]): EpgSource[] {
     const enabledIds = new Set(playlists.filter(isSourceEnabled).map(source => source.id));
-    const discovered = PlaylistService.epgSources
+    const discovered = this.discoveredEpgSources(playlists)
       .map(source => ({
         ...source,
         playlistIds: source.playlistIds.filter(id => enabledIds.has(id)),
@@ -1653,7 +1692,8 @@ export class Settings {
   }
 
   private restoreOpenDropdownFocus(open: HTMLElement): void {
-    const option = open.querySelector<HTMLElement>('.dropdown-option.active')
+    const option = open.querySelector<HTMLElement>('#os-language-search')
+      ?? open.querySelector<HTMLElement>('.dropdown-option.active')
       ?? open.querySelector<HTMLElement>('.dropdown-option');
     if (option) this.nav.focus(option);
   }
@@ -1697,6 +1737,7 @@ export class Settings {
         }
         {
           const openDropdown = this.container.querySelector<HTMLElement>('.dropdown.open');
+          if (openDropdown?.classList.contains('language-search')) return this.moveFocus(action);
           if (openDropdown) this.closeDropdown(openDropdown);
           // The pane's scroll position may highlight another category than
           // the one a pointer-placed control belongs to.
@@ -1834,6 +1875,15 @@ export class Settings {
       this.onManageReminders();
     } else if (el.id === 'manage-parental-controls') {
       this.onManageParentalControls();
+    } else if (el.id === 'reset-pairing') {
+      this.confirmationPrompt.show({
+        title: t('settings.resetPairingTitle'),
+        message: t('settings.pairingReset'),
+        confirmLabel: t('common.reset'),
+        cancelLabel: t('common.cancel'),
+        onConfirm: () => { void this.resetPairing(); },
+        onCancel: () => {},
+      });
     } else if (el.id === 'reset-customization') {
       this.authorizeLiveEditing(t('settings.resetCustomization'), () => this.confirmResetCustomization());
     } else if (el.id === 'clear-recently-watched') {
@@ -1878,6 +1928,8 @@ export class Settings {
       });
     } else if (el.tagName === 'INPUT') {
       (el as HTMLInputElement).focus();
+      const key = this.keyOf(el);
+      if (key) this.revealControl(key);
     }
   }
 
@@ -2206,18 +2258,59 @@ export class Settings {
     this.nav.focused = el;
     const key = el ? this.keyOf(el) : this.defaultKey();
     this.landedKey = key;
+    this.lastReveal = null;
     this.focusScope.focus(key, 'resume');
     this.markRow(el);
     this.markCategoryOf(el);
   }
 
   // Scrolling the control Settings came back to into view must not let the
-  // pane's scroll position pick another category.
-  private revealLanded(key: string): false {
-    if (key !== this.landedKey) return false;
-    this.landedKey = null;
-    this.markCategoryOf(this.resolveKey(key));
-    return false;
+  // pane's scroll position pick another category, and scrolling inside the
+  // pane leaves room for the outer focus glow.
+  private revealControl(key: string): boolean | null {
+    const el = this.resolveKey(key);
+    if (key === this.landedKey) {
+      this.landedKey = null;
+      this.markCategoryOf(el);
+    }
+    if (!el || el.closest('.dropdown-menu')) return false;
+    const main = el.closest<HTMLElement>('.settings-scroll');
+    if (!main || main.scrollHeight <= main.clientHeight) return false;
+    const box = el.getBoundingClientRect();
+    const view = main.getBoundingClientRect();
+    if (box.height <= 0 || view.height <= 0) return false;
+    const clipped = Math.max(0, view.top - box.top, box.bottom - view.bottom);
+    let delta = 0;
+    if (box.top < view.top + SETTINGS_RING_MARGIN) {
+      delta = box.top - (view.top + SETTINGS_RING_MARGIN);
+    } else if (box.bottom > view.bottom - SETTINGS_RING_MARGIN) {
+      delta = box.bottom - (view.bottom - SETTINGS_RING_MARGIN);
+    }
+    if (delta === 0) return null;
+    const maxScrollTop = Math.max(0, main.scrollHeight - main.clientHeight);
+    const next = Math.max(0, Math.min(maxScrollTop, main.scrollTop + delta));
+    const hidden = Math.abs(next - main.scrollTop);
+    if (hidden <= 0.5) return null;
+    const now = Date.now();
+    const last = this.lastReveal;
+    const age = last ? now - last.at : -1;
+    // The same key still sliding in under smooth scrolling: don't interrupt or log.
+    const sliding = !!last && last.key === key && age >= 0 && age < CONFIG.NAVIGATION.REVEAL_SETTLE_MS
+      && hidden < last.hidden;
+    if (sliding) {
+      last.hidden = hidden;
+      return null;
+    }
+    const repeated = !!last && last.key !== key && age >= 0
+      && age <= CONFIG.NAVIGATION.FOCUS_REPEAT_WINDOW_MS;
+    this.lastReveal = { key, at: now, hidden };
+    if (repeated) {
+      withInstantScroll([main], () => { main.scrollTop = next; });
+    } else {
+      main.scrollTop = next;
+    }
+    // Only report a repair when the control itself was clipped, not merely inside the glow margin.
+    return clipped > 0 ? true : null;
   }
 
   // A smooth reveal scroll runs over many frames, so the category stays put
@@ -2600,11 +2693,18 @@ export class Settings {
   // Opening moves focus to the active option, or the first one when the stored
   // value is no longer offered.
   private toggleDropdown(dd: HTMLElement | null): void {
+    if (dd?.classList.contains('open')) {
+      this.closeDropdown(dd);
+      return;
+    }
     toggleDropdown(this.container, this.nav, dd);
   }
 
   private closeDropdown(dd: HTMLElement): void {
     closeDropdown(this.nav, dd);
+    if (dd.classList.contains('language-search')) {
+      morph($('#os-language-picker', this.container)!, subtitleLanguagePicker(dd.dataset.value || ''));
+    }
   }
 
   dismissDropdown(): boolean {
@@ -2614,9 +2714,43 @@ export class Settings {
     return true;
   }
 
+  private openLanguageSearch(dd: HTMLElement): void {
+    const menu = dd.querySelector<HTMLElement>('.dropdown-menu')!;
+    dd.classList.add('open', 'language-search');
+    morph(menu, html`
+      <input id="os-language-search" type="text" class="settings-input" data-focusable data-key="os-language-search"
+             autocomplete="off" spellcheck="false" placeholder="${t('settings.searchLanguages')}"
+             aria-label="${t('settings.searchLanguages')}">
+      <div id="os-language-results" data-nav-container data-nav-straight data-nav-enter="first"
+           data-nav-leave-up="#os-language-search" data-nav-leave-left="" data-nav-leave-right=""></div>`);
+    this.renderLanguageResults('');
+    menu.scrollTop = 0;
+    this.nav.focus($('#os-language-search', menu)!);
+  }
+
+  private renderLanguageResults(query: string): void {
+    const results = $('#os-language-results', this.container)!;
+    const choices = searchSubtitleLanguages(query);
+    morph(results, choices.length ? html`${choices.map(({ code, label }) => html`
+      <button type="button" class="dropdown-option" data-focusable data-key="os-language:${code}"
+              data-language-choice="${code}">${label}</button>`)}`
+      : html`<div class="settings-item-hint">${t('search.empty')}</div>`);
+    results.scrollTop = 0;
+  }
+
   // Commit a dropdown option: record it on the root's data-value, update the
   // trigger label, close the menu, and return focus to the trigger.
   private selectDropdownOption(el: HTMLElement): void {
+    if (el.dataset.dropdownValue === 'more' && el.closest('#os-pref-lang')) {
+      this.openLanguageSearch(el.closest<HTMLElement>('#os-pref-lang')!);
+      return;
+    }
+    if (el.dataset.languageChoice) {
+      const picker = el.closest<HTMLElement>('#os-pref-lang')!;
+      picker.dataset.value = el.dataset.languageChoice;
+      this.closeDropdown(picker);
+      return;
+    }
     const dd = commitDropdownOption(el);
     if (!dd) return;
     // Text size previews live so the choice can be judged at its own scale;
@@ -2945,8 +3079,17 @@ export class Settings {
       update('os-user', os.opensubtitles.username);
       update('os-pass', os.opensubtitles.password);
       const language = $('#os-pref-lang', this.container) as HTMLElement | null;
-      if (language && language.dataset.value === this.renderedSubtitleLanguage) {
-        setDropdownValue(language, os.preferredLanguage);
+      if (language && language.dataset.value === this.renderedSubtitleLanguage
+          && os.preferredLanguage !== this.renderedSubtitleLanguage) {
+        if (language.classList.contains('language-search')) {
+          // Closing the search rebuilds the picker; don't discard the query or caret.
+          language.dataset.value = os.preferredLanguage;
+          $('.dropdown-current', language)!.textContent = findSubtitleLanguage(os.preferredLanguage)?.label ?? t('settings.any');
+        } else {
+          const open = language.classList.contains('open');
+          morph($('#os-language-picker', this.container)!, subtitleLanguagePicker(os.preferredLanguage));
+          if (open) this.toggleDropdown(language);
+        }
       }
       this.renderedSubtitleLanguage = os.preferredLanguage;
     }
@@ -3498,9 +3641,10 @@ export class Settings {
       sourceByChannel,
     );
     const nextEpgOffsets = { ...this.epgOffsets };
+    const discovered = this.discoveredEpgSources(StorageService.getPlaylists());
     for (const source of previousManualEpgSources) {
       if (!manualEpgSources.some(candidate => candidate.url === source.url)
-          && !PlaylistService.epgSources.some(candidate => candidate.url === source.url)) {
+          && !discovered.some(candidate => candidate.url === source.url)) {
         delete nextEpgOffsets[source.url];
       }
     }
@@ -3574,7 +3718,7 @@ export class Settings {
       && osVal('os-user') === prevOs.opensubtitles.username
       && osVal('os-pass') === prevOs.opensubtitles.password;
     StorageService.setOnlineSubtitleConfig({
-      preferredLanguage: ($('#os-pref-lang', this.container) as HTMLElement | null)?.dataset.value ?? '',
+      preferredLanguage: $('#os-pref-lang', this.container)!.dataset.value ?? '',
       subdl: { apiKey: osVal('subdl-key') },
       assrt: { apiKey: osVal('assrt-key') },
       opensubtitles: {
@@ -3619,6 +3763,8 @@ export class Settings {
     this.onSave(dataChanged ? 'reload' : guideChanged ? 'guide' : 'apply');
   }
 
+  private setupInfoRequest = 0;
+
   /**
    * Replace the placeholder text in #setup-info with QR + instructions (or
    * an error when the service is unreachable). Built through `html` so the
@@ -3630,7 +3776,10 @@ export class Settings {
   async refreshSetupInfo(): Promise<void> {
     const el = $('#setup-info', this.container);
     if (!el) return;
+    // A slower earlier answer would show the token a pairing reset replaced.
+    const request = ++this.setupInfoRequest;
     const info = await SetupClient.getInfo();
+    if (request !== this.setupInfoRequest) return;
     // Re-resolve in case the user navigated away or settings re-rendered.
     const target = $('#setup-info', this.container);
     if (!target) return;
@@ -3651,15 +3800,25 @@ export class Settings {
     }
   }
 
+  private async resetPairing(): Promise<void> {
+    const reset = await SetupClient.resetPairing();
+    showToast(t(reset ? 'settings.pairingReset' : 'settings.setupUnavailable'));
+    // Even a failed reset may have replaced the code the card shows.
+    await this.refreshSetupInfo();
+  }
+
   private async removeUpload(url: string): Promise<void> {
     const id = uploadIdFromUrl(url);
-    if (id) await UploadClient.remove(id);
+    if (!id || !await UploadClient.remove(id)) {
+      showToast(t('settings.setupUnavailable'));
+      return;
+    }
 
     const remaining = StorageService.getPlaylists().filter(pl => pl.url !== url);
     StorageService.setPlaylists(remaining);
     showToast(t('settings.uploadRemoved'));
 
-    await this.refreshUploads();
+    await this.syncUploads();
   }
 
   /**
@@ -3676,16 +3835,16 @@ export class Settings {
    * there's no visible side effect.
    */
   async refreshUploads(): Promise<void> {
-    const pending = new Map<string, boolean>();
-    $$('#upload-entries [data-source-entry]', this.container).forEach((row) => {
-      const key = row.dataset.id || row.getAttribute('data-key');
-      const toggle = row.querySelector<HTMLElement>('.source-toggle');
-      if (key && toggle) pending.set(key, toggle.dataset.enabled !== 'false');
-    });
     await UploadClient.reconcile();
     const target = $('#upload-entries', this.container);
     if (!target) return;
 
+    const pending = new Map<string, boolean>();
+    $$('[data-source-entry]', target).forEach((row) => {
+      const key = row.dataset.id || row.getAttribute('data-key');
+      const toggle = row.querySelector<HTMLElement>('.source-toggle');
+      if (key && toggle) pending.set(key, toggle.dataset.enabled !== 'false');
+    });
     const uploads = StorageService.getPlaylists().filter(pl => pl.source === 'upload');
     morph(target, uploads.length
       ? html`${uploads.map((pl) =>

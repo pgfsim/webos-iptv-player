@@ -121,6 +121,49 @@ export async function stubUploadService(page: Page): Promise<void> {
   await page.route('http://127.0.0.1:8890/**', (route) => route.abort());
 }
 
+/** Stand in for the bundled service and the phone setup page: the returned
+ *  function queues phone setup actions and pushes the change to the app. */
+export async function fakePhoneSetup(page: Page): Promise<(actions: unknown[]) => Promise<void>> {
+  let pending: unknown[] = [];
+  await page.route('http://127.0.0.1:9999/uploads', (route) => route.fulfill({ json: [] }));
+  await page.route('http://127.0.0.1:9999/info', (route) => route.fulfill({ status: 404, body: '' }));
+  await page.route('http://127.0.0.1:9999/setup-state', (route) => route.fulfill({ json: { updated: true } }));
+  await page.route('http://127.0.0.1:9999/setup-actions', (route) => route.fulfill({ json: pending }));
+  await page.route('http://127.0.0.1:9999/setup-actions/*', (route) => {
+    pending = [];
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.addInitScript(() => {
+    type Cb = (data: unknown) => void;
+    const win = window as unknown as { PalmServiceBridge?: unknown; __phonePush__?: (data: unknown) => void };
+    const callbacks: Cb[] = [];
+    win.__phonePush__ = (data) => callbacks.forEach((cb) => cb(data));
+    class FakePalmServiceBridge {
+      onservicecallback: ((message: string) => void) | null = null;
+      private respond(response: unknown): void {
+        setTimeout(() => this.onservicecallback?.(JSON.stringify(response)), 0);
+      }
+      call(uri: string): void {
+        const method = uri.slice(uri.lastIndexOf('/') + 1);
+        if (method === 'start') this.respond({ running: true, port: 9999 });
+        else if (method === 'serviceEvents') {
+          this.respond({ subscribed: true });
+          callbacks.push((data) => this.onservicecallback?.(JSON.stringify(data)));
+        } else this.respond({ returnValue: true });
+      }
+      cancel(): void {
+        this.onservicecallback = null;
+      }
+    }
+    win.PalmServiceBridge = FakePalmServiceBridge;
+  });
+  return async (actions) => {
+    pending = actions;
+    await page.evaluate(() => (window as unknown as { __phonePush__: (d: unknown) => void })
+      .__phonePush__({ event: 'setup-changed' }));
+  };
+}
+
 /** Serve an M3U body for the configured playlist URL (glob-matched by filename). */
 export async function routePlaylist(page: Page, body = SAMPLE_M3U): Promise<void> {
   await page.route('**/playlist.m3u', (route) =>
@@ -164,6 +207,98 @@ export async function neuterVideo(page: Page): Promise<void> {
     P.load = function () { /* no-op */ };
     P.play = function () { return Promise.resolve(); };
     Object.defineProperty(P, 'src', { configurable: true, set() { /* no-op */ }, get() { return ''; } });
+  });
+}
+
+/** VOD that stays up in the player: a neutered <video> that reports enough
+ *  data, so neither an error nor the startup watchdog ejects it. */
+export async function holdVideoReady(page: Page): Promise<void> {
+  await neuterVideo(page);
+  await page.addInitScript(() => {
+    Object.defineProperty(HTMLMediaElement.prototype, 'readyState', { configurable: true, get: () => 4 });
+  });
+}
+
+/** Records the tasks the page posts to its workers, as `workerTasks` on the
+ *  window: every task posted, and how many Search tasks still await an answer,
+ *  counted per worker and forgotten with a worker that is terminated. While
+ *  holdSearchReplies() holds them, Search answers wait for their release. */
+export async function trackWorkerTasks(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const open = new Map<Worker, Set<number>>();
+    const posted: string[] = [];
+    const openSearch = (): number => {
+      let count = 0;
+      open.forEach((ids) => { count += ids.size; });
+      return count;
+    };
+    const hold = { on: false, queue: [] as Array<() => void> };
+    const release = (): void => {
+      hold.on = false;
+      for (const deliver of hold.queue.splice(0)) deliver();
+    };
+    (window as unknown as { workerTasks: unknown }).workerTasks = {
+      posted, openSearch, hold: () => { hold.on = true; }, release,
+    };
+    const listen = Worker.prototype.addEventListener as (this: Worker, ...args: unknown[]) => void;
+    Worker.prototype.addEventListener = function (this: Worker, ...args: unknown[]): void {
+      const [type, listener] = args;
+      if (type !== 'message' || typeof listener !== 'function') {
+        listen.apply(this, args);
+        return;
+      }
+      const worker = this;
+      const deliver = (event: MessageEvent<{ kind?: string; id?: number }>): void => {
+        const { kind, id } = event.data ?? {};
+        const answer = (kind === 'success' || kind === 'failure') && id !== undefined && !!open.get(worker)?.has(id);
+        if (hold.on && answer) hold.queue.push(() => (listener as (event: MessageEvent) => void).call(worker, event));
+        else (listener as (event: MessageEvent) => void).call(worker, event);
+      };
+      listen.apply(this, [type, deliver, ...args.slice(2)]);
+    } as Worker['addEventListener'];
+    const post = Worker.prototype.postMessage as (this: Worker, ...args: unknown[]) => void;
+    const terminate = Worker.prototype.terminate;
+    Worker.prototype.terminate = function (this: Worker): void {
+      open.delete(this);
+      terminate.call(this);
+    };
+    Worker.prototype.postMessage = function (this: Worker, ...args: unknown[]): void {
+      let ids = open.get(this);
+      if (!ids) {
+        const own = new Set<number>();
+        ids = own;
+        open.set(this, own);
+        this.addEventListener('message', (event: MessageEvent<{ kind?: string; id?: number }>) => {
+          const { kind, id } = event.data ?? {};
+          if ((kind === 'success' || kind === 'failure') && id !== undefined) own.delete(id);
+        });
+      }
+      const { kind, id, task } = (args[0] ?? {}) as { kind?: string; id?: number; task?: string };
+      const search = kind === 'request' && id !== undefined && !!task?.startsWith('search.');
+      if (kind === 'request' && task) posted.push(task);
+      if (search) ids.add(id as number);
+      try {
+        post.apply(this, args);
+      } catch (error) {
+        if (search) ids.delete(id as number);
+        throw error;
+      }
+    } as Worker['postMessage'];
+  });
+}
+
+export function holdSearchReplies(page: Page): Promise<void> {
+  return page.evaluate(() => (window as unknown as { workerTasks: { hold(): void } }).workerTasks.hold());
+}
+
+export function releaseSearchReplies(page: Page): Promise<void> {
+  return page.evaluate(() => (window as unknown as { workerTasks: { release(): void } }).workerTasks.release());
+}
+
+export function workerTasks(page: Page): Promise<{ posted: string[]; openSearch: number }> {
+  return page.evaluate(() => {
+    const tracked = (window as unknown as { workerTasks: { posted: string[]; openSearch(): number } }).workerTasks;
+    return { posted: tracked.posted.slice(), openSearch: tracked.openSearch() };
   });
 }
 
@@ -286,6 +421,35 @@ export async function measureRowTextFit(
 // Computed once per worker: walking the compat data per test is wasteful.
 const POST_TARGET_APIS = postTargetApis();
 
+const CLOCK_METHODS = [
+  'install', 'fastForward', 'pauseAt', 'resume', 'runFor', 'setFixedTime', 'setSystemTime',
+] as const;
+
+// Init scripts run in the order they were added, and Playwright's fake clock
+// (1.65+) builds itself with post-53 APIs. The first clock call therefore
+// re-adds the API removal behind the clock's script, so the clock is built
+// before the removal and the app still loads without those APIs.
+export async function stripApisAfterClock(page: Page): Promise<void> {
+  let strip = await page.addInitScript(removeApis, POST_TARGET_APIS);
+  let reordered = false;
+  const clock = page.clock;
+  for (const name of CLOCK_METHODS) {
+    const call = clock[name].bind(clock) as (...args: unknown[]) => Promise<void>;
+    Object.assign(clock, {
+      [name]: async (...args: unknown[]): Promise<void> => {
+        if (reordered) return call(...args);
+        reordered = true;
+        await strip.dispose();
+        try {
+          await call(...args);
+        } finally {
+          strip = await page.addInitScript(removeApis, POST_TARGET_APIS);
+        }
+      },
+    });
+  }
+}
+
 // Every spec imports `test` from here; it auto-stubs the service probe
 // before each test so no file has to repeat it.
 export interface E2EOptions {
@@ -297,10 +461,11 @@ export interface E2EOptions {
 export const test = base.extend<E2EOptions>({
   cpuThrottle: [1, { option: true }],
   page: async ({ page, cpuThrottle }, use, testInfo) => {
+    const workerFailures = await auditWorkers(page);
     // The simulation project strips every API Chromium 53 lacks before the app
     // loads, so unguarded use fails here instead of on a TV.
     if (testInfo.project.name === 'chromium-53-simulation') {
-      await page.addInitScript(removeApis, POST_TARGET_APIS);
+      await stripApisAfterClock(page);
     }
     await stubUploadService(page);
     if (cpuThrottle > 1) {
@@ -310,14 +475,58 @@ export const test = base.extend<E2EOptions>({
     const ringFailures = await auditRings(page, E2E_ENV.ringAuditFile,
       `${testInfo.project.name} › ${testInfo.titlePath.slice(1).join(' › ')}`);
     await use(page);
-    if (!page.isClosed()) {
-      await page.waitForFunction(() => !(window as { __ringPending?: number }).__ringPending,
-        null, { timeout: 3000 }).catch(() => undefined);
-    }
-    // FocusRing lets only the surface that owns the keys show a ring.
+    let unchecked: unknown = null;
+    if (!page.isClosed()) await drainRingChecks(page).catch((error: unknown) => { unchecked = error; });
+    expect(workerFailures, 'unexpected app worker failure or main-thread fallback').toEqual([]);
+    // FocusRing lets only the surface that owns the keys show a ring. A ring
+    // already caught outranks the checks that never finished.
     expect(ringFailures, 'a key left the focus ring on the wrong surface').toEqual([]);
+    if (unchecked) throw unchecked;
   },
 });
+
+// Keep failures on the runner side: a reload or a successful page fallback
+// must not hide a broken worker. Cache misses and canceled loads are normal.
+export async function auditWorkers(page: Page): Promise<string[]> {
+  const failures: string[] = [];
+  page.on('pageerror', error => {
+    if (error.stack?.includes('/js/app-worker.js')) failures.push(`app-worker.js: ${error.name}`);
+  });
+  page.on('console', message => {
+    const text = message.text();
+    // Search logs an unexpected index read failure at info level before
+    // posting the documents again. Missing or stale records are expected.
+    if (message.type() !== 'error' && message.type() !== 'warning' && !text.includes('reason=read_failed')) return;
+    const event = /^\[\w+\] .*?\bevent=([\w.]+)(?:\s|$)/.exec(text)?.[1];
+    if (event === 'worker.lifecycle.failed' || event === 'search.worker.fallback.used'
+      || event === 'xtream.live_catalog.worker_failed' || event === 'worker.rpc.incompatible'
+      || (event === 'search.worker.cache.fallback' && /\breason=read_failed(?:\s|$)/.test(text))) {
+      const details = text.match(/\b(?:reason|scope|owner|api|source)=[\w.-]+/g) ?? [];
+      failures.push([event, ...details].join(' '));
+    }
+  });
+  await page.addInitScript(() => {
+    // RPC failures are replies, not uncaught errors. Some callers can
+    // recover without logging them, including when a parser wraps the error.
+    const observed = new WeakSet<Worker>();
+    const post = Worker.prototype.postMessage as (this: Worker, ...args: unknown[]) => void;
+    Worker.prototype.postMessage = function (this: Worker, ...args: unknown[]): void {
+      if (!observed.has(this) && (args[0] as { kind?: string } | null)?.kind === 'request') {
+        observed.add(this);
+        this.addEventListener('message', ({ data }: MessageEvent<{ kind?: string; error?: Error }>) => {
+          if (data?.kind !== 'failure' || !data.error) return;
+          const error = data.error;
+          const missing = /([\w.]+) is not (?:defined|a function|a constructor)/.exec(error.message);
+          if (error.name === 'ReferenceError' || missing) {
+            console.error('[WorkerAudit]', 'event=worker.rpc.incompatible', `api=${missing?.[1] ?? error.name}`);
+          }
+        });
+      }
+      post.apply(this, args);
+    } as Worker['postMessage'];
+  });
+  return failures;
+}
 
 // Every key the page sees (pressed, typed, or dispatched) and every wheel
 // step is checked once it has rendered: more than one visible focus ring, or
@@ -335,6 +544,41 @@ async function auditRings(page: Page, file: string | undefined, title: string): 
   return failures;
 }
 
+// Waits on the Node side, since a test may have paused the page's clock, for
+// every ring check still in flight; one that never lands fails the test
+// rather than passing unchecked.
+async function drainRingChecks(page: Page): Promise<void> {
+  const deadline = Date.now() + 3000;
+  let pending = -1;
+  for (;;) {
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<'late'>((resolve) => { timer = setTimeout(() => resolve('late'), left); });
+    let state: { pending: number; error: string } | 'late';
+    try {
+      state = await Promise.race([late, page.evaluate(() => {
+        const w = window as { __ringPending?: number; __ringAuditError?: string };
+        return { pending: w.__ringPending ?? 0, error: w.__ringAuditError ?? '' };
+      })]);
+    } catch (error) {
+      // The page closed or navigated under the read: its checks went with it.
+      if (page.isClosed() || /context was destroyed|navigat|Target page, context or browser has been closed/i
+        .test(String(error))) return;
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (state === 'late') break;
+    if (state.error) throw new Error(state.error);
+    pending = state.pending;
+    if (!pending) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(pending < 0 ? 'the page never answered the focus ring audit'
+    : `the focus ring audit left ${String(pending)} check(s) unfinished`);
+}
+
 // What installRingAudit leaves on `window` for specs that check rings
 // between steps of their own (focus-fuzz.spec.ts).
 export interface RingAuditApi {
@@ -346,8 +590,19 @@ export interface RingAuditApi {
 function installRingAudit(recordNone: boolean): void {
   const w = window as unknown as {
     __ringAudit?: (entry: string) => void; __ringPending?: number; __ringAuditApi?: RingAuditApi;
+    __ringAuditError?: string;
   };
   w.__ringPending = 0;
+  // The page's own timers as the engine made them: this runs before any
+  // clock a test installs, which would otherwise hold a check while paused.
+  const native = (fn: unknown) => typeof fn === 'function'
+    && Function.prototype.toString.call(fn).indexOf('[native code]') >= 0;
+  if (!native(window.requestAnimationFrame) || !native(window.setTimeout)) {
+    // A clock installed first would hold every check while a test pauses it.
+    w.__ringAuditError = 'the focus ring audit started after a fake clock: its timers are not the engine\'s';
+  }
+  const frame = window.requestAnimationFrame.bind(window);
+  const after = window.setTimeout.bind(window);
   const PROMPTS = '.confirmation-prompt, .catchup-resume-prompt, .reminder-prompt, '
     + '.parental-pin-prompt, .live-category-picker';
   const visible = (el: Element): boolean => {
@@ -362,6 +617,9 @@ function installRingAudit(recordNone: boolean): void {
     return `${view ? `#${view.id || view.className}` : '?'} ${el.tagName.toLowerCase()}.${
       Array.from(el.classList).join('.')}${key ? `[${key}]` : ''}`;
   };
+  // A press moves DOM focus to a text box before the click that acts on it
+  // moves the ring: while a button is held, the caret counts as no ring.
+  let pressed = false;
   const inspect = (input: string) => {
     // A focus target that hands its ring to a child (the account slot and
     // its avatar) shows one ring.
@@ -376,7 +634,7 @@ function installRingAudit(recordNone: boolean): void {
     const rings = lit.filter((el) => !lit.some((other) => other !== el && el.contains(other)));
     const active = document.activeElement;
     // A text box with the caret is its own ring.
-    if (active instanceof HTMLInputElement && visible(active)
+    if (!pressed && active instanceof HTMLInputElement && visible(active)
         && !rings.some((el) => el.contains(active))) rings.push(active);
     const prompts = Array.from(document.querySelectorAll(PROMPTS))
       .filter((el) => !el.classList.contains('hidden') && visible(el));
@@ -389,8 +647,12 @@ function installRingAudit(recordNone: boolean): void {
     // The bare full-screen player has nothing to focus.
     const barePlayer = shown.length === 1 && shown[0] === 'view-player';
     // A parked ring on screen with none lit means the owner never took it back,
-    // unless the owner was entered by the pointer and waits for a key.
-    const parked = rings.length === 0
+    // unless the owner was entered by the pointer and waits for a key, or is a
+    // modal with no focusable hovered (the pointer moved to its chrome, scrim,
+    // or outside it, so the modal hides its ring while rings behind stay parked).
+    const modalLeft = !keyboard && owner?.getAttribute('data-ring-owner') === 'modal'
+      && !owner.querySelector('[data-focusable]:hover, [data-hover-target]:hover');
+    const parked = rings.length === 0 && !modalLeft
       && Array.from(document.querySelectorAll('.focused-parked'))
         .some((el) => visible(el) && !el.closest('[data-ring-owner="deferred"]'));
     const kind = rings.length > 1 ? 'multiple'
@@ -408,17 +670,23 @@ function installRingAudit(recordNone: boolean): void {
   const check = (input: string) => {
     w.__ringPending! += 1;
     const done = () => { w.__ringPending! -= 1; };
-    requestAnimationFrame(() => requestAnimationFrame(() => {
+    frame(() => frame(() => {
       const first = inspect(input).kind;
       if (!first || (first === 'none' && !recordNone)) { done(); return; }
       // Panels slide in and out; only a screen that stays wrong counts.
-      setTimeout(() => {
+      after(() => {
         const report = inspect(input);
         if (report.kind && (report.kind !== 'none' || recordNone)) w.__ringAudit?.(JSON.stringify(report));
         done();
       }, 500);
     }));
   };
+  window.addEventListener('mousedown', () => { pressed = true; }, true);
+  // A press that ends in no click, as a drag, is checked once it ends.
+  window.addEventListener('mouseup', () => {
+    pressed = false;
+    check('mouseup');
+  }, true);
   window.addEventListener('keydown', (e) => check(`key ${e.key || String(e.keyCode)}`), true);
   window.addEventListener('wheel', (e) => check(`wheel ${String(e.deltaY)}`), true);
   window.addEventListener('click', () => check('click'), true);
@@ -566,4 +834,32 @@ export async function routeFakeAi(
         content: typeof answer === 'string' ? answer : JSON.stringify(answer) } }] }) });
   });
   return server;
+}
+
+// The parsed-playlist write is deferred, so wait for it before ageing it.
+export async function ageCachedPlaylist(page: Page): Promise<void> {
+  await expect.poll(() => page.evaluate(() => new Promise<boolean>((resolve, reject) => {
+    const open = indexedDB.open('iptv');
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction('playlist-cache', 'readwrite');
+      const store = tx.objectStore('playlist-cache');
+      let aged = false;
+      const cursor = store.openCursor();
+      cursor.onsuccess = () => {
+        const entry = cursor.result;
+        if (!entry) return;
+        const value = entry.value as { timestamp: number };
+        entry.update({ ...value, timestamp: value.timestamp - 7 * 24 * 60 * 60 * 1000 });
+        aged = true;
+        entry.continue();
+      };
+      tx.oncomplete = () => {
+        db.close();
+        resolve(aged);
+      };
+      tx.onerror = () => reject(tx.error);
+    };
+  }))).toBe(true);
 }

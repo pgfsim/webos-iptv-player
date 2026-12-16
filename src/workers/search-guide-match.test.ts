@@ -9,7 +9,7 @@ const { guides, overrides } = vi.hoisted(() => ({
 
 vi.mock('../services/idb-cache', () => ({
   getCachedEpg: vi.fn(async () => null),
-  setCachedEpg: vi.fn(async () => true),
+  setCachedEpg: vi.fn(async (...args: unknown[]) => args[3] as number),
 }));
 vi.mock('../services/storage-service', () => ({
   StorageService: { getEpgRefreshIntervalMs: () => 6 * 60 * 60 * 1000 },
@@ -34,7 +34,7 @@ vi.mock('../services/channel-customization', () => ({
 
 import { EpgService } from '../services/epg-service';
 import { getCachedEpg } from '../services/idb-cache';
-import { cachedChannelsRequest } from '../components/search-cache-source';
+import { cachedChannelsRequest } from '../services/search/search-cache-source';
 import { channelKey } from '../utils/channel-identity';
 import { guideChannelKey } from '../services/epg-channel-match';
 import { buildSourceIndex } from './search-source-index';

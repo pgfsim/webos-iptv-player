@@ -1,6 +1,7 @@
 import { FetchTextError, fetchLimitedText } from '../utils/fetch-helper';
 import { xtreamPlayerApi, type XtreamCredentials } from '../utils/xtream-url';
 import { createLogger } from '../utils/logger';
+import { firstYoutubeVideoId } from '../utils/youtube';
 import type { VodCategory, VodItem, VodInfo, SeriesCategory, SeriesItem, SeriesInfo, Episode, SidecarSubtitle } from '../types';
 import { CONFIG } from '../config';
 import { runAppWorkerTask } from '../workers/app-worker-client';
@@ -92,6 +93,7 @@ function toStr(v: unknown): string {
 }
 
 function catalogTimestamp(value: unknown): number | null {
+  if (value == null) return null;
   const text = toStr(value).trim();
   let timestamp = NaN;
   if (/^\d+(?:\.\d+)?$/.test(text)) {
@@ -105,32 +107,28 @@ function catalogTimestamp(value: unknown): number | null {
 }
 
 function catalogYear(value: unknown): number | null {
+  if (value == null) return null;
   const match = /^(\d{4})(?:$|[-/.T ])/.exec(toStr(value).trim());
   const year = match ? Number(match[1]) : 0;
   return year > 0 ? year : null;
 }
 
-function firstValid<T>(parse: (value: unknown) => T | null, ...values: unknown[]): T | null {
-  for (const value of values) {
-    const parsed = parse(value);
-    if (parsed !== null) return parsed;
+// Fill the final record directly instead of spreading temporary objects per title.
+function addCatalogMetadata(item: VodItem | SeriesItem, source: Record<string, unknown>): void {
+  const addedAt = catalogTimestamp(source.added)
+    ?? ('seriesId' in item ? catalogTimestamp(source.last_modified) : null);
+  if (addedAt !== null) item.addedAt = addedAt;
+  const year = catalogYear(source.year) ?? catalogYear(source.releaseDate)
+    ?? catalogYear(source.release_date) ?? catalogYear(source.releasedate);
+  if (year !== null) item.year = year;
+  if (source.genre != null) {
+    const genre = toStr(source.genre).trim();
+    if (genre) item.genre = genre;
   }
-  return null;
-}
-
-// List-level sort metadata only; series lists use last_modified when added is absent.
-function catalogSortMetadata(item: Record<string, unknown>, series = false): {
-  addedAt?: number;
-  year?: number;
-} {
-  const addedAt = firstValid(catalogTimestamp, item.added, series ? item.last_modified : undefined);
-  const year = firstValid(
-    catalogYear, item.year, item.releaseDate, item.release_date, item.releasedate,
-  );
-  return {
-    ...(addedAt !== null ? { addedAt } : {}),
-    ...(year !== null ? { year } : {}),
-  };
+  if (source.backdrop_path != null) {
+    const backdrop = firstBackdrop(source.backdrop_path);
+    if (backdrop) item.backdrop = backdrop;
+  }
 }
 
 function firstNonEmptyString(...values: unknown[]): string {
@@ -219,18 +217,30 @@ export interface XtreamLiveStreamsRequest {
   url: string;
   timeout: number;
   maxBytes: number;
+  /** Names the load for xtream.live-streams.cancel. */
+  token?: string;
 }
 
 export interface XtreamLiveStreamsResponse extends XtreamLiveCatalogResult {
   failure?: XtreamRequestErrorCode;
 }
 
+const liveStreamsLoads = new Map<string, AbortController>();
+let nextLiveStreamsToken = 1;
+
+export function cancelLiveStreamsCatalog(token: string): void {
+  liveStreamsLoads.get(token)?.abort();
+}
+
 /** Worker side of `getLiveStreamsResult`: never throws, so the main thread logs. */
 export async function loadLiveStreamsCatalog(
   request: XtreamLiveStreamsRequest,
 ): Promise<XtreamLiveStreamsResponse> {
+  const { token } = request;
+  const abort = token ? new AbortController() : null;
+  if (token && abort) liveStreamsLoads.set(token, abort);
   try {
-    const value = await fetchJsonValue(request.url, request.timeout, request.maxBytes);
+    const value = await fetchJsonValue(request.url, request.timeout, request.maxBytes, abort?.signal);
     return { available: Array.isArray(value), streams: parseLiveStreams(value) };
   } catch (err) {
     return {
@@ -238,6 +248,8 @@ export async function loadLiveStreamsCatalog(
       streams: [],
       failure: err instanceof XtreamRequestError ? err.code : 'request_failed',
     };
+  } finally {
+    if (token) liveStreamsLoads.delete(token);
   }
 }
 
@@ -512,7 +524,7 @@ async function joinCatalogStream(
 }
 
 export function vodItemFrom(s: Record<string, unknown>, accountId: string): VodItem {
-  return {
+  const item: VodItem = {
     accountId,
     streamId: toStr(s.stream_id),
     name: toStr(s.name),
@@ -520,40 +532,26 @@ export function vodItemFrom(s: Record<string, unknown>, accountId: string): VodI
     rating: toStr(s.rating),
     categoryId: toStr(s.category_id),
     containerExtension: toStr(s.container_extension),
-    ...catalogSortMetadata(s),
-    ...listGenre(s),
-    ...listBackdrop(s),
   };
+  addCatalogMetadata(item, s);
+  return item;
 }
 
 export function seriesItemFrom(s: Record<string, unknown>, accountId: string): SeriesItem {
-  return {
+  const item: SeriesItem = {
     accountId,
     seriesId: toStr(s.series_id),
     name: toStr(s.name),
     poster: toStr(s.cover),
     rating: toStr(s.rating),
     categoryId: toStr(s.category_id),
-    ...catalogSortMetadata(s, true),
-    ...listGenre(s),
-    ...listBackdrop(s),
   };
-}
-
-// Some panels list each title's backdrop; kept only when present, as the
-// catalog cache holds every title.
-function listBackdrop(item: Record<string, unknown>): { backdrop?: string } {
-  const backdrop = firstBackdrop(item.backdrop_path);
-  return backdrop ? { backdrop } : {};
+  addCatalogMetadata(item, s);
+  return item;
 }
 
 function firstBackdrop(value: unknown): string {
-  return firstNonEmptyString(...(Array.isArray(value) ? value : [value])).trim();
-}
-
-function listGenre(item: Record<string, unknown>): { genre?: string } {
-  const genre = toStr(item.genre).trim();
-  return genre ? { genre } : {};
+  return Array.isArray(value) ? firstNonEmptyString(...value).trim() : toStr(value).trim();
 }
 
 // Coerce an unknown JSON value to an array of plain objects (empty if not an array).
@@ -661,18 +659,35 @@ export function createXtreamClient(creds: XtreamCredentials, accountId = '') {
       const url = xtreamPlayerApi(creds, 'get_live_streams');
       const maxBytes = CONFIG.XTREAM.CATALOG_MAX_BYTES;
       // A 50k-stream catalog parses for seconds on a TV; keep it off the UI
-      // thread. The worker can't take an AbortSignal, so cancellable calls stay.
-      if (!signal && typeof Worker !== 'undefined') {
+      // thread. A cancel stops the worker's download and frees the caller.
+      if (typeof Worker !== 'undefined') {
+        const cancelled = (): XtreamRequestError =>
+          new XtreamRequestError('cancelled', 'Xtream request was cancelled');
+        if (signal?.aborted) throw cancelled();
+        const token = signal ? `live-${String(nextLiveStreamsToken++)}` : undefined;
+        const task = runAppWorkerTask('xtream.live-streams', {
+          url,
+          timeout: CATALOG_TIMEOUT,
+          maxBytes,
+          ...(token ? { token } : {}),
+        });
+        let onAbort = (): void => undefined;
+        const aborted = new Promise<never>((_, reject) => {
+          onAbort = () => {
+            if (token) runAppWorkerTask('xtream.live-streams.cancel', { token }).catch(() => undefined);
+            reject(cancelled());
+          };
+          signal?.addEventListener('abort', onAbort);
+        });
         let result: XtreamLiveStreamsResponse | null = null;
         try {
-          result = await runAppWorkerTask('xtream.live-streams', {
-            url,
-            timeout: CATALOG_TIMEOUT,
-            maxBytes,
-          });
+          result = await (signal ? Promise.race([task, aborted]) : task);
         } catch (err) {
+          if (isXtreamRequestCancelled(err)) throw err;
           // The worker itself broke, not the request: retry on this thread.
           log.warn('Xtream live catalog worker failed', 'event=xtream.live_catalog.worker_failed', err);
+        } finally {
+          signal?.removeEventListener('abort', onAbort);
         }
         if (result) {
           if (result.failure) {
@@ -832,6 +847,7 @@ export function createXtreamClient(creds: XtreamCredentials, accountId = '') {
         imdbId: toStr(i.imdb_id ?? i.imdb).replace(/^tt/i, ''),
         tmdbId: toStr(i.tmdb_id ?? i.tmdb),
         year: Number(toStr(i.releasedate ?? i.release_date).slice(0, 4)) || 0,
+        trailer: firstYoutubeVideoId(i.youtube_trailer, i.trailer, i.trailer_url),
       };
     },
 
@@ -943,6 +959,7 @@ export function createXtreamClient(creds: XtreamCredentials, accountId = '') {
         imdbId: firstNonEmptyString(info.imdb_id, info.imdb).replace(/^tt/i, ''),
         tmdbId: firstNonEmptyString(info.tmdb_id, info.tmdb),
         year: yearMatch ? Number(yearMatch[0]) : 0,
+        trailer: firstYoutubeVideoId(info.youtube_trailer, info.trailer, info.trailer_url),
         seasons,
         episodesBySeason,
       };

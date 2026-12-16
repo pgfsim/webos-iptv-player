@@ -4,6 +4,7 @@ import { CONFIG } from '../config';
 import { StorageService } from '../services/storage-service';
 import type { Action, NumberEvent } from '../types';
 import { Focus, type FocusScope } from './focus-scope';
+import { scopeId } from '../test/scope-id';
 
 // KeyHandler attaches its listeners to `document` and keeps module-level singleton
 // state. init() must run only once (re-running would stack duplicate listeners),
@@ -92,6 +93,17 @@ describe('KeyHandler', () => {
       press(K.DOWN);
       move(104, 100);
       expect(root.classList.contains('keyboard-nav')).toBe(false);
+    });
+
+    it('takes the keys back from the pointer on a phone remote press, as a TV key does', () => {
+      move(108, 100);
+      expect(InputMode.current).toBe('pointer');
+      KeyHandler.press('right');
+      expect(InputMode.current).toBe('keys');
+      expect(root.classList.contains('keyboard-nav')).toBe(true);
+      expect(handler).toHaveBeenCalledWith('right');
+      // Leave the pointer in use, as the tests below expect.
+      move(112, 100);
     });
 
     // A Back right after the pointer doesn't hide the player OSD, which the
@@ -447,6 +459,22 @@ describe('KeyHandler', () => {
         pointer('mouseover', to, x + 20);
         document.removeEventListener('mouseout', onOut);
         expect(seen).toEqual(['out:pointer', 'hover:pointer']);
+      });
+
+      it('lets go of a hovered element removed after the last key, as a reminder does', () => {
+        const from = focusable();
+        const to = focusable();
+        const x = restPointerOver(from);
+        const onUnhover = vi.fn();
+        from.addEventListener('nav:unhover', onUnhover);
+        press(K.UP);
+        vi.runOnlyPendingTimers();
+        // No key follows: the removal's own focus pass is all there is.
+        from.remove();
+        Focus.reconcile();
+        Focus.flush();
+        pointer('mouseover', to, x + 20);
+        expect(onUnhover).not.toHaveBeenCalled();
       });
 
       it('still ignores the mouseout and mouseover of content moving under a resting pointer', () => {
@@ -954,7 +982,7 @@ describe('KeyHandler', () => {
         clientWidth: { value: 500 }, clientHeight: { value: 200 }, scrollWidth: { value: 2000 },
       });
       track.getBoundingClientRect = () => new DOMRect(0, 100, 500, 200);
-      const scope = Focus.register({ id: 'edge-hover', root });
+      const scope = Focus.register({ id: scopeId('edge-hover'), root });
       Focus.setBase(() => scope);
       onNext = vi.fn<(event: Event) => void>();
       next.addEventListener('nav:hover', onNext);
@@ -1082,7 +1110,7 @@ describe('KeyHandler', () => {
     it.each(['key', 'click', 'owner', 'hidden cursor'])('does not replay a stale hover after %s', cause => {
       if (cause === 'key') press(K.RIGHT);
       else if (cause === 'click') track.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-      else if (cause === 'owner') Focus.push(Focus.register({ id: 'edge-menu', root: next }));
+      else if (cause === 'owner') Focus.push(Focus.register({ id: scopeId('edge-menu'), root: next }));
       else Focus.pointerGone();
       vi.advanceTimersByTime(80);
       expect(onNext).toHaveBeenCalledTimes(cause === 'key' ? 1 : 0);
@@ -1116,7 +1144,7 @@ describe('KeyHandler', () => {
       root.innerHTML = '<div data-focusable data-key="a"></div><div data-focusable data-key="b"></div>';
       root.getBoundingClientRect = () => new DOMRect(0, 0, 100, 100);
       document.body.appendChild(root);
-      scope = Focus.register({ id: 'panel', root, hoverOnSettle: true, defaultKey: () => 'a' });
+      scope = Focus.register({ id: scopeId('panel'), root, hoverOnSettle: true, defaultKey: () => 'a' });
       root.addEventListener('nav:hover', (e) => {
         scope.focus((e.target as HTMLElement).getAttribute('data-key'), 'pointer');
       });
@@ -1209,5 +1237,28 @@ describe('KeyHandler', () => {
       expect(row('a').classList.contains('focused')).toBe(true);
       expect(row('b').classList.contains('focused')).toBe(false);
     });
+  });
+
+  it('sends a phone key to a focused text field as the same TV remote key', () => {
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+    const seen: number[] = [];
+    // A field that leaves itself on Down, as the catalog filter does.
+    input.addEventListener('keydown', (e) => {
+      seen.push(e.keyCode);
+      if (e.keyCode === K.DOWN) e.stopPropagation();
+    });
+    KeyHandler.press('down');
+    expect(seen).toEqual([K.DOWN]);
+    expect(handler).not.toHaveBeenCalled();
+    // Enter is the field's own; Back still reaches the app, as from the remote.
+    KeyHandler.press('select');
+    expect(handler).not.toHaveBeenCalled();
+    KeyHandler.press('back');
+    expect(seen).toEqual([K.DOWN, K.ENTER, K.BACK]);
+    expect(handler).toHaveBeenCalledWith('back');
+    expect(document.activeElement).toBe(input);
+    input.remove();
   });
 });

@@ -18,6 +18,8 @@ a new term after review, add a row here.
 | Resume playback | Resume | 继续播放 |
 | EPG time offset | EPG time correction | EPG 时间校正 |
 | Audio track | Audio track | 音轨 |
+| The phone page used to drive the TV | Phone remote; Settings section: Remote and setup from your phone or computer | 手机遥控器；设置分区：用手机或电脑遥控和设置 |
+| Revoke every paired phone and computer | Reset pairing (rejected: Forget paired devices, which implies a device list) | 重置配对（不用：取消所有设备的配对） |
 | Animation modes | Full / Reduced / Essential | 完整 / 均衡 / 基础 |
 | Parental feature toggle | Use parental controls | 开启家长控制 |
 | PIN re-ask timing | Ask for PIN again | 再次要求 PIN |
@@ -62,10 +64,11 @@ a new term after review, add a row here.
 | LLM token | token | Token |
 | Stored AI output (cache category) | AI results | AI 结果 |
 | Translate subtitles (menu row; endonym after a colon outside en) | Translate to {language} | 翻译为：{language} |
-| AI-translated subtitle in the player menu (untranslated suffix; ISO 639-1 code in caps; Chinese 简中 / 繁中 in every UI language; the name truncates, the suffix never) | {name} · ✦ AI · EN, {name} · ✦ AI · 简中 | {name} · ✦ AI · EN, {name} · ✦ AI · 简中 |
+| AI-translated subtitle in the player menu (uppercase target tag including region or script; Chinese 简中 / 繁中 in every UI language; the name truncates, the suffix never) | {name} · ✦ AI · PT-BR, {name} · ✦ AI · 简中 | {name} · ✦ AI · PT-BR, {name} · ✦ AI · 简中 |
 | AI-translated subtitle in the toast and OSD (target's native name) | {name} · AI translation ({language}) | {name} · AI 翻译（{language}） |
 | Open the translation language list (subtitles menu row) | Translate to another language… | 翻译为其他语言… |
 | Translation language list (sub-menu title; rows are native names) | Translation language | 翻译语言 |
+| Subtitle preferences (native names except Santali and Syriac, which lack TV glyphs; More languages sorts by English name and searches both names) | More languages… / Search languages | 更多语言… / 搜索语言 |
 | Subtitle translation progress / failure | Translating subtitles… {percent}% / Subtitle translation failed | 正在翻译字幕… {percent}% / 字幕翻译失败 |
 | Daily cap hit during a task | Daily AI limit reached. Translation paused. | 已达到每日 AI 上限，翻译已暂停。 |
 | AI auth or invalid setup stops a task | AI setup problem. Translation paused. | AI 设置有问题，翻译已暂停。 |
@@ -100,6 +103,19 @@ a new term after review, add a row here.
 | AI help in EPG mapping and parental controls (Settings AI intro) | AI suggestions for EPG mapping and parental controls | EPG 映射和家长控制的 AI 推荐 |
 | Account credentials never sent to AI (AI privacy hint) | login details | 登录信息 |
 | Channel stream addresses never sent to AI (AI privacy hint) | stream URLs | 播放网址 |
+| Open a title's YouTube trailer (detail action) | Watch trailer | 观看预告片 |
+| First-trailer notice (prompt title) | Watch on YouTube? | 在 YouTube 中观看？ |
+| First-trailer notice confirm button | Open YouTube | 打开 YouTube |
+| Trailer launch failure (toast) | Couldn't open YouTube. | 无法打开 YouTube。 |
+| Live reconnect unlimited option | Unlimited | 无限制 |
+| Channel tidy-up (edit-mode action and its prompt title, verb + object like its neighbors; Settings AI intro: "channel tidy-up") | Tidy up channels | 整理频道 |
+| Tidy-up suggestion detail line | Rename to “{name}” / Duplicate of “{name}” / Move to “{group}” | 重命名为“{name}” / “{name}”的重复项 / 移动到“{group}” |
+| Tidy-up review actions, state, and bulk action | Apply / Applied; Apply all likely ({count}) | 应用 / 已应用；应用全部“很可能”项（{count}） |
+| Tidy-up AI check (an action in the review; reuses parental controls' Find with AI, its request count, and Checking with AI… / Stop) | Find with AI | 用 AI 查找 |
+| Tidy-up AI disclaimer | AI can make mistakes. Nothing changes until you choose Apply. | AI 可能会出错。选择“应用”前不会做任何更改。 |
+| Tidy-up failure (toast) | Couldn’t tidy up channels. Try again. | 无法整理频道，请重试。 |
+| Groups tidy-up creates by genre (only when no existing group is named for the genre, in any language) | the program genre labels (Movie, News, …) | 节目类型标签（电影、新闻…） |
+| Edit toolbar's folded EPG actions (menu button when the toolbar overflows; protocol name, untranslated) | EPG | EPG |
 
 ## Rejected wordings
 
@@ -127,7 +143,7 @@ Never reintroduce these for the concept named.
 | Guide layouts | List / Grid / 列表 / 网格, Single channel / Channel grid, Full guide, three-pane | Channel schedule / Timeline |
 | Watch live | Go live / Tune in / 返回直播 / 收看直播 | Watch live / 观看直播 |
 | LLM endpoint | an "AI provider" picker / Provider / 服务商 | Server URL / 服务器网址 (any OpenAI-compatible server) |
-| AI server examples (hints, placeholders, docs, setup page) | Naming a specific AI provider, service, or model, or prefilling its address or model | online AI service / local model on your home network, 在线 AI 服务 / 家庭网络中的本地模型 |
+| AI server examples (hints, placeholders, docs, phone page) | Naming a specific AI provider, service, or model, or prefilling its address or model | online AI service / local model on your home network, 在线 AI 服务 / 家庭网络中的本地模型 |
 | AI features | Smart features / 智能功能 | AI features / AI 功能 |
 | LLM tokens | 令牌, 词元 | Token |
 | Endpoint address | Endpoint / 终端 / Base URL | Server URL |
@@ -158,3 +174,6 @@ Never reintroduce these for the concept named.
 | AI genre mark | an "AI" pill, "· AI" text | the ✦ AI icon before the genre |
 | Movie and series plot text | plot / synopsis / summary, 剧情简介 / 描述 / 情节 | description / 简介 |
 | Info translation action | Translate (doesn't say AI), AI translate (noun used as a verb), AI 翻译 (reads as the AI translation mark) | Translate with AI / 用 AI 翻译 |
+| Channel tidy-up | Clean up / 清理 / Bereinigen / Limpiar / Nettoyer (read as deleting), 一键整理, Auto-organize, Ordenar (es sort), Riordina (it reorder), Düzenle (tr Edit), a bare Tidy up / 整理 (doesn't say what), 频道整理 (a noun among verb buttons) | Tidy up channels / 整理频道 |
+| Tidy-up review actions | Accept / Accepted / 接受 (reads as accepting an offer) | Apply / Applied / 应用 |
+| Duplicate tag | a bare "Duplicate" (translated as the verb "copy"), Hide duplicate | Duplicate of “{name}” |

@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { isPackedCatalog, packCatalog, readCatalogData, unpackCatalog } from './catalog-cache-codec';
 import { serializedBytes } from '../utils/serialized-bytes';
 import { sameCatalogItems } from '../utils/catalog-items';
+import {
+  CATALOG_CHUNK_SIZE, joinCatalogRecord, putCatalogRecord, storedCatalogBytes, wholeCatalogBytes,
+} from './catalog-chunks';
+import { CACHE_FORMAT } from './idb-schema';
 
 function movies(count: number): Array<Record<string, string | number>> {
   return Array.from({ length: count }, (_, i) => ({
@@ -50,5 +54,48 @@ describe('catalog cache codec', () => {
     expect(packCatalog(marker)).toBe(marker);
     expect(packCatalog([{ id: '1' }])).toEqual([{ id: '1' }]);
     expect(readCatalogData(marker)).toBe(marker);
+  });
+});
+
+describe('packed catalog chunks', () => {
+  function capture(): { puts: Array<Record<string, unknown>>; store: IDBObjectStore } {
+    const puts: Array<Record<string, unknown>> = [];
+    const store = {
+      put: (value: Record<string, unknown>) => { puts.push(value); return {} as IDBRequest<IDBValidKey>; },
+      delete: () => ({}) as IDBRequest<undefined>,
+    } as unknown as IDBObjectStore;
+    return { puts, store };
+  }
+  const ranges = { bound: () => ({}) } as unknown as typeof IDBKeyRange;
+
+  it('writes each chunk of a whole catalog packed and reads it back as items', () => {
+    const list = movies(CATALOG_CHUNK_SIZE + 10);
+    const { puts, store } = capture();
+    putCatalogRecord(store, { key: 'a|vod_all', format: CACHE_FORMAT.catalog, timestamp: 5, data: list }, ranges);
+    const head = puts[puts.length - 1];
+    const chunks = puts.slice(0, -1);
+    expect(chunks).toHaveLength(2);
+    expect(chunks.every(chunk => isPackedCatalog(chunk.items))).toBe(true);
+    const joined = joinCatalogRecord('a|vod_all', undefined, [head, ...chunks]);
+    expect(joined?.data).toEqual(list);
+  });
+
+  it('still reads chunks stored as plain items', () => {
+    const list = movies(CATALOG_CHUNK_SIZE + 1);
+    const { puts, store } = capture();
+    putCatalogRecord(store, { key: 'a|vod_all', format: CACHE_FORMAT.catalog, timestamp: 5, data: list }, ranges);
+    const head = puts[puts.length - 1];
+    const chunks = puts.slice(0, -1).map(chunk =>
+      (isPackedCatalog(chunk.items) ? { ...chunk, items: unpackCatalog(chunk.items) } : chunk));
+    expect(joinCatalogRecord('a|vod_all', undefined, [head, ...chunks])?.data).toEqual(list);
+  });
+
+  it('counts a whole catalog at its packed size', () => {
+    const list = movies(CATALOG_CHUNK_SIZE * 3);
+    expect(wholeCatalogBytes(list)).toBeLessThan(serializedBytes(list) * 0.6);
+    // Only the key's own length differs.
+    expect(Math.abs(storedCatalogBytes('a|vod_all', list)! - wholeCatalogBytes(list))).toBeLessThan(100);
+    expect(storedCatalogBytes('a|vod_streams|1', list)).toBeNull();
+    expect(wholeCatalogBytes(list.slice(0, 3))).toBe(serializedBytes(list.slice(0, 3)));
   });
 });

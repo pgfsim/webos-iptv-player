@@ -1,5 +1,8 @@
 import { contentHash } from './hash';
+import { completeServerUrl, normalizeBaseUrl, originOf } from '../../../shared/server-url';
 import type { LlmCapabilities, LlmConfig, ReasoningEffort, StructuredMode } from './types';
+
+export { completeServerUrl, normalizeBaseUrl, originOf };
 
 export type EndpointKind = 'local' | 'remote';
 
@@ -28,7 +31,7 @@ export const LOCAL_DEFAULT_CONTEXT_TOKENS = 8192;
 // Features that run on their own need their own toggle in `features`.
 const ON_DEMAND_FEATURES = [
   'subtitle-translation', 'subtitle-title', 'epg-match', 'search-ask', 'parental-suggestions', 'epg-translation',
-  'vod-translation',
+  'vod-translation', 'channel-tidy',
 ];
 
 export function featureEnabled(config: LlmConfig, feature: string): boolean {
@@ -135,6 +138,36 @@ export function replanAfterOverflow<T>(
 }
 
 /**
+ * A batch job's reply budget: the planned one, raised for every later batch
+ * once a reply was cut off at a budget the planned one would have repeated.
+ * Batches stay planned at the planned budget, so a later run makes the same
+ * batches and hits their cached replies.
+ */
+const MAX_REPLY_RAISE = 2.5;
+
+export class ReplyBudget {
+  private perItem = 0;
+
+  constructor(private readonly planned: (count: number) => number) {}
+
+  tokens(count: number): number {
+    const planned = this.planned(count);
+    // At most enough for one more doubling: a model writing on and on doesn't
+    // raise the budget again at every split.
+    return Math.max(planned, Math.min(Math.ceil(this.perItem * count), Math.ceil(planned * MAX_REPLY_RAISE)));
+  }
+
+  raised(count: number): boolean {
+    return this.tokens(count) > this.planned(count);
+  }
+
+  /** A batch of `count` items was cut off at `budget`: its parts, and later batches, get more. */
+  cutOff(budget: number, count: number): void {
+    if (budget > 0 && count > 0) this.perItem = Math.max(this.perItem, (budget * 1.1) / count);
+  }
+}
+
+/**
  * The most items a batch of a background job holds: 200 at 16k, more in step
  * with a larger context, while their replies stay within MAX_REPLY_TOKENS.
  */
@@ -216,27 +249,6 @@ export function normalizeLlmConfig(raw: unknown): LlmConfig {
     features,
     capabilities: capabilities(value.capabilities),
   };
-}
-
-/**
- * The server URL to keep: with the http:// a remote-typed address usually
- * leaves out ("192.168.1.5:8080/v1"), cleaned like normalizeBaseUrl.
- */
-export function completeServerUrl(url: string): string {
-  const text = normalizeBaseUrl(url);
-  if (!text || /^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return text;
-  return `http://${text}`;
-}
-
-/** The base URL as entered, without trailing slashes or a pasted `/chat/completions`; nothing is added. */
-export function normalizeBaseUrl(url: string): string {
-  return url.trim().replace(/\/+$/, '').replace(/\/chat\/completions$/i, '').replace(/\/+$/, '');
-}
-
-/** scheme://host:port, the part a key must never leave without being re-entered. */
-export function originOf(baseUrl: string): string {
-  const match = /^([a-z][a-z0-9+.-]*:\/\/[^/?#]*)/i.exec(completeServerUrl(baseUrl));
-  return match ? match[1].toLowerCase() : baseUrl.trim().toLowerCase();
 }
 
 export function endpointSignature(config: LlmConfig): string {

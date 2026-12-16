@@ -6,6 +6,8 @@ const state = vi.hoisted(() => ({
   // Channels the user hid, which edit mode or "show hidden" lists too.
   hidden: [] as Array<{ id: string }>,
   guide: {} as Record<string, unknown[]>,
+  // A guide channel's offset, which its listed times are before.
+  offsets: {} as Record<string, number>,
   protectedIds: [] as string[],
   parentalOn: false,
   config: { enabled: true, features: { 'program-genres': true } as Record<string, boolean> },
@@ -29,7 +31,9 @@ vi.mock('./epg-service', () => ({
     get guideRevision() { return state.guideRevision; },
     mappingRevision: 0,
     findChannelId: (channel: { id: string }) => channel.id,
-    getProgrammes: (id: string) => state.guide[id] ?? null,
+    getUnshiftedProgrammes: (id: string) => (state.guide[id]
+      ? { programmes: state.guide[id], offsetMs: state.offsets[id] ?? 0 }
+      : null),
   },
 }));
 vi.mock('./playlist-service', () => ({
@@ -154,6 +158,7 @@ beforeEach(() => {
   state.approved = [];
   state.showHidden = false;
   state.shown = null;
+  state.offsets = {};
   state.guide = {
     ch1: [
       programme('Old: news', -3),
@@ -199,6 +204,17 @@ describe('ProgramGenres', () => {
     expect(ProgramGenres.statusText()).toBe('Programs with an AI genre: 2');
     expect(lines.some(line => line.includes('event=genre.ai.run') && line.includes('programs=3')
       && line.includes('titles=2') && line.includes('classified=1') && line.includes('reason=none'))).toBe(true);
+  });
+
+  it('picks the next 24 hours of a guide with an offset by its shifted times', async () => {
+    answerByTitle();
+    state.guide.ch2 = [programme('Early: news', -2), programme('Charlie', 4), programme('Far: music', 22)];
+    state.offsets.ch2 = 3 * HOUR;
+
+    await ProgramGenres.run();
+
+    expect(sentTitles()).toEqual([['Alpha: sports', 'Charlie', 'Early: news']]);
+    expect(programGenre(state.guide.ch2[0] as Programme)).toBe('news');
   });
 
   it('skips the channels parental controls protect', async () => {
@@ -288,6 +304,18 @@ describe('ProgramGenres', () => {
     expect(budgets.slice(1).every(tokens => tokens <= 2048)).toBe(true);
     expect((state.run.mock.calls[0][0] as { splittable?: boolean }).splittable).toBe(true);
     expect(state.context).toBe(16000);
+    expect(ProgramGenres.status).toMatchObject({ state: 'done' });
+  });
+
+  it('sends a batch whose reply ran past its budget with no output cap known again in smaller batches', async () => {
+    state.guide = { ch1: Array.from({ length: 200 }, (_, i) => programme(`Title ${1000 + i}`, 1)) };
+    state.run.mockImplementationOnce(() => Promise.reject(new LlmError('context', 'Reply is over its budget', 0, 0, 'output-cap', 0, 0, 6000)))
+      .mockImplementation(() => Promise.resolve({ value: { items: [] }, dropped: 0, cached: false }));
+    await ProgramGenres.run();
+    expect(state.run.mock.calls.length).toBe(3);
+    const budgets = state.run.mock.calls.map(call => (call[0] as { maxTokens: number }).maxTokens);
+    expect(budgets.slice(1).every(tokens => tokens * 2 > 6000)).toBe(true);
+    expect(sentTitles().slice(1).map(titles => titles.length)).toEqual([100, 100]);
     expect(ProgramGenres.status).toMatchObject({ state: 'done' });
   });
 
