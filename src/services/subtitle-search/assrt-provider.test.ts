@@ -5,15 +5,27 @@ import { createAssrtProvider, DEFAULT_ASSRT_TOKEN } from './assrt-provider';
 const provider = createAssrtProvider(() => '');
 
 function jsonResponse(body: unknown): Response {
-  return { ok: true, status: 200, json: async () => body } as Response;
+  return new Response(JSON.stringify(body), { status: 200 });
 }
 function bytesResponse(bytes: Uint8Array): Response {
-  return { ok: true, status: 200, arrayBuffer: async () => bytes.buffer } as Response;
+  return new Response(bytes as Uint8Array<ArrayBuffer>, { status: 200 });
 }
 
 beforeEach(() => { vi.restoreAllMocks(); });
 
 describe('assrt provider', () => {
+  it('prefers structured language flags, keeps both tracks and never guesses an unknown language', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({ status: 0, sub: { subs: [
+      { id: 1, lang: { langlist: { langjap: true, langkor: true, langeng: false }, desc: '英' } },
+      { id: 2, lang: { desc: '法 西' } },
+      { id: 3, lang: { langlist: { langoth: true }, desc: '其他语言' } },
+    ] } }));
+    const rows = await provider.search({ type: 'movie', title: 'Alpha' });
+    expect(rows[0].languages).toEqual(['ja', 'ko']);
+    expect(rows[1].languages).toEqual(['fr', 'es']);
+    expect(rows[2].language).toBe('');
+  });
+
   it('is always configured (uses the default token when none supplied)', async () => {
     expect(provider.isConfigured()).toBe(true);
     const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse({ status: 0, sub: { subs: [] } }));

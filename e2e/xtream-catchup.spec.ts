@@ -1,8 +1,5 @@
-import { test, expect, type Page, liveLoaded } from './helpers';
+import { test, expect, type Page, liveLoaded, NOW, pinClock } from './helpers';
 
-test.use({ timezoneId: 'UTC' });
-
-const NOW = new Date('2024-03-09T12:00:00Z');
 const M3U = [
   '#EXTM3U',
   '#EXTINF:-1 tvg-id="ch1" group-title="News",Channel 1',
@@ -26,13 +23,14 @@ function stableChannelKey(url: string): string {
 
 function key(page: Page, keyCode: number): Promise<void> {
   return page.evaluate(
-    (code) => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: code, bubbles: true })),
+    (code) => { document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: code, bubbles: true })); },
     keyCode,
   );
 }
 
-async function setup(page: Page, hasArchive = true): Promise<void> {
-  await page.clock.setFixedTime(NOW);
+// liveArchive: the has_archive flag the panel lists for the program on air, if any.
+async function setup(page: Page, hasArchive = true, liveArchive?: 0 | 1): Promise<void> {
+  await pinClock(page);
   await page.route('**/get.php*', route =>
     route.fulfill({ status: 200, contentType: 'application/x-mpegurl', body: M3U }));
   await page.route('**/xmltv.php*', route =>
@@ -48,7 +46,11 @@ async function setup(page: Page, hasArchive = true): Promise<void> {
           start_timestamp: 1709978400,
           stop_timestamp: 1709982000,
           has_archive: hasArchive ? 1 : 0,
-        }],
+        }, ...(liveArchive === undefined ? [] : [{
+          start_timestamp: 1709982000,
+          stop_timestamp: 1709989200,
+          has_archive: liveArchive,
+        }])],
       };
     } else {
       body = {
@@ -116,6 +118,30 @@ test('blocks an Xtream program whose archive recording is unavailable', async ({
   await expect(page.locator('#view-player')).toBeHidden();
   await expect(page.locator('.toast.visible')).toHaveText("This program isn't available for catch-up.");
 });
+
+for (const liveArchive of [1, 0] as const) {
+  test(`starts the program on air over though the panel lists has_archive ${liveArchive} for it`, async ({ page }) => {
+    await setup(page, true, liveArchive);
+    await page.goto('/');
+    await liveLoaded(page);
+    await key(page, 403);
+    await expect(page.locator('#view-epg')).toBeVisible();
+    await expect(page.locator('#epg-programmes [data-prog-idx="1"]')).toContainText('Live Show');
+    await key(page, 39);
+    await key(page, 40); // Live Show, on air
+    await key(page, 13);
+    const prompt = page.locator('.catchup-resume-prompt:not(.hidden)');
+    await expect(prompt.locator('.catchup-resume-btn')).toHaveText(['Watch live', 'Start over', 'Cancel']);
+
+    // Still being recorded: the archive is asked from the start up to now.
+    const timeshiftRequest = page.waitForRequest(request => request.url().includes('/timeshift/'));
+    await key(page, 39);
+    await key(page, 13);
+    expect((await timeshiftRequest).url()).toBe(
+      'http://host.example.com:8080/timeshift/u1/p1/60/2024-03-09:13-00/101.ts',
+    );
+  });
+}
 
 test('resumes Xtream Catch-up directly from Recently Watched', async ({ page }) => {
   await setup(page);

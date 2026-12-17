@@ -3,6 +3,7 @@ import { CONFIG } from '../config';
 import { StorageService } from './storage-service';
 import { createXtreamClient } from './xtream-client';
 import { isSourceEnabled } from '../utils/playlist';
+import { catchupNeedsId, hasCatchup } from '../utils/catchup-url';
 
 type Availability = Map<number, boolean> | null;
 
@@ -13,6 +14,10 @@ interface CacheEntry {
 
 const cache = new Map<string, CacheEntry>();
 const inFlight = new Map<string, Promise<Availability>>();
+
+export function archiveCacheSizeForTests(): number {
+  return cache.size;
+}
 
 function keyFor(channel: Channel): string {
   return channel.catchupAccountId && channel.catchupStreamId
@@ -58,8 +63,11 @@ async function load(channel: Channel): Promise<Availability> {
   inFlight.set(key, request);
   try {
     const availability = await request;
+    const now = Date.now();
+    // Channels never asked about again would otherwise keep expired entries.
+    cache.forEach((entry, stale) => { if (entry.expiresAt <= now) cache.delete(stale); });
     cache.set(key, {
-      expiresAt: Date.now() + CONFIG.XTREAM.ARCHIVE_TTL_MS,
+      expiresAt: now + CONFIG.XTREAM.ARCHIVE_TTL_MS,
       availability,
     });
     return availability;
@@ -80,13 +88,16 @@ export const XtreamArchiveService = {
   getCached: cached,
   load,
 
-  isAvailable(channel: Channel, startMs: number, now = Date.now()): boolean {
-    if (!channel.catchupSource) return false;
+  /** `onAir`: the program is still airing, so a listing's "no archive" may
+   *  only mean it is still being recorded; it counts as unknown. */
+  isAvailable(channel: Channel, startMs: number, now = Date.now(), catchupId?: string, onAir = false): boolean {
+    if (!hasCatchup(channel)) return false;
+    if (!catchupId && catchupNeedsId(channel)) return false;
     if (channel.catchupDays > 0 && startMs < now - channel.catchupDays * 86400000) return false;
     if (!keyFor(channel)) return true;
     const availability = cached(channel, now);
     if (availability === undefined || availability === null) return true;
-    return matchingAvailability(availability, Math.floor(startMs / 1000)) !== false;
+    return onAir || matchingAvailability(availability, Math.floor(startMs / 1000)) !== false;
   },
 
   clear(): void {

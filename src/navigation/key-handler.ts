@@ -2,7 +2,7 @@ import { CONFIG } from '../config';
 import { StorageService } from '../services/storage-service';
 import { createLogger } from '../utils/logger';
 import { Focus, type FocusScope } from './focus-scope';
-import { InputMode, setCursorHidden, setInputMode } from './input-mode';
+import { InputMode, notifyPointerGone, setCursorHidden, setInputMode } from './input-mode';
 import { edgeScrollTrackAt, installEdgeScroll } from './edge-scroll';
 import type { Action, NumberEvent } from '../types';
 
@@ -34,6 +34,26 @@ const ACTION_MAP: Record<number, Action> = {
   [K.FORWARD]: 'fast_forward',
 };
 
+// The TV remote key behind each action, for a phone key sent to a text field.
+const REMOTE_KEYS: Partial<Record<Action, { code: number; key: string }>> = {
+  up: { code: K.UP, key: 'ArrowUp' },
+  down: { code: K.DOWN, key: 'ArrowDown' },
+  left: { code: K.LEFT, key: 'ArrowLeft' },
+  right: { code: K.RIGHT, key: 'ArrowRight' },
+  select: { code: K.ENTER, key: 'Enter' },
+  back: { code: K.BACK, key: '' },
+  red: { code: K.RED, key: '' },
+  green: { code: K.GREEN, key: '' },
+  yellow: { code: K.YELLOW, key: '' },
+  blue: { code: K.BLUE, key: '' },
+  channel_up: { code: K.CH_UP, key: '' },
+  channel_down: { code: K.CH_DOWN, key: '' },
+  play: { code: K.PLAY, key: '' },
+  pause: { code: K.PAUSE, key: '' },
+  rewind: { code: K.REWIND, key: '' },
+  fast_forward: { code: K.FORWARD, key: '' },
+};
+
 // Remote-control keys that must still reach the app even when a text input has
 // focus. Text-editing keys are deliberately excluded so the input keeps them:
 // digits are typed into the query, Left/Right/Up move the caret, and the
@@ -47,6 +67,8 @@ const INPUT_PASSTHROUGH_KEYS = new Set<number>([
 ]);
 
 let activeHandler: ActionHandler | null = null;
+// Set by init: hands the keys back from the pointer, as any key press does.
+let keysTakeOver: (() => void) | null = null;
 let numberBuffer = '';
 let numberTimer: ReturnType<typeof setTimeout> | null = null;
 let channelCount: (() => number) | null = null;
@@ -172,6 +194,11 @@ export const KeyHandler = {
     // Mouse support for desktop preview. Skip re-dispatching when the focusable hasn't changed.
     let lastHover: HTMLElement | null = null;
     let suppressedHovers = 0;
+    // A re-render or a torn-down section may have removed what the pointer
+    // last hovered; the morph or focus pass that follows lets it go.
+    Focus.setAfterRender(() => {
+      if (lastHover && !lastHover.isConnected) lastHover = null;
+    });
     // A key or a wheel step moves focus without the pointer, so the hover it
     // left behind is stale: the next pointer use re-hovers even the same element.
     let hoverStale = false;
@@ -267,15 +294,19 @@ export const KeyHandler = {
       if (e.keyCode === K.CURSOR_HIDE) {
         settleEdgeFocus();
         Focus.pointerGone();
+        notifyPointerGone();
       }
       if (e.keyCode === K.CURSOR_SHOW || e.keyCode === K.CURSOR_HIDE) {
         setCursorHidden(e.keyCode === K.CURSOR_HIDE);
         return;
       }
+      keysTakeOver?.();
+    }, true);
+    keysTakeOver = (): void => {
       settleEdgeFocus();
       setInputMode('keys');
       hoverStale = true;
-    }, true);
+    };
     let pointerClientX = 0;
     let pointerClientY = 0;
     // Position-only consumers such as the player's edge panels; Chromium 53 fires no pointermove.
@@ -421,6 +452,7 @@ export const KeyHandler = {
     document.documentElement.addEventListener('mouseleave', () => {
       settleEdgeFocus();
       Focus.pointerGone();
+      notifyPointerGone();
       setHoverTarget(null);
     });
     document.addEventListener('cursorStateChange', (e: Event) => {
@@ -429,6 +461,7 @@ export const KeyHandler = {
       if (detail && detail.visibility === false) {
         settleEdgeFocus();
         Focus.pointerGone();
+        notifyPointerGone();
       }
     });
 
@@ -441,7 +474,8 @@ export const KeyHandler = {
       // A surface that handles the wheel itself cancels nav:wheel.
       const at = e.target instanceof Element ? e.target : document;
       const claimed = !at.dispatchEvent(new CustomEvent('nav:wheel', {
-        bubbles: true, cancelable: true, detail: { step: !scrolls },
+        bubbles: true, cancelable: true,
+        detail: { step: !scrolls, deltaY: e.deltaY, clientX: e.clientX, clientY: e.clientY },
       }));
       if (claimed || scrolls) return;
       e.preventDefault();
@@ -494,6 +528,25 @@ export const KeyHandler = {
 
   setHandler(handler: ActionHandler): void {
     activeHandler = handler;
+  },
+
+  // A key from the phone remote, handled as the same key on the TV's remote.
+  press(action: Action): void {
+    // A focused text field gets the remote's own key, so its listener and the
+    // app's pass-through handle it exactly as a press of that key.
+    const field = document.activeElement as HTMLElement | null;
+    const remote = REMOTE_KEYS[action];
+    if (remote && field && (field.tagName === 'INPUT' || field.tagName === 'TEXTAREA')) {
+      const event = new KeyboardEvent('keydown', { key: remote.key, bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'keyCode', { value: remote.code });
+      Object.defineProperty(event, 'which', { value: remote.code });
+      field.dispatchEvent(event);
+      return;
+    }
+    log.debug('Key down', 'event=key.down', 'code=phone', `action=${action}`, 'target=app');
+    keysTakeOver?.();
+    cancelNumber();
+    if (activeHandler) activeHandler(action);
   },
 
   // Direct entry is capped at the width of the highest channel number, which

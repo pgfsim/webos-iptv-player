@@ -8,6 +8,8 @@ export const CONFIG = {
   // Versioned channel customization record (order, display, grouping, and EPG overrides).
   // Bump when its shape changes so an older payload is ignored, not misapplied.
   CHANNEL_CUSTOMIZATION_VERSION: 1,
+  // Dismissed tidy-up suggestions kept per customization record.
+  CHANNEL_TIDY_DISMISSED_LIMIT: 5000,
   PARENTAL_CONTROL_VERSION: 1,
   PARENTAL_PIN_LENGTH: 4,
   PARENTAL_ITEMS_DELAY_MS: 250,
@@ -39,12 +41,21 @@ export const CONFIG = {
     // Longer than a native smooth reveal takes to bring its row in on a TV.
     REVEAL_SETTLE_MS: 800,
     EDGE_SCROLL_DWELL_MS: 400,
+    // A round detail action's name stays open this long after the pointer
+    // slips off it onto nothing, so a wobbling hand doesn't make it collapse.
+    ICON_NAME_HOLD_MS: 400,
+    // How long a round detail action's name takes to slide open (CSS matches).
+    ICON_NAME_SLIDE_MS: 200,
     EDGE_SCROLL_ZONE_PX: 64,
     // Edge scroll starts slow for precise stops and eases up to the top
     // speed over the ramp while the pointer stays on the same edge.
     EDGE_SCROLL_MIN_SPEED_PX_PER_SECOND: 600,
     EDGE_SCROLL_MAX_SPEED_PX_PER_SECOND: 2400,
     EDGE_SCROLL_RAMP_MS: 2500,
+    // The Guide's timeline edge-scrolls in steps, a row or a half hour,
+    // slow enough to stop on the one wanted, on the same ramp.
+    TIMELINE_EDGE_MIN_STEPS_PER_SECOND: 2,
+    TIMELINE_EDGE_MAX_STEPS_PER_SECOND: 8,
     // A track that reached its end under a resting pointer may still grow,
     // such as search results loading more: watch it this long to resume.
     EDGE_SCROLL_PARK_MS: 3000,
@@ -56,19 +67,28 @@ export const CONFIG = {
     DEFAULT_PLAYER_OSD_TIMEOUT_MS: 5000,
     BUFFER_LENGTH: 30,
     MANIFEST_TIMEOUT: 5000,
+    // Streams remembered per session as offering no variant choice, so a
+    // Video quality skips their master read.
+    NO_CHOICE_MEMORY: 500,
     MANIFEST_MAX_BYTES: 256 * 1024,
     // Long live SegmentTimelines need a larger budget so the parser receives
     // complete MPD XML.
     MPD_MAX_BYTES: 1024 * 1024,
     // A master or MPD the page was refused is read again through the bundled
-    // service, which may still be starting. DASH holds the Luna load for it,
-    // so its budget is shorter.
+    // service, which may still be starting. DASH, and HLS whose Video quality
+    // needs the variants, hold the Luna load for it, so their budget is shorter.
     MANIFEST_SERVICE_GRACE_MS: 3000,
     DASH_MANIFEST_SERVICE_TIMEOUT: 2500,
     DASH_MANIFEST_SERVICE_GRACE_MS: 500,
     // Opening a loopback proxy session; the first open may cold-start the service.
     PROXY_OPEN_TIMEOUT: 5000,
     PROXY_FIRST_OPEN_TIMEOUT: 8000,
+    // Longer than the service's own 5 s settingsservice wait, so its answer wins.
+    ASPECT_RATIO_TIMEOUT: 7000,
+    // Per load: retries of a videooutput write that found no connected media
+    // or failed.
+    ASPECT_RATIO_RETRY_MS: 1000,
+    ASPECT_RATIO_RETRIES: 3,
     // Under the service's 2-minute idle expiry, so a paused player keeps its session.
     PROXY_TOUCH_INTERVAL: 45000,
     // A channel with HTTP headers starts no further step after this long, so
@@ -84,17 +104,48 @@ export const CONFIG = {
     // full-width number does not feel stalled once it can no longer grow.
     DEFAULT_NUMBER_ENTRY_OSD_TIMEOUT_MS: 1200,
     CHANNEL_NUMBER_MAX_DIGITS: 4,  // fallback cap until the channel count is known
-    SEEK_STEP: 30,              // seconds per Left/Right press while seeking catch-up or live DVR
-    HLS_MAX_RECOVERIES: 3,      // bounded hls.js fatal-error retries before giving up → next channel
+    // Seconds per consecutive Left/Right press while seeking VOD, catch-up, or
+    // live DVR; the step grows the longer the user keeps pressing one way.
+    SEEK_STEPS: [10, 30, 60, 120, 300] as readonly number[], // seconds; one tier per SEEK_STEP_HOLD held
+    SEEK_STEP_HOLD: 500, // ms of one direction held before the step grows a tier
+    SEEK_MAX_STEP_FRACTION: 0.05, // a step never exceeds this share of the seekable span
+    SEEK_COMMIT_DELAY: 800, // ms after the last press before the accumulated seek is applied
+    // Keys stop a seek target short of the end, so a held Right never
+    // finishes a movie or drops a catch-up back to live.
+    SEEK_END_PAD: 2, // seconds
+    // A playlist channel naming a movie file seeks only below this length;
+    // a longer one is a live stream reporting a placeholder duration.
+    MOVIE_FILE_MAX_DURATION: 24 * 60 * 60, // seconds
+    // A `.ts` reporting less is a bad duration read (a server without Range
+    // gives 0.08 s on webOS 26), not a movie, so it stays live.
+    TS_MOVIE_FILE_MIN_DURATION: 60, // seconds
+    TS_LIVE_END_SLACK_SECS: 30, // a live .ts ended cleanly reports a length this close to where it played
+    TS_SEEK_CHECK_SECS: 3, // a promoted .ts seek that snaps back within this never moved the file
+    MOVIE_FILE_RESUME_MAX_ITEMS: 50,       // resume points kept for playlist movie files
+    SEEK_PREVIEW_WIDTH: 320,    // px; the seek-bar preview frame (and the thumbnail size we ask servers for)
+    SEEK_PREVIEW_DEBOUNCE: 150, // ms between preview image requests while the target moves
+    SEEK_PREVIEW_FETCH_TIMEOUT: 8000, // ms for a thumbnail manifest or sidecar
+    SUBTITLE_FETCH_TIMEOUT: 10000, // ms for one self-rendered subtitle playlist or segment
+    HLS_MAX_RECOVERIES: 3,      // bounded hls.js fatal-error retries before the stream fails
     STALL_POLL_MS: 2000,        // native stall watchdog: currentTime poll interval
     STALL_FREEZE_TICKS: 5,      // ~10s frozen before the first in-place reload
-    DEFAULT_LIVE_RECONNECT_ATTEMPTS: 3, // reconnect attempts before switching channels
+    DEFAULT_LIVE_RECONNECT_ATTEMPTS: 3, // reconnect attempts before stopping on the channel
+    LIVE_RECONNECT_UNLIMITED: -1, // sentinel persisted in storage for continuous live reconnect
+    LIVE_RECONNECT_BASE_DELAY_MS: 2000, // initial delay before a live error reconnect
+    LIVE_RECONNECT_MAX_DELAY_MS: 15000, // backoff cap for repeated live error reconnects
+    LIVE_RECONNECT_STABLE_MS: 10000, // sustained forward playback before resetting the reconnect budget
+    TS_EARLY_END_MS: 10000,     // webOS 26 TS on URI that ends or fails this soon after its first frame switches to PLEX
+    VOD_RECONNECT_WINDOW_MS: 300000, // how long a movie or episode that played keeps reconnecting after an error
     STARTUP_POLL_MS: 500,       // startup watchdog: readyState/networkState poll interval
     STARTUP_TIMEOUT: 15000,     // ms a stream may load without a frame before it counts as failed
-    DVR_MIN_WINDOW: 10,         // live DVR: a seekable window must exceed this (s) to offer timeshift
+    DVR_EDGE_HOLD: 60,          // live DVR: a window end held still this long (s) while playing no longer marks now
+    DVR_MIN_WINDOW: 300,        // live DVR: a seekable window must exceed this (s) to offer timeshift; a shorter one is only a live buffer
+    DVR_KEEP_RATIO: 0.8,        // live DVR: a window that reached the floor stays one down to this share of it
     DVR_LIVE_EDGE: 10,          // within this many seconds of the window end counts as "at live"
     DVR_GO_LIVE_PAD: 3,         // Go-to-Live seeks to seekable.end minus this (s), avoiding a stall at the edge
     DVR_OLDEST_PAD: 3,          // Rewind stays inside the sliding window so its next refresh cannot strand playback
+    START_OVER_LIVE_GAP: 30,    // a catch-up of the program on air this close (s) to now goes back to live
+    START_OVER_ARCHIVE_RETRY: 60_000, // ms before an Xtream archive listing that failed is asked for again
     RESYNC_SEEK_BACK: 0.5,      // manual A/V resync: seconds to seek back to force a native-pipeline flush
     RESYNC_TIMEOUT: 8000,       // ms safety cap to clear the "Resyncing…" message if `playing` never fires
     PLAYBACK_RATE_MEDIA_POLL_MS: 250, // wait cadence for the native pipeline's video.mediaId
@@ -137,14 +188,40 @@ export const CONFIG = {
     // Retention ceiling for one XMLTV parse. A five-figure channel count
     // otherwise retains hundreds of MB, which a 1 GB TV cannot survive.
     MAX_RETAINED_PROGRAMMES: 120_000,
+    // Past the ceiling the guide keeps the programmes nearest now. An ended
+    // one counts twice as far as an upcoming one, so a full guide keeps about
+    // twice as many hours ahead, for browsing and reminders, as behind, for
+    // replay, which is mostly of the last hours.
+    RETAINED_PAST_WEIGHT: 2,
+    // Channels whose time index, and time-shifted copy for a guide with an
+    // offset, stay cached. Search shows up to 100 program and 100 channel
+    // results, and the Guide, channel list and sidebar a few dozen rows; this
+    // holds all of them at once, with room to scroll back. A miss rebuilds.
+    CHANNEL_LOOKUP_CACHE_SIZE: 256,
     // Visibility and mapping edits arrive one per keypress; coalesce them.
     CHANNEL_CHANGE_RELOAD_DELAY: 2000,
+    // AI program genres stopped by a channel or lock edit start over once edits pause this long.
+    GENRE_RESTART_DELAY_MS: 5000,
     // Longest stretch of reading the cached guide before input gets a turn.
     CACHE_DECODE_SLICE_MS: 16,
+    // A guide whose feed ended early is fetched again no sooner than this,
+    // unless forced: a feed that always ends early would otherwise reload on
+    // every Guide visit.
+    INCOMPLETE_RETRY_MS: 30 * 60 * 1000,
+    // A guide trimmed to the ceiling covers only the hours around its fetch;
+    // it is fetched again this long before the last of them, so the next
+    // program is still there when the refresh lands.
+    TRUNCATED_REFRESH_LEAD_MS: 60 * 60 * 1000,
+    // ...but never sooner than this after its fetch: a feed of 20,000+
+    // channels keeps only an hour or two, and fetching, parsing, and
+    // re-indexing it that often would stall playback and hold two guides at
+    // once. Its now and next may go blank for a while before the refetch.
+    TRUNCATED_REFRESH_MIN_MS: 2 * 60 * 60 * 1000,
   },
 
   // Xtream Movies/Series catalog + resume tuning.
   XTREAM: {
+    YOUTUBE_CHECK_TIMEOUT_MS: 3000,      // an unanswered YouTube app check then shows the trailer anyway
     DEFAULT_CATALOG_REFRESH_INTERVAL_MS: 6 * 60 * 60 * 1000,
     CATALOG_RETRY_DELAY_MS: 60 * 1000,
     CATALOG_LOAD_BUDGET_MS: 60 * 1000,
@@ -152,6 +229,8 @@ export const CONFIG = {
     // The search catalog downloads this long after startup, once the channel
     // list and any resumed stream have settled, so Search finds it ready.
     SEARCH_CATALOG_PRELOAD_DELAY_MS: 10 * 1000,
+    PAGE_CACHE_MAX_BLOCKS: 3,
+    PAGE_CACHE_MAX_BYTES: 8 * 1024 * 1024,
     ACCOUNT_MAX_BYTES: 1024 * 1024,      // account/server metadata response budget
     // How long a playlist load, once its headers arrive, still waits for the panel
     // clock before stamping catch-up without it.
@@ -180,6 +259,10 @@ export const CONFIG = {
     RESUME_MAX_ITEMS: 50,                // Continue Watching entries per account and kind
     ARCHIVE_TTL_MS: 10 * 60 * 1000,      // per-channel get_simple_data_table freshness
     WATCHLIST_MAX_ITEMS: 200,            // per account and content type
+    // Art load states and opened titles' backdrops a catalog view remembers.
+    // Art on screen is never dropped (at most a hero and a detail's ~8 URLs);
+    // the rest keeps the last few dozen titles' art from being checked again.
+    ART_CACHE_MAX_ITEMS: 100,
   },
 
   // Catch-up (time-shift) resume and history store tuning.
@@ -197,6 +280,15 @@ export const CONFIG = {
   },
 
   SEARCH: {
+    // Fork: Search's index is loaded in the background this long after the
+    // lists load, so the first open answers at once, but only while the TV
+    // has this much memory available: the load peaks some 160 MiB above the
+    // app's idle use, and the rest stays for the TV.
+    WARM_DELAY_MS: 20_000,
+    WARM_RETRY_MS: 60_000,
+    WARM_MAX_TRIES: 10,
+    WARM_MIN_AVAILABLE_MB: 260,
+    WARM_SETTLE_TIMEOUT_MS: 180_000,
     // Budget for the worker's IndexedDB reads before the page posts the index instead.
     CACHE_READ_TIMEOUT_MS: 1200,
     // A whole catalog record read off the UI thread, while other results already show.
@@ -214,12 +306,28 @@ export const CONFIG = {
     PREWARM_READ_TIMEOUT_MS: 10_000,
     // Latest the background index build waits for an idle period.
     PREWARM_IDLE_TIMEOUT_MS: 5000,
-    INITIAL_RESULTS: 200,       // first ranked results published per group
-    EXPANSION_FACTOR: 5,        // grow retained results near a virtual window boundary
-    RESULT_CAP: 50_000,         // final per-group cap after progressive expansion
-    DELIVERED_KEEP_FACTOR: 4,   // record items kept per shown result before a new epoch
-    DELIVERED_KEEP_MIN: 2_000,  // record items always kept per group
+    RESULTS: 100,               // ranked results shown per group
+    // Fuzzy matches join a group's ranking while it has fewer direct matches.
+    FUZZY_FILL: 200,
+    DELIVERED_KEEP: 2_000,      // record items kept per group before a new epoch
     HISTORY_MAX_ENTRIES: 10,    // recent searches kept
+    // AI query expansion waits for typing to pause this long.
+    EXPANSION_DELAY_MS: 700,
+    EXPANSION_MAX: 6,           // AI alternatives kept per query
+    // Longest a resumed Search waits to give the remote its result back.
+    RESUME_FOCUS_WAIT_MS: 10_000,
+    // The phone remote's worker session stays this long after its last query.
+    COMPANION_LINGER_MS: 30_000,
+    // A phone search waits this long for a catalog still landing before it
+    // answers without titles; an AI request, which takes longer anyway, waits more.
+    COMPANION_CATALOG_WAIT_MS: 5000,
+    COMPANION_ASK_CATALOG_WAIT_MS: 30_000,
+  },
+
+  NETWORK: {
+    // A download times out when it makes no progress for its own timeout; this
+    // only bounds one that keeps trickling in.
+    DOWNLOAD_CAP_MS: 15 * 60 * 1000,
   },
 
   CHANNEL_HEALTH: {

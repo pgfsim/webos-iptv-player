@@ -1,32 +1,35 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import type { Action, PlaylistEntry } from '../types';
 import { TabBar, SEARCH_INPUT_MAX_WIDTH } from './tab-bar';
 import { Focus, Tier } from '../navigation/focus-scope';
+import { scopeId } from '../test/scope-id';
 
-let onSwitch: ReturnType<typeof vi.fn>;
-let onEnter: ReturnType<typeof vi.fn>;
-let onSearchQuery: ReturnType<typeof vi.fn>;
-let onSearchLeave: ReturnType<typeof vi.fn>;
-let onSearchClose: ReturnType<typeof vi.fn>;
-let onSelectAccount: ReturnType<typeof vi.fn>;
-let onAccountMenuOpen: ReturnType<typeof vi.fn>;
-let onAccountMenuClose: ReturnType<typeof vi.fn>;
-let onLockNow: ReturnType<typeof vi.fn>;
+type Handlers = ConstructorParameters<typeof TabBar>[0];
+
+let onSwitch: Mock<Handlers['onSwitch']>;
+let onEnter: Mock<Handlers['onEnter']>;
+let onSearchQuery: Mock<Handlers['onSearchQuery']>;
+let onSearchLeave: Mock<Handlers['onSearchLeave']>;
+let onSearchClose: Mock<Handlers['onSearchClose']>;
+let onSelectAccount: Mock<Handlers['onSelectAccount']>;
+let onAccountMenuOpen: Mock<Handlers['onAccountMenuOpen']>;
+let onAccountMenuClose: Mock<Handlers['onAccountMenuClose']>;
+let onLockNow: Mock<Handlers['onLockNow']>;
 let bar: TabBar;
 
 beforeEach(() => {
   document.body.innerHTML = '';
   document.body.className = '';
-  onSwitch = vi.fn();
-  onEnter = vi.fn();
-  onSearchQuery = vi.fn();
-  onSearchLeave = vi.fn(() => true);
-  onSearchClose = vi.fn();
-  onSelectAccount = vi.fn();
-  onAccountMenuOpen = vi.fn();
-  onAccountMenuClose = vi.fn();
-  onLockNow = vi.fn();
+  onSwitch = vi.fn<Handlers['onSwitch']>();
+  onEnter = vi.fn<Handlers['onEnter']>();
+  onSearchQuery = vi.fn<Handlers['onSearchQuery']>();
+  onSearchLeave = vi.fn<Handlers['onSearchLeave']>(() => true);
+  onSearchClose = vi.fn<Handlers['onSearchClose']>();
+  onSelectAccount = vi.fn<Handlers['onSelectAccount']>();
+  onAccountMenuOpen = vi.fn<Handlers['onAccountMenuOpen']>();
+  onAccountMenuClose = vi.fn<Handlers['onAccountMenuClose']>();
+  onLockNow = vi.fn<Handlers['onLockNow']>();
   bar = new TabBar({
     onSwitch, onEnter, onSearchQuery, onSearchLeave, onSearchClose, onSelectAccount, onAccountMenuOpen, onAccountMenuClose,
     onLockNow,
@@ -103,7 +106,7 @@ describe('TabBar', () => {
     bar.focus();
     press('right');   // → guide (live switch)
     press('select');
-    expect(onEnter).toHaveBeenCalledWith('epg', 'key');
+    expect(onEnter).toHaveBeenCalledWith('epg', 'key', true);
     expect(bar.focused).toBe(false);
     expect(focusedLabel()).toBe(null);
   });
@@ -175,7 +178,7 @@ describe('TabBar', () => {
   it('takes the keys when a content scope leaves upward, and only while shown', () => {
     const view = document.createElement('div');
     document.body.appendChild(view);
-    const content = Focus.register({ id: 'view.test', root: view, leaveFor: { up: 'tabbar' } });
+    const content = Focus.register({ id: scopeId('view.test'), root: view, leaveFor: { up: 'tabbar' } });
     Focus.setBase(() => content);
     bar.setActive('settings');
 
@@ -194,7 +197,7 @@ describe('TabBar', () => {
   describe('pointer hover on content', () => {
     const hover = (el: Element) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
     let row: HTMLElement;
-    let contentHover: ReturnType<typeof vi.fn>;
+    let contentHover: Mock<(e: Event) => void>;
     beforeEach(() => {
       bar.init();
       const view = document.createElement('div');
@@ -202,9 +205,9 @@ describe('TabBar', () => {
       row.setAttribute('data-focusable', '');
       view.appendChild(row);
       document.body.appendChild(view);
-      contentHover = vi.fn();
+      contentHover = vi.fn<(e: Event) => void>();
       view.addEventListener('nav:hover', contentHover);
-      const content = Focus.register({ id: 'view.test', root: view });
+      const content = Focus.register({ id: scopeId('view.test'), root: view });
       Focus.setBase(() => content);
     });
 
@@ -241,7 +244,7 @@ describe('TabBar', () => {
       const button = document.createElement('button');
       prompt.appendChild(button);
       document.body.appendChild(prompt);
-      const scope = Focus.register({ id: 'prompt.test', root: prompt, restrict: 'self-only', tier: Tier.prompt });
+      const scope = Focus.register({ id: scopeId('prompt.test'), root: prompt, restrict: 'self-only', tier: Tier.prompt });
       bar.focus();
       Focus.push(scope);
       hover(button);
@@ -255,7 +258,7 @@ describe('TabBar', () => {
       const menu = document.createElement('div');
       menu.appendChild(document.createElement('div'));
       document.body.appendChild(menu);
-      const scope = Focus.register({ id: 'menu.test', root: menu, restrict: 'self-only', tier: Tier.overlay });
+      const scope = Focus.register({ id: scopeId('menu.test'), root: menu, restrict: 'self-only', tier: Tier.overlay });
       Focus.push(scope);
       bar.focus();
       expect(Focus.owner()?.id).toBe('tabbar');
@@ -273,7 +276,7 @@ describe('TabBar', () => {
       const item = document.createElement('div');
       menu.appendChild(item);
       document.body.appendChild(menu);
-      const scope = Focus.register({ id: 'menu.test', root: menu, restrict: 'self-only', tier: Tier.overlay });
+      const scope = Focus.register({ id: scopeId('menu.test'), root: menu, restrict: 'self-only', tier: Tier.overlay });
       Focus.push(scope);
       bar.focus();
       expect(Focus.owner()?.id).toBe('tabbar');
@@ -350,10 +353,12 @@ describe('TabBar inline search', () => {
   it('Select on the Search tab expands the inline box (without switching views yet)', () => {
     bar.setActive('search');
     bar.focus();
+    expect(Focus.owner()?.surface).toBe('tabbar:tabs');
     press('select');
     expect(expanded()).toBe(true);
     expect(onEnter).toHaveBeenCalledWith('search', 'key');
     expect(bar.focused).toBe(true);
+    expect(Focus.owner()?.surface).toBe('tabbar:search');
   });
 
   it('typing in the box reports the query', () => {
@@ -551,6 +556,9 @@ describe('TabBar account switcher', () => {
     bar.focus();
     onSwitch.mockClear();
     press('right'); // Search -> account
+    expect(avatar()?.classList.contains('focused')).toBe(true);
+    bar.setSections(true);
+    bar.setAccounts(A, 'a1');
     expect(avatar()?.classList.contains('focused')).toBe(true);
     expect(onSwitch).not.toHaveBeenCalled();
   });
@@ -783,6 +791,8 @@ describe('TabBar parental lock', () => {
     bar.focus();
     onSwitch.mockClear();
     press('right');
+    expect(lock()?.classList.contains('focused')).toBe(true);
+    bar.setSections(true);
     expect(lock()?.classList.contains('focused')).toBe(true);
     expect(onSwitch).not.toHaveBeenCalled();
     press('select');

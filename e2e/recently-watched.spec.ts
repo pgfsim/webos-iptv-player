@@ -6,11 +6,15 @@ import {
   enterTab,
   LIVE_MANIFEST,
   readUserDataStore,
+  neuterVideo,
+  NOW,
+  pinClock,
+  startClock,
+  runTimers,
+  holdClock,
+  CONFIG,
 } from './helpers';
 
-test.use({ timezoneId: 'UTC' });
-
-const NOW = new Date('2024-03-09T12:00:00Z');
 const LIVE_URL = 'http://host/b.m3u8';
 const CATCHUP_CHANNEL_URL = 'http://host/a.m3u8';
 const CATCHUP_URL = 'http://host/catchup.m3u8?start={utc}&end={utcend}';
@@ -36,8 +40,9 @@ function stableChannelKey(url: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
-async function setup(page: Page, seedHistory = true): Promise<void> {
-  await page.clock.setFixedTime(NOW);
+// `runClock`: start the clock, for a test that runs the app's timers itself.
+async function setup(page: Page, seedHistory = true, runClock = false): Promise<void> {
+  await (runClock ? startClock(page) : pinClock(page));
   await page.route('**/playlist.m3u', route =>
     route.fulfill({ status: 200, contentType: 'application/x-mpegurl', body: M3U }));
   await page.route('**/*.m3u8*', route =>
@@ -109,10 +114,33 @@ test('mixes live and resumable Catch-up rows in recency order', async ({ page })
   await expect(rows.nth(0)).toContainText('Resume at 30:00');
   await expect(rows.nth(1)).toHaveClass(/recent-live/);
   await expect(rows.nth(1)).toContainText('Channel Bravo');
+  const band = page.locator('.channel-focus-band');
+  for (const row of [rows.first(), rows.last()]) {
+    await row.hover();
+    await expect(row).toHaveClass(/\bfocused\b/);
+    await expect(band).toHaveCSS('opacity', '1');
+    await expect.poll(() => band.boundingBox()).toEqual(await row.boundingBox());
+  }
+  // Sample the frame that changes focus, not the settled position after a slide.
+  await rows.first().evaluate(row => {
+    const observer = new MutationObserver(() => {
+      if (!row.classList.contains('focused')) return;
+      observer.disconnect();
+      const target = row.getBoundingClientRect();
+      const ring = document.querySelector('.channel-focus-band')!.getBoundingClientRect();
+      row.setAttribute('data-aligned-on-focus', String(target.top === ring.top && target.height === ring.height));
+    });
+    observer.observe(row, { attributes: true, attributeFilter: ['class'] });
+  });
+  await page.keyboard.press('ArrowUp');
+  await expect(rows.first()).toHaveAttribute('data-aligned-on-focus', 'true');
 });
 
 test('adds a live channel only after confirmed playback', async ({ page }) => {
-  await setup(page, false);
+  // The fake stream never buffers: left to load, the video's own waiting
+  // events would cancel the confirmation the test's playing event starts.
+  await neuterVideo(page);
+  await setup(page, false, true);
   await page.goto('/');
   await liveLoaded(page);
 
@@ -120,17 +148,17 @@ test('adds a live channel only after confirmed playback', async ({ page }) => {
   await page.locator('.channel-item').filter({ hasText: 'Channel Bravo' }).click();
   await expect(page.locator('#view-player')).toBeVisible();
   await manifestResponse;
+  // Held, so only runTimers moves the confirmation toward its moment.
+  await holdClock(page);
   await page.evaluate(() => {
     const video = document.querySelector<HTMLVideoElement>('#video-player')!;
     Object.defineProperty(video, 'paused', { configurable: true, get: () => false });
+    video.dispatchEvent(new Event('playing'));
   });
-  await expect.poll(async () => {
-    await page.evaluate(() => {
-      document.querySelector<HTMLVideoElement>('#video-player')!
-        .dispatchEvent(new Event('playing'));
-    });
-    return (await readUserDataStore(page, 'recently-watched')).length;
-  }, { timeout: 12_000, intervals: [500] }).toBe(1);
+  await runTimers(page, CONFIG.RECENTLY_WATCHED.LIVE_CONFIRM_MS - 1);
+  expect(await readUserDataStore(page, 'recently-watched')).toEqual([]);
+  await runTimers(page, 1);
+  await expect.poll(async () => (await readUserDataStore(page, 'recently-watched')).length).toBe(1);
 
   await page.keyboard.press('Escape');
   await page.locator('[data-group="builtin:recently-watched"]').click();

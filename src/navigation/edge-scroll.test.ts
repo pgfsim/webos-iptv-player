@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { CONFIG } from '../config';
 import { html } from '../utils/dom';
 import { morph } from '../utils/morph';
-import { edgeScrollSpeed, installEdgeScroll } from './edge-scroll';
+import { edgeScrollSpeed, installEdgeScroll, recheckEdgeScroll, setEdgeScroller, type EdgeAxis } from './edge-scroll';
 import { Focus, Tier, type FocusScope } from './focus-scope';
 import { setInputMode } from './input-mode';
+import { scopeId } from '../test/scope-id';
 
 const N = CONFIG.NAVIGATION;
 let track: HTMLElement;
@@ -13,7 +14,7 @@ let root: HTMLElement;
 let hit: Element | null;
 let owner: FocusScope;
 let dispose: () => void;
-let scrolled: ReturnType<typeof vi.fn>;
+let scrolled: Mock<(track: HTMLElement) => void>;
 let x = 500;
 let y = 150;
 let screen = 0;
@@ -74,9 +75,9 @@ beforeEach(() => {
   Object.defineProperty(document, 'elementFromPoint', {
     configurable: true, value: () => hit,
   });
-  owner = Focus.register({ id: 'edge-test', root });
+  owner = Focus.register({ id: scopeId('edge-test'), root });
   Focus.setBase(() => owner);
-  scrolled = vi.fn();
+  scrolled = vi.fn<(track: HTMLElement) => void>();
   dispose = installEdgeScroll(scrolled);
   screen = 0;
   move(500);
@@ -277,7 +278,7 @@ describe('pointer edge scrolling', () => {
     start();
     const prompt = document.createElement('div');
     root.appendChild(prompt);
-    const scope = Focus.register({ id: 'edge-prompt', root: prompt, restrict: 'self-only' });
+    const scope = Focus.register({ id: scopeId('edge-prompt'), root: prompt, restrict: 'self-only' });
     Focus.push(scope);
     expectStopped();
     Focus.pop(scope);
@@ -291,7 +292,7 @@ describe('pointer edge scrolling', () => {
   it('does not scroll the base view while an unrelated nonmodal owner is active', () => {
     const overlay = document.createElement('div');
     root.appendChild(overlay);
-    Focus.push(Focus.register({ id: 'edge-overlay', root: overlay }));
+    Focus.push(Focus.register({ id: scopeId('edge-overlay'), root: overlay }));
     move(1090);
     wait();
     expect(track.scrollLeft).toBe(0);
@@ -300,7 +301,7 @@ describe('pointer edge scrolling', () => {
   it('cancels a pending dwell if the owner changes', () => {
     move(1090);
     wait(200);
-    const scope = Focus.register({ id: 'edge-other', root: document.createElement('div') });
+    const scope = Focus.register({ id: scopeId('edge-other'), root: document.createElement('div') });
     Focus.push(scope);
     wait(32);
     Focus.pop(scope);
@@ -448,7 +449,7 @@ describe('pointer edge scrolling', () => {
   it('scrolls the content under the tab bar and asks the bar for the keys once', () => {
     const barRoot = document.createElement('div');
     document.body.appendChild(barRoot);
-    const bar = Focus.register({ id: 'edge-bar', root: barRoot, tier: Tier.bar, restrict: 'self-first' });
+    const bar = Focus.register({ id: scopeId('edge-bar'), root: barRoot, tier: Tier.bar, restrict: 'self-first' });
     Focus.push(bar);
     const asked = vi.fn();
     root.addEventListener('nav:edge-scroll', asked);
@@ -485,3 +486,99 @@ describe('pointer edge scrolling', () => {
     expectStopped();
   });
 });
+
+describe('custom edge scrollers', () => {
+  // A scroller with a bottom edge that has `room` steps left.
+  const custom = (room: number) => {
+    const steps: [EdgeAxis, number][] = [];
+    const start = vi.fn<() => void>();
+    setEdgeScroller(track, {
+      edgeAt: (_x, py, atEnd) => (py >= 280 && (atEnd || steps.length < room) ? { axis: 'y', direction: 1 } : null),
+      scroll: (axis, direction) => {
+        if (steps.length >= room) return 'end';
+        steps.push([axis, direction]);
+        return 'moved';
+      },
+      start,
+    });
+    return { steps, start };
+  };
+
+  it('drives a registered scroller from its own edges, not scrollLeft', () => {
+    const { steps, start } = custom(3);
+    move(500, 290);
+    wait(N.EDGE_SCROLL_DWELL_MS - 20);
+    expect(steps).toEqual([]);
+    wait(100);
+
+    expect(start).toHaveBeenCalledOnce();
+    expect(steps[0]).toEqual(['y', 1]);
+    expect(scrolled).toHaveBeenCalledWith(track);
+    expect(track.scrollLeft).toBe(0);
+    wait(800);
+    expect(steps).toHaveLength(3);
+  });
+
+  it('stops a registered scroller as the pointer leaves its edge', () => {
+    const { steps } = custom(1000);
+    move(500, 290);
+    wait();
+    expect(steps.length).toBeGreaterThan(0);
+    move(500, 200);
+    const count = steps.length;
+    wait(800);
+    expect(steps).toHaveLength(count);
+  });
+
+  it('starts a run with its dwell when an edge opens under a resting pointer, once rechecked', () => {
+    let open = false;
+    let steps = 0;
+    setEdgeScroller(track, {
+      // A backward edge: a forward one parks and polls for growth by itself.
+      edgeAt: (_x, py, atEnd) => (py >= 280 && (open || atEnd) ? { axis: 'y', direction: -1 } : null),
+      scroll: () => {
+        steps++;
+        return 'moved';
+      },
+    });
+    move(500, 290);
+    wait(800);
+    expect(steps).toBe(0);
+
+    open = true;
+    wait(800);
+    expect(steps).toBe(0);
+    recheckEdgeScroll();
+    wait(N.EDGE_SCROLL_DWELL_MS - 20);
+    expect(steps).toBe(0);
+    wait(100);
+    expect(steps).toBeGreaterThan(0);
+  });
+
+  it('starts nothing on a recheck after a click stopped the run under a resting pointer', () => {
+    const { steps } = custom(1000);
+    move(500, 290);
+    wait();
+    expect(steps.length).toBeGreaterThan(0);
+
+    track.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 500, clientY: 290 }));
+    const count = steps.length;
+    wait(60_000);
+    recheckEdgeScroll();
+    wait(1000);
+    expect(steps).toHaveLength(count);
+  });
+});
+
+describe('rechecking native tracks', () => {
+  it('leaves a track a click stopped still on a recheck', () => {
+    start();
+    track.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: x, clientY: y }));
+    const offset = track.scrollLeft;
+    wait(60_000);
+    recheckEdgeScroll();
+    wait(1000);
+    expect(track.scrollLeft).toBe(offset);
+  });
+});
+

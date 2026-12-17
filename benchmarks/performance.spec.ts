@@ -1,10 +1,12 @@
-import { expect, test, type Browser, type Page } from '@playwright/test';
+import { expect, test, type Browser, type CDPSession, type Page } from '@playwright/test';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { readFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
 import path from 'node:path';
+import { CACHE_FORMAT } from '../src/services/idb-schema';
 import {
   assertGroupBenchmarkScale,
+  assertGuideTimelineBenchmark,
   assertColdLoadBenchmark,
   assertM3USearchBenchmark,
   assertParentalBenchmark,
@@ -18,7 +20,11 @@ import {
   cleanupBenchmarkFixture,
   installBenchmarkFixture,
   installColdLoadFixture,
+  installGuideTimelineFixture,
   installM3USearchFixture,
+  installMixedScriptSearchFixture,
+  rebuildBenchmarkCacheAccounting,
+  installSettledWorkerProbe,
   installUniqueGroupFixture,
   inspectPointerBenchmark,
   measureDerivedIndexBenchmark,
@@ -26,10 +32,14 @@ import {
   waitForStartupSettled,
   preparePointerBenchmark,
   rebuildBenchmarkDatabase,
+  restoreGuideTimelineFixture,
   runGroupBenchmark,
+  runGuideTimelineBenchmark,
   runM3USearchBenchmark,
+  runSettledSearchBenchmark,
+  assertSettledSearchBenchmark,
   runParentalBenchmark,
-  measureXMLTVPipelineComparison,
+  measureXMLTVPipelineBenchmark,
   measureXMLTVCatalogBenchmark,
   runRawParserBenchmarks,
   runBenchmarkSuites,
@@ -41,9 +51,25 @@ import {
   largePlaylistCategoryFilter,
   largePlaylistFilteredChannels,
   measureLargePlaylistMemory,
+  LARGE_PLAYLIST_REFRESH_ACCOUNT_ID,
+  largePlaylistRefreshRounds,
+  measureLargePlaylistRefreshMemory,
 } from './large-playlist-suite.mjs';
 import type { LargePlaylistBenchmarkOptions } from './large-playlist-suite.mjs';
-import { mergeProfiles, observeWorkers, workerBusySamples } from './worker-observer.mjs';
+import { mergeProfiles, observeWorkers, workerBusySamples, type WorkerObserver } from './worker-observer.mjs';
+import { afterLeaveScenarios, runAfterLeaveBenchmark } from './after-leave-suite.mjs';
+import type { AfterLeaveIo } from './after-leave-suite.mjs';
+import { installWriteProbe, trackWrites } from './cache-writes.mjs';
+import {
+  growthHeap,
+  readGrowthStorage,
+  runMemoryGrowth,
+  selectedGrowthCases,
+  searchHeapTimeline,
+  type SearchHeapSample,
+} from './memory-growth-suite.mjs';
+import { releaseAppPage, withAppStopped, stopAppPage } from './app-teardown.mjs';
+import type { TeardownClient } from './app-teardown.mjs';
 import {
   listEnv,
   nonNegativeIntegerEnv,
@@ -80,10 +106,10 @@ const QUERY_SAMPLES = Number(process.env.BENCHMARK_QUERY_SAMPLES ?? '5');
 const CPU_RATE = Number(process.env.BENCHMARK_CPU_RATE ?? '4');
 const FIXTURE = {
   scale: SCALE,
+  catalogFormat: CACHE_FORMAT.catalog,
   accountId: 'benchmark-x1',
   epgUrl: 'http://host/benchmark-epg',
   backupKey: '__tv_benchmark_backup__',
-  directStorage: true,
 };
 const COLD_PLAYLIST_URL = 'http://host/cold-list.m3u';
 const XMLTV_PIPELINE_URL = 'http://host/benchmark-guide.xml.gz';
@@ -119,6 +145,12 @@ const LARGE_PLAYLIST_FILTERED = {
   liveCategories: LARGE_PLAYLIST_FILTER,
   expectedChannels: largePlaylistFilteredChannels(LARGE_PLAYLIST_LIVE, LARGE_PLAYLIST_FILTER),
 };
+const LARGE_PLAYLIST_REFRESH = {
+  ...LARGE_PLAYLIST,
+  accountId: LARGE_PLAYLIST_REFRESH_ACCOUNT_ID,
+  sampleIntervalMs: 250,
+  refreshRounds: largePlaylistRefreshRounds(),
+};
 const LARGE_PLAYLIST_ONLY = process.env.BENCHMARK_LARGE_PLAYLIST_ONLY === '1';
 const INTERACTIVE_DEVICE_NAME = process.env.BENCHMARK_INTERACTIVE_DEVICE ?? 'webos4';
 if (!(INTERACTIVE_DEVICE_NAME in INTERACTIVE_DEVICES)) {
@@ -144,6 +176,9 @@ const INTERACTIVE_FIXTURE = {
   categories: positiveIntegerEnv('BENCHMARK_INTERACTIVE_CATEGORIES', 5_000),
   m3uChannels: positiveIntegerEnv('BENCHMARK_INTERACTIVE_M3U_CHANNELS', 200_000),
   epgProgrammes: positiveIntegerEnv('BENCHMARK_INTERACTIVE_EPG_PROGRAMMES', 2),
+  ...(process.env.BENCHMARK_INTERACTIVE_M3U_HEADER
+    ? { m3uHeader: process.env.BENCHMARK_INTERACTIVE_M3U_HEADER }
+    : {}),
 };
 const INTERACTIVE_NETWORK_NAMES = listEnv(
   'BENCHMARK_INTERACTIVE_NETWORKS',
@@ -172,6 +207,12 @@ const INTERACTIVE_PROBE: Omit<InteractiveProbeConfig, 'flow'> = {
   settleTimeoutMs: 180_000,
 };
 const INTERACTIVE_ONLY = process.env.BENCHMARK_INTERACTIVE_ONLY === '1';
+const MEMORY_GROWTH = process.env.BENCHMARK_MEMORY_GROWTH;
+const CACHE_WRITES = process.env.BENCHMARK_CACHE_WRITES;
+const AFTER_LEAVE_ONLY = process.env.BENCHMARK_AFTER_LEAVE_ONLY === '1';
+const AFTER_LEAVE_SCENARIOS = afterLeaveScenarios();
+// The after-leave phase, with the fixture installed again before it.
+const AFTER_LEAVE_TIMEOUT_MS = 600_000;
 
 test('records 50,000-item application benchmarks', async ({
   browser,
@@ -179,11 +220,31 @@ test('records 50,000-item application benchmarks', async ({
   browserName,
 }) => {
   test.skip(browserName !== 'chromium', 'The benchmark uses Chromium heap metrics');
+  if (CACHE_WRITES) {
+    if (MEMORY_GROWTH) throw new Error('Run cache writes separately from memory growth');
+    test.setTimeout(0);
+    await runCacheWrites(browser, CACHE_WRITES);
+    return;
+  }
+  if (MEMORY_GROWTH) {
+    test.setTimeout(0);
+    const profiles = workloadProfiles(MEMORY_GROWTH, browser, {
+      ...INTERACTIVE_DEVICE, workerThrottle: INTERACTIVE_WORKER_THROTTLE,
+    });
+    await runMemoryGrowth(MEMORY_GROWTH, {
+      cpuRate: INTERACTIVE_DEVICE.cpuRate,
+      measure: (server, label) => runInteractiveFlow(browser, server, 'searchSteady', 'unthrottled', label, 'growth'),
+      writeReport: (name, report) => writeBenchmarkReport(name, { profiles, ...report }),
+    });
+    return;
+  }
   if (LARGE_PLAYLIST_ONLY) {
     const result = await runDesktopLargePlaylistBenchmark(browser, LARGE_PLAYLIST);
     console.log(`Large playlist benchmark result: ${JSON.stringify(result)}`);
     const filtered = await runDesktopLargePlaylistBenchmark(browser, LARGE_PLAYLIST_FILTERED);
     console.log(`Filtered large playlist benchmark result: ${JSON.stringify(filtered)}`);
+    const refresh = await runDesktopLargePlaylistRefreshBenchmark(browser);
+    console.log(`Large playlist refresh benchmark result: ${JSON.stringify(refresh)}`);
     return;
   }
   // The cold-launch phase takes many minutes at full scale, so it runs only on
@@ -201,6 +262,7 @@ test('records 50,000-item application benchmarks', async ({
     });
     return;
   }
+  test.setTimeout(test.info().timeout + AFTER_LEAVE_TIMEOUT_MS);
   await page.route('**/benchmark-seed.html', (route) => route.fulfill({
     contentType: 'text/html',
     body: '<!doctype html><title>Benchmark seed</title>',
@@ -260,14 +322,67 @@ test('records 50,000-item application benchmarks', async ({
   if (CPU_RATE !== 1) {
     await cdp.send('Emulation.setCPUThrottlingRate', { rate: CPU_RATE });
   }
+  const teardownClient: TeardownClient = {
+    call: (method, params) => cdp.send(method as never, params as never),
+    on: (method, listener) => {
+      cdp.on(method as never, listener);
+      return () => { cdp.off(method as never, listener); };
+    },
+  };
+  const stopApp = () => stopAppPage(teardownClient, fn => page.evaluate(fn));
 
   await page.goto('/benchmark-seed.html');
   await page.evaluate(rebuildBenchmarkDatabase);
   const fixtureStarted = Date.now();
   await page.evaluate(installBenchmarkFixture, FIXTURE);
   const fixtureSetupMs = Date.now() - fixtureStarted;
+  // The fixture leaves the app's cache accounting to be rebuilt; the
+  // bundle's copy of the app's storage code does it before the app starts,
+  // so no timed suite pays for it.
+  const rebuildCacheAccounting = async () => {
+    // Evaluated rather than added as a tag: the stopped app document has no
+    // element to hold one.
+    const bundle = await readFile('test-output/benchmarks/parser-bundle.js', 'utf8');
+    await page.evaluate((source) => { (0, eval)(source); }, bundle);
+    await page.evaluate(rebuildBenchmarkCacheAccounting);
+  };
+  await rebuildCacheAccounting();
+  // Installs the fixture again over the run's state, with `extra` fixture
+  // work before the cache accounting is rebuilt.
+  const reinstallFixture = async <T>(extra?: () => Promise<T>) => {
+    const stopped = await stopApp();
+    try {
+      await page.evaluate(cleanupBenchmarkFixture, {
+        accountId: FIXTURE.accountId,
+        epgUrl: FIXTURE.epgUrl,
+        backupKey: FIXTURE.backupKey,
+      });
+      await page.evaluate(rebuildBenchmarkDatabase);
+      await page.evaluate(installBenchmarkFixture, FIXTURE);
+      const result = extra ? await extra() : undefined;
+      await rebuildCacheAccounting();
+      return result;
+    } finally {
+      await releaseAppPage(teardownClient, stopped);
+    }
+  };
 
   try {
+    if (AFTER_LEAVE_ONLY) {
+      const afterLeave = await runDesktopAfterLeaveBenchmark(page, cdp);
+      await writeBenchmarkReport('after-leave-latest.json', {
+        version: 1,
+        target: 'desktop-chromium',
+        generatedAt: new Date().toISOString(),
+        scale: SCALE,
+        keySamples: KEY_SAMPLES,
+        querySamples: QUERY_SAMPLES,
+        cpuRate: CPU_RATE,
+        browser: await page.evaluate(() => navigator.userAgent),
+        suites: { memory: { afterLeave } },
+      });
+      return;
+    }
     const startupStarted = Date.now();
     await page.goto('/');
     await page.evaluate(waitForPlaylistLoaded, PLAYLIST_LOADED);
@@ -294,12 +409,10 @@ test('records 50,000-item application benchmarks', async ({
       delay: (milliseconds: number) =>
         new Promise<void>(resolve => setTimeout(resolve, milliseconds)),
     };
-    const xmltvPipeline = await measureXMLTVPipelineComparison(
+    parsers.xmltvPipeline = await measureXMLTVPipelineBenchmark(
       xmltvPipelineOptions,
       xmltvPipelineIo,
     );
-    parsers.xmltvPipelineBuffered = xmltvPipeline.buffered;
-    parsers.xmltvPipeline = xmltvPipeline.streaming;
     await cdp.send('HeapProfiler.collectGarbage');
     const suites = await page.evaluate(runBenchmarkSuites, {
       keySamples: KEY_SAMPLES,
@@ -336,6 +449,24 @@ test('records 50,000-item application benchmarks', async ({
     const parental = await runDesktopParentalBenchmark(page);
     assertParentalBenchmark(parental, SCALE);
     suites.parental = parental;
+    // The Timeline swaps in its own guide, so it runs on a reload of its own
+    // after the suites that use the main guide and restores that guide after.
+    const timelineGuide = await page.evaluate(installGuideTimelineFixture, {
+      epgUrl: FIXTURE.epgUrl,
+    });
+    await page.reload();
+    await page.evaluate(waitForPlaylistLoaded, PLAYLIST_LOADED);
+    // A name-matched channel's programme in Live means the guide is restored.
+    await page.locator('#view-channels .channel-item[data-channel-index="2"] .channel-now')
+      .waitFor({ timeout: PLAYLIST_LOADED.timeoutMs });
+    await page.evaluate(waitForStartupSettled, {});
+    const timeline = await page.evaluate(runGuideTimelineBenchmark, { keySamples: KEY_SAMPLES });
+    assertGuideTimelineBenchmark(timeline, SCALE);
+    (suites.epg as Record<string, unknown>).timeline = {
+      ...timeline,
+      programmesInGuide: timelineGuide.programmes,
+    };
+    await page.evaluate(restoreGuideTimelineFixture, timelineGuide.original);
     await page.evaluate(installM3USearchFixture);
     await page.reload();
     await page.evaluate(waitForPlaylistLoaded, PLAYLIST_LOADED);
@@ -379,6 +510,7 @@ test('records 50,000-item application benchmarks', async ({
       browser,
       LARGE_PLAYLIST_FILTERED,
     );
+    const largePlaylistRefresh = await runDesktopLargePlaylistRefreshBenchmark(browser);
     await page.addScriptTag({
       content: await readFile('test-output/benchmarks/parser-bundle.js', 'utf8'),
     });
@@ -390,6 +522,33 @@ test('records 50,000-item application benchmarks', async ({
       },
     );
     assertBenchmarkScale(suites, SCALE);
+    // The earlier suites changed the account and the guide.
+    await reinstallFixture();
+    const afterLeave = await runDesktopAfterLeaveBenchmark(page, cdp);
+    // Settled Search runs last, on a fixture installed again, so its renamed
+    // channels and stored indexes reach no other suite.
+    const settledFixture = (await reinstallFixture(() =>
+      page.evaluate(installMixedScriptSearchFixture, { epgUrl: FIXTURE.epgUrl })))!;
+    await page.addInitScript(installSettledWorkerProbe);
+    const runSettledSearch = async (label: string, catalogs: boolean) => {
+      if (catalogs) await page.goto('/');
+      else await page.reload();
+      await page.evaluate(waitForPlaylistLoaded, PLAYLIST_LOADED);
+      await page.evaluate(waitForStartupSettled, {});
+      const settled = await page.evaluate(runSettledSearchBenchmark, {
+        querySamples: QUERY_SAMPLES,
+        catalogs,
+        channels: settledFixture.channels,
+        programmes: settledFixture.programmes,
+        guideTitle: settledFixture.guideTitle,
+        expected: settledFixture.expected,
+      });
+      assertSettledSearchBenchmark(label, settled, settledFixture);
+      return settled;
+    };
+    suites.search.xtream.settled = await runSettledSearch('Xtream', true);
+    await page.evaluate(installM3USearchFixture);
+    suites.search.m3u.settled = await runSettledSearch('M3U', false);
     const report = {
       version: 1,
       target: 'desktop-chromium',
@@ -414,17 +573,24 @@ test('records 50,000-item application benchmarks', async ({
           retained,
           largePlaylist,
           largePlaylistFiltered,
+          largePlaylistRefresh,
+          afterLeave,
         },
       },
     };
     await writeBenchmarkReport('latest.json', report);
   } finally {
-    await page.goto('/benchmark-seed.html');
-    await page.evaluate(cleanupBenchmarkFixture, {
-      accountId: FIXTURE.accountId,
-      epgUrl: FIXTURE.epgUrl,
-      backupKey: FIXTURE.backupKey,
-    });
+    // As on the TV: the app's page stops before the restore, which runs only
+    // once that is confirmed, and the page stays stopped if it fails.
+    await withAppStopped(
+      teardownClient,
+      fn => page.evaluate(fn),
+      () => page.evaluate(cleanupBenchmarkFixture, {
+        accountId: FIXTURE.accountId,
+        epgUrl: FIXTURE.epgUrl,
+        backupKey: FIXTURE.backupKey,
+      }),
+    );
   }
 });
 
@@ -473,6 +639,57 @@ async function runDesktopLargePlaylistBenchmark(
   }
 }
 
+async function runDesktopLargePlaylistRefreshBenchmark(browser: Browser) {
+  const context = await browser.newContext({
+    baseURL: `http://localhost:${process.env.PREVIEW_PORT || 3000}`,
+    viewport: { width: 1920, height: 1080 },
+  });
+  try {
+    const page = await context.newPage();
+    const browserCdp = await browser.newBrowserCDPSession();
+    const pageCdp = await context.newCDPSession(page);
+    return await measureLargePlaylistRefreshMemory(LARGE_PLAYLIST_REFRESH, {
+      page,
+      browserCdp,
+      pageCdp,
+      collectGarbage: () => pageCdp.send('HeapProfiler.collectGarbage'),
+      delay: (milliseconds: number) =>
+        new Promise<void>(resolve => setTimeout(resolve, milliseconds)),
+    });
+  } finally {
+    await context.close();
+  }
+}
+
+// What Search, the phone remote's search, Movies and Series, and the guide
+// leave behind once the user is back on Live.
+async function runDesktopAfterLeaveBenchmark(page: Page, cdp: CDPSession) {
+  const workers = await observeWorkers(cdp, { cpuRate: 1, profile: false });
+  try {
+    return await runAfterLeaveBenchmark({
+      accountId: FIXTURE.accountId,
+      epgUrl: FIXTURE.epgUrl,
+      scenarios: AFTER_LEAVE_SCENARIOS,
+    }, {
+      evaluate: ((fn: unknown, arg?: unknown) => page.evaluate(fn as never, arg)) as AfterLeaveIo['evaluate'],
+      delay: (milliseconds: number) => new Promise<void>(resolve => setTimeout(resolve, milliseconds)),
+      // Init scripts stay for the page's life; the probe acts only while
+      // its session flag is set.
+      addPreloadScript: async (source: string) => {
+        await page.addInitScript({ content: source });
+        return () => Promise.resolve();
+      },
+      reload: () => page.goto('/'),
+      collectGarbage: () => cdp.send('HeapProfiler.collectGarbage'),
+      pageHeapBytes: async () => (await cdp.send('Runtime.getHeapUsage')).usedSize,
+      workers,
+      log: message => console.log(message),
+    });
+  } finally {
+    await workers.stop();
+  }
+}
+
 async function writeBenchmarkReport(name: string, report: unknown) {
   const outputDir = path.join(process.cwd(), 'test-output', 'benchmarks');
   await mkdir(outputDir, { recursive: true });
@@ -501,7 +718,7 @@ async function runDesktopInteractiveBenchmark(browser: Browser) {
           const result = await runInteractiveFlow(browser, server, flow, network, label);
           // The app-only launch below resets the request stats.
           const { byRoute, timeline } = server.stats;
-          const app = await runInteractiveFlow(browser, server, flow, network, label, true);
+          const app = await runInteractiveFlow(browser, server, flow, network, label, 'appOnly');
           userAgent = result.userAgent;
           runs.push(withCatalogRequestRates(
             summarizeInteractiveRun(result.raw, app.raw),
@@ -547,6 +764,108 @@ async function runDesktopInteractiveBenchmark(browser: Browser) {
   }
 }
 
+async function interactiveContext(browser: Browser) {
+  return browser.newContext({
+    baseURL: `http://localhost:${process.env.PREVIEW_PORT || 3000}`,
+    viewport: { width: 1920, height: 1080 },
+  });
+}
+
+async function seedInteractive(page: Page, server: InteractiveServer, flow: InteractiveFlow) {
+  const context = page.context();
+  await context.route('**/benchmark-seed.html', route => route.fulfill({
+    contentType: 'text/html',
+    body: '<!doctype html><title>Benchmark seed</title>',
+  }));
+  await context.route('http://127.0.0.1:8890/**', route => route.abort());
+  await page.goto('/benchmark-seed.html');
+  await page.evaluate((playlists) => {
+    localStorage.clear();
+    localStorage.setItem('iptv_playlists', JSON.stringify(playlists));
+  }, interactivePlaylists(server.origin, flow));
+}
+
+async function prepareInteractivePage(page: Page, flow: InteractiveFlow, appOnly = false) {
+  await page.addInitScript(installInteractiveProbe, { ...INTERACTIVE_PROBE, flow, appOnly });
+  await page.addInitScript(() => {
+    const media = HTMLMediaElement.prototype;
+    media.load = function () { /* no-op */ };
+    media.play = function () { return Promise.resolve(); };
+  });
+}
+
+// Include every requested case even in a checkpoint written mid-sweep.
+function workloadProfiles(selection: string, browser: Browser, settings = {}) {
+  return Object.fromEntries(selectedGrowthCases(selection).map(({ label, ...fixture }) =>
+    [label, { ...fixture, browserVersion: browser.version(), ...settings }]));
+}
+
+async function runCacheWrites(browser: Browser, selection: string) {
+  const profiles = workloadProfiles(selection, browser);
+  const results = [];
+  for (const point of selectedGrowthCases(selection)) {
+    const server = await startInteractiveBenchmarkServer(point);
+    const context = await interactiveContext(browser);
+    try {
+      for (const [phase, hours] of [
+        ['cold', 0], ['warm', 0], ['unchanged', 7], ['renewed', 7], ['changed', 14],
+      ] as const) {
+        const page = await context.newPage();
+        if (phase === 'cold') await seedInteractive(page, server, 'searchSteady');
+        if (phase === 'changed') server.changeGuideTitle();
+        server.setNetwork(INTERACTIVE_NETWORKS.unthrottled);
+        const writes = trackWrites(phase);
+        let workers = 0;
+        const errors: string[] = [];
+        page.on('pageerror', error => errors.push(error.message));
+        page.on('worker', worker => {
+          if (worker.url().endsWith('/js/app-worker.js')) workers++;
+        });
+        page.on('console', message => writes.record(message.text()));
+        await page.addInitScript(installWriteProbe);
+        await page.addInitScript(offset => {
+          const now = Date.now;
+          Date.now = () => now() + offset;
+        }, hours * 3600000);
+        await prepareInteractivePage(page, 'searchSteady');
+        await page.goto('/', { waitUntil: 'commit' });
+        const started = performance.now();
+        let idleSince = 0;
+        for (;;) {
+          const status = await page.evaluate(readInteractiveProbeStatus);
+          if (errors.length || status?.error) throw new Error(errors[0] ?? status?.error);
+          const now = performance.now();
+          if (now - started > INTERACTIVE_RUN_TIMEOUT_MS) throw new Error(`Write probe timed out: ${point.label}/${phase}`);
+          if (!status?.done || status.pending.length) idleSince = 0;
+          else if (!idleSince) idleSince = now;
+          else if (now - idleSince >= INTERACTIVE_PROBE.quietMs && writes.quiet(INTERACTIVE_PROBE.quietMs)) break;
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        const raw = (await page.evaluate(readInteractiveProbe))!;
+        const run = summarizeInteractiveRun(raw);
+        assertInteractiveFlow('searchSteady', aggregateInteractiveRuns([run]), server.fixture);
+        const requests = server.stats.byRoute;
+        const refresh = phase === 'unchanged' || phase === 'changed';
+        if (raw.channels !== point.liveEntries || run.search.partialCatalogs || !raw.marks.allResults
+          || (refresh && (!requests['/xmltv.php'] || !requests['/get.php']))) {
+          throw new Error(`Incomplete write sample: ${point.label}/${phase}`);
+        }
+        const storage = await page.evaluate(readGrowthStorage);
+        const totals = writes.report(workers);
+        results.push({ label: point.label, phase, ...totals, requests, storage });
+        console.log(`Writes ${point.label}/${phase}: ${totals.cacheTx} cache transactions, `
+          + `${totals.userTx} user transactions, ${totals.writeRequests} cache requests, `
+          + `${totals.logicalWriteBytes} logical bytes`);
+        await page.close();
+        await writeBenchmarkReport('cache-writes-latest.json', { profiles, results });
+      }
+    } finally {
+      await context.close();
+      await server.close();
+    }
+  }
+}
+
 // Each run starts from a fresh context with no playlist, catalog, EPG, or
 // Search index cache. A Warm flow then launches once at full CPU speed over an
 // unthrottled link to fill those caches, and measures the second launch.
@@ -556,46 +875,51 @@ async function runInteractiveFlow(
   flow: InteractiveFlow,
   network: string,
   label: string,
-  appOnly = false,
+  mode: 'interactive' | 'appOnly' | 'growth' = 'interactive',
 ) {
-  const context = await browser.newContext({
-    baseURL: `http://localhost:${process.env.PREVIEW_PORT || 3000}`,
-    viewport: { width: 1920, height: 1080 },
-  });
+  const appOnly = mode === 'appOnly';
+  const measureGrowth = mode === 'growth';
+  const context = await interactiveContext(browser);
   try {
-    await context.route('**/benchmark-seed.html', route => route.fulfill({
-      contentType: 'text/html',
-      body: '<!doctype html><title>Benchmark seed</title>',
-    }));
-    await context.route('http://127.0.0.1:8890/**', route => route.abort());
     const page = await context.newPage();
-    await page.goto('/benchmark-seed.html');
-    await page.evaluate((playlists) => {
-      localStorage.clear();
-      localStorage.setItem('iptv_playlists', JSON.stringify(playlists));
-    }, interactivePlaylists(server.origin, flow));
+    await seedInteractive(page, server, flow);
     await page.addInitScript(installIdbLatency, INTERACTIVE_DEVICE);
-    await page.addInitScript(installInteractiveProbe, { ...INTERACTIVE_PROBE, flow, appOnly });
-    await page.addInitScript(() => {
-      const media = HTMLMediaElement.prototype;
-      media.load = function () { /* no-op */ };
-      media.play = function () { return Promise.resolve(); };
-    });
+    await prepareInteractivePage(page, flow, appOnly);
     const cdp = await context.newCDPSession(page);
-    let sampleWorkerHeap: (() => Promise<number>) | null = null;
-    const waitForProbe = async (heap?: { peak: number; workerPeak: number; totalPeak: number }) => {
+    const samples: SearchHeapSample[] = [];
+    const heap = { peak: 0, workerPeak: 0, totalPeak: 0 };
+    const waitForProbe = async (observer?: WorkerObserver) => {
       const started = Date.now();
+      let idleSince: number | undefined;
       for (;;) {
         await new Promise(resolve => setTimeout(resolve, 250));
         const status = await page.evaluate(readInteractiveProbeStatus);
-        if (heap) {
-          const { usedSize } = await cdp.send('Runtime.getHeapUsage');
-          const workerUsed = sampleWorkerHeap ? await sampleWorkerHeap() : 0;
-          heap.peak = Math.max(heap.peak, usedSize);
-          heap.workerPeak = Math.max(heap.workerPeak, workerUsed);
-          heap.totalPeak = Math.max(heap.totalPeak, usedSize + workerUsed);
+        if (observer) {
+          const { usedSize, backingStorageSize } = await cdp.send('Runtime.getHeapUsage');
+          const worker = await observer.sampleMemory();
+          const workerUsed = worker.usedSize;
+          if (!measureGrowth || (Number.isFinite(worker.backingStorageSize) && Number.isFinite(backingStorageSize))) {
+            heap.peak = Math.max(heap.peak, usedSize);
+            heap.workerPeak = Math.max(heap.workerPeak, workerUsed);
+            heap.totalPeak = Math.max(heap.totalPeak, usedSize + workerUsed);
+          }
+          if (!appOnly && flow.startsWith('search') && status) {
+            const endMs = await page.evaluate(() => performance.now());
+            samples.push({
+              atMs: status.atMs, endMs, pending: status.pending, pageBytes: usedSize, workerBytes: workerUsed,
+              ...(measureGrowth && {
+                pageBackingBytes: backingStorageSize, workerBackingBytes: worker.backingStorageSize,
+              }),
+            });
+          }
         }
-        if (status?.done) return (await page.evaluate(readInteractiveProbe))!;
+        if (status?.done) {
+          // Keep sampling delayed writes without moving the UI timing marks.
+          if (!measureGrowth || status.error) return (await page.evaluate(readInteractiveProbe))!;
+          if (status.pending.includes('search.persist')) idleSince = undefined;
+          else if (idleSince === undefined) idleSince = status.atMs;
+          else if (status.atMs - idleSince >= INTERACTIVE_PROBE.quietMs) return (await page.evaluate(readInteractiveProbe))!;
+        }
         if (Date.now() - started > INTERACTIVE_RUN_TIMEOUT_MS) {
           const raw = await page.evaluate(readInteractiveProbe);
           throw new Error(`Interactive ${flow} run timed out: ${JSON.stringify(raw?.marks)}`);
@@ -624,20 +948,19 @@ async function runInteractiveFlow(
     }
     const workers = await observeWorkers(cdp, {
       cpuRate: INTERACTIVE_WORKER_THROTTLE ? INTERACTIVE_DEVICE.cpuRate : 1,
+      profile: !measureGrowth,
     });
-    sampleWorkerHeap = () => workers.sampleHeap();
     await page.goto('/', { waitUntil: 'commit' });
-    const heap = { peak: 0, workerPeak: 0, totalPeak: 0 };
-    const raw = await waitForProbe(heap);
-    sampleWorkerHeap = null;
+    const raw = await waitForProbe(workers);
     if (appOnly) {
       await workers.stop();
       if (INTERACTIVE_PROFILE_DIR) await cdp.send('Profiler.stop');
-      return { raw, userAgent: '' };
+      return { raw, userAgent: '', growth: null, storage: null };
     }
     // Taken before the observer detaches; a worker the app already stopped
     // when idle retains nothing.
-    const workerRetained = await workers.sampleHeap({ collect: true });
+    const workerMemory = await workers.sampleMemory({ collect: true });
+    const workerRetained = workerMemory.usedSize;
     const workerProfiles = await workers.stop();
     await cdp.send('Performance.enable');
     const { metrics } = await cdp.send('Performance.getMetrics');
@@ -664,7 +987,8 @@ async function runInteractiveFlow(
     }
     await cdp.send('HeapProfiler.enable');
     await cdp.send('HeapProfiler.collectGarbage');
-    const { usedSize } = await cdp.send('Runtime.getHeapUsage');
+    const pageMemory = await cdp.send('Runtime.getHeapUsage');
+    const { usedSize } = pageMemory;
     const mib = (bytes: number) => Math.round(bytes / 1024 / 1024 * 10) / 10;
     raw.heap = {
       peakMiB: mib(Math.max(heap.peak, usedSize)),
@@ -674,7 +998,12 @@ async function runInteractiveFlow(
       totalPeakMiB: mib(heap.totalPeak),
       totalRetainedMiB: mib(usedSize + workerRetained),
     };
-    return { raw, userAgent: await page.evaluate(() => navigator.userAgent) };
+    if (samples.length) {
+      await writeBenchmarkReport(`${label}-heap.json`, searchHeapTimeline(samples, raw));
+    }
+    const growth = measureGrowth ? growthHeap(samples, pageMemory, workerMemory) : null;
+    const storage = measureGrowth ? await page.evaluate(readGrowthStorage) : null;
+    return { raw, growth, storage, userAgent: await page.evaluate(() => navigator.userAgent) };
   } finally {
     await context.close();
   }

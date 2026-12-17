@@ -17,6 +17,7 @@ import {
 } from '../services/luna-media';
 import { isLunaAvailable, type LunaRequestHandle } from '../services/luna';
 import { createLogger } from '../utils/logger';
+import type { BpsOption } from '../utils/video-quality';
 
 const log = createLogger('Player');
 
@@ -34,6 +35,8 @@ export interface LunaMediaElementOptions {
   transport?: LunaTransport;
   /** A loaded PlayReady DRM client, for protected DASH. */
   playReadyClientId?: string;
+  /** The Video quality's mediaOption bitrate range. */
+  bps?: BpsOption;
   /** The playback label (`session=… load=…`) its diag events carry. */
   label: string;
   /**
@@ -51,6 +54,8 @@ export interface LunaMediaElementOptions {
   onPlaybackError?: (code: number) => boolean;
   /** Called when the audio list or its selection changes, once loaded. */
   onAudioTracks?: () => void;
+  /** True when the caller placed the picture itself; skips setDisplayWindow. */
+  onDisplay?: () => boolean;
 }
 
 /** An audio rendition as UMS lists it; `index` is what selectTrack takes. */
@@ -228,6 +233,15 @@ export class LunaMediaElement {
   private shownMode = '';
   private displayFailLogged = false;
   private seekFailLogged = false;
+  private seekFailures = 0;
+  // Each seek counts one failure at most, and only its own.
+  private seekSeq = 0;
+  private seekStartedAt = 0;
+  // The pipeline's own last position, which a seek still underway hides
+  // behind its target, and where a new seek really starts.
+  private reportedTime = 0;
+  private seekStartedFrom = 0;
+  private seekFailedSeq = 0;
   private audio: LunaAudioTrack[] = [];
   private audioSwitch: AudioSwitch | null = null;
   private audioConfirmed = -1;
@@ -264,6 +278,16 @@ export class LunaMediaElement {
   /** Not yet playing, so the start deadline still decides its fate. */
   isStarting(): boolean {
     return this.state === 'starting' || (this.state === 'loaded' && !this.started);
+  }
+
+  /** Its duration came from sourceInfo, so Infinity now means live. */
+  hasSourceInfo(): boolean {
+    return this.sourceInfoSeen;
+  }
+
+  /** Seeks in a row that timed out or were refused, as a source that cannot seek does. */
+  seekFailureCount(): number {
+    return this.seekFailures;
   }
 
   start(): void {
@@ -378,7 +402,7 @@ export class LunaMediaElement {
     try {
       mediaId = await loadMedia(buildLoadParameters(
         this.options.uri, this.options.transport ?? 'HLS', __APP_ID__, windowId, this.options.headers,
-        this.options.playReadyClientId));
+        this.options.playReadyClientId, this.options.bps));
     } catch (error) {
       if (this.state === 'starting') this.fail('load_failed', errorCode(error), 'load');
       return;
@@ -497,6 +521,11 @@ export class LunaMediaElement {
   }
 
   private applyDisplay(): void {
+    if (this.options.onDisplay?.()) {
+      // The caller moved the picture, so the last direct placement is stale.
+      this.appliedDisplay = '';
+      return;
+    }
     const mediaId = this.lunaMediaId;
     // The live preview re-lays out every second; resend only a moved picture.
     const key = `${mediaId} ${JSON.stringify(this.display)}`;
@@ -591,22 +620,36 @@ export class LunaMediaElement {
     this.time = Math.max(0, seconds);
     this.timeAt = Date.now();
     this.seekTarget = this.time;
+    const seq = ++this.seekSeq;
+    this.seekStartedAt = Date.now();
+    this.seekStartedFrom = this.reportedTime;
     if (this.seekTimer !== null) clearTimeout(this.seekTimer);
     this.seekTimer = setTimeout(() => {
-      if (this.seekingState) this.seekFailed('timeout', 0);
+      if (this.seekingState) this.seekFailed(seq, 'timeout', 0);
       this.finishSeek();
     }, CONFIG.PLAYER.LUNA_MEDIA_SEEK_TIMEOUT_MS);
     this.emit('seeking');
     const mediaId = this.lunaMediaId;
     seekMedia(mediaId, this.time * 1000).catch(error => {
-      if (this.lunaMediaId !== mediaId || this.state === 'closed') return;
-      this.seekFailed('refused', errorCode(error));
+      if (this.lunaMediaId !== mediaId || this.state === 'closed' || seq !== this.seekSeq) return;
+      this.seekFailed(seq, 'refused', errorCode(error));
       this.finishSeek();
     });
   }
 
-  private seekFailed(reason: 'refused' | 'timeout', code: number): void {
-    if (this.seekFailLogged || this.state === 'closed') return;
+  // At the target of a seek that timed out, where playing on from where it
+  // started could not have got to by now.
+  private landedLate(seconds: number): boolean {
+    if (Math.abs(seconds - this.seekTarget) > 2) return false;
+    const played = (Date.now() - this.seekStartedAt) / 1000;
+    return seconds < this.seekStartedFrom - 2 || seconds > this.seekStartedFrom + played + 2;
+  }
+
+  private seekFailed(seq: number, reason: 'refused' | 'timeout', code: number): void {
+    if (this.state === 'closed' || this.seekFailedSeq === seq) return;
+    this.seekFailedSeq = seq;
+    this.seekFailures += 1;
+    if (this.seekFailLogged) return;
     this.seekFailLogged = true;
     log.warn('Luna seek failed', 'event=playback.luna.seek.failed', this.options.label,
       `reason=${reason}`, `code=${String(code)}`);
@@ -712,7 +755,11 @@ export class LunaMediaElement {
       this.emit('waiting');
     }
     if (eventValue(event, 'bufferingEnd')) this.endBuffering();
-    if (eventValue(event, 'seekDone')) this.finishSeek();
+    if (eventValue(event, 'seekDone')) {
+      // A seek that timed out may still land, late.
+      this.seekFailures = 0;
+      this.finishSeek();
+    }
     if (eventValue(event, 'endOfStream')) {
       this.endedState = true;
       this.pausedState = true;
@@ -775,6 +822,8 @@ export class LunaMediaElement {
   }
 
   private onCurrentTime(seconds: number): void {
+    this.reportedTime = seconds;
+    if (!this.seekingState && this.seekFailures > 0 && this.landedLate(seconds)) this.seekFailures = 0;
     // Some firmware sends no loadCompleted to a late subscriber; time moving
     // proves the pipeline is playing.
     if (this.state === 'starting' && seconds > 0) this.onLoaded();
@@ -783,6 +832,7 @@ export class LunaMediaElement {
       if (seconds <= this.seekTarget
           || seconds - this.seekTarget >= Math.abs(seconds - this.seekFrom)) return;
       this.time = seconds;
+      this.seekFailures = 0;
       this.finishSeek();
     }
     if (seconds > this.time && this.state === 'loaded' && this.metadataSent) {

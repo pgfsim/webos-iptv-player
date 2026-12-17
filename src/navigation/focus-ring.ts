@@ -11,10 +11,12 @@ const log = createLogger('FocusRing');
 
 const FOCUSED = 'focused';
 const PARKED = 'focused-parked';
+const justRestored = new Set<Element>();
 
 // `modal`: a prompt over everything, where even the pointer's hover stays dark.
 // `id`: the owning focus scope, marked on the root for tests and diagnostics.
-export interface RingOwner { root: Element | null; modal?: boolean; id?: string }
+// `id` is read only to mark the owner, since a scope's mode may cost a query.
+export interface RingOwner { root: Element | null; modal?: boolean; id?: () => string | undefined }
 type OwnerResolver = () => RingOwner;
 
 // Marks the owner root so tests and on-device inspection can see who has the
@@ -88,6 +90,11 @@ export function ringClasses(el: Element): string[] {
 /** Whether `el` shows a ring, not a parked one. */
 export function ringShown(el: Element): boolean {
   return el.classList.contains(FOCUSED);
+}
+
+// A shared band can slide from a restored ring once it has had a frame to show.
+export function ringReadyToSlide(el: Element): boolean {
+  return ringShown(el) && !justRestored.has(el);
 }
 
 /** Whether the pointer rests on `el`, or on the focusable that holds it. */
@@ -201,7 +208,13 @@ export const FocusRing = {
     return FocusRing.reveal('key', action, REVEAL_ACTIONS.has(action));
   },
 
+  /** Forget what the pointer rested on once a re-render or a dropped view removed it. */
+  dropDetachedHover(): void {
+    if (hoverTarget && !hoverTarget.isConnected) setHoverTarget(null);
+  },
+
   sync(): void {
+    FocusRing.dropDetachedHover();
     const resolved = resolver?.();
     const owner = resolved?.root ?? null;
     const modal = !!resolved?.modal;
@@ -216,17 +229,21 @@ export const FocusRing = {
     if (!owner) return;
     const mark = modal ? 'modal' : owner === deferredRoot ? 'deferred' : '';
     if (owner.getAttribute(OWNER_ATTR) !== mark) owner.setAttribute(OWNER_ATTR, mark);
-    const id = resolved?.id;
+    const id = resolved?.id?.();
     if (id === undefined) owner.removeAttribute(SCOPE_ATTR);
     else if (owner.getAttribute(SCOPE_ATTR) !== id) owner.setAttribute(SCOPE_ATTR, id);
     const shown = document.getElementsByClassName(FOCUSED);
     for (const el of Array.from(shown)) {
-      if (!allowed(el, owner, modal)) swap(el, FOCUSED, PARKED);
+      if (!allowed(el, owner, modal)) {
+        swap(el, FOCUSED, PARKED);
+      }
     }
     const parked = document.getElementsByClassName(PARKED);
     for (const el of Array.from(parked)) {
-      if (el.classList.contains(FOCUSED)) el.classList.remove(PARKED);
-      else if (allowed(el, owner, modal)) swap(el, PARKED, FOCUSED);
+      if (!allowed(el, owner, modal)) continue;
+      swap(el, PARKED, FOCUSED);
+      if (!justRestored.size) requestAnimationFrame(() => justRestored.clear());
+      justRestored.add(el);
     }
   },
 };

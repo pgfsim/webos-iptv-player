@@ -2,6 +2,8 @@ import { WorkerRpcClient } from './worker-rpc';
 import type { AppWorkerTasks } from './tasks';
 import { createLogger } from '../utils/logger';
 import { CONFIG } from '../config';
+import { FetchStopError } from '../utils/fetch-session';
+import { fileCacheSettledUrl } from '../services/file-cache';
 
 const log = createLogger('AppWorker');
 let client: WorkerRpcClient<AppWorkerTasks> | null = null;
@@ -35,6 +37,9 @@ function appWorkerClient(): WorkerRpcClient<AppWorkerTasks> {
     });
     client = nextClient;
     currentGeneration = generation;
+    // Fork: each new worker learns the file store before any other task.
+    const store = fileCacheSettledUrl();
+    if (store !== undefined) nextClient.request('cache.file-store', { url: store }).catch(() => undefined);
     log.info(
       'App worker created',
       'event=worker.lifecycle.created',
@@ -42,6 +47,11 @@ function appWorkerClient(): WorkerRpcClient<AppWorkerTasks> {
     );
   }
   return client;
+}
+
+/** Fork: tells a running worker the file store; a later one learns it on creation. */
+export function configureAppWorkerFileCache(url: string | null): void {
+  if (client) client.request('cache.file-store', { url }).catch(() => undefined);
 }
 
 export async function runAppWorkerTask<TaskName extends keyof AppWorkerTasks & string>(
@@ -93,7 +103,18 @@ export async function runAppWorkerTask<TaskName extends keyof AppWorkerTasks & s
     }
     return response;
   } catch (error) {
-    if (diagnosticTask) {
+    if (diagnosticTask && isCancelled(error)) {
+      log.info(
+        'App worker task cancelled',
+        'event=worker.task.failed',
+        `task=${task}`,
+        `generation=${String(generation ?? 'unknown')}`,
+        `batches=${String(batches)}`,
+        `progress=${String(progress)}`,
+        `elapsedMs=${String(Date.now() - started)}`,
+        'reason=cancelled',
+      );
+    } else if (diagnosticTask) {
       log.error(
         'App worker task failed',
         'event=worker.task.failed',
@@ -113,6 +134,14 @@ export async function runAppWorkerTask<TaskName extends keyof AppWorkerTasks & s
     activeRequests--;
     scheduleIdleTermination();
   }
+}
+
+// The caller stopped the task: the worker's error carries the stop reason.
+function isCancelled(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const details = (error as { details?: { reason?: unknown } }).details;
+  return details?.reason === 'cancelled'
+    || (error.name === 'FetchStopError' && error.message === new FetchStopError('cancelled').message);
 }
 
 export function retainAppWorker(): () => void {

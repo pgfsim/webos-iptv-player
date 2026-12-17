@@ -1,12 +1,14 @@
 import { Gunzip } from 'fflate';
 import {
+  ProgrammeLists,
   XMLTVStreamParser,
   type XMLTVParseOptions,
   type XMLTVRecordSink,
 } from './xmltv-parser';
 import { runAppWorkerTask } from '../workers/app-worker-client';
 import { holdEpg } from '../workers/held-values';
-import { PACKED_EPG_FORMAT, packEpg, unpackEpgSliced } from '../services/epg-cache-codec';
+import { packEpg, unpackEpgSliced } from '../services/epg-cache-codec';
+import { PACKED_EPG_FORMAT } from '../services/idb-schema';
 import { holdWorkerValue } from '../services/worker-held-records';
 import { releaseHeldRecord } from '../services/held-records';
 import type {
@@ -17,6 +19,7 @@ import type {
 import type { EpgChannel, ParsedEpg, Programme } from '../types';
 import { CONFIG } from '../config';
 import { createLogger } from '../utils/logger';
+import { FetchSession, FetchStopError, progressTimeouts } from '../utils/fetch-session';
 import { yieldToEventLoop } from '../utils/yield';
 
 export type XMLTVLoadResult = XMLTVWorkerResponse;
@@ -25,14 +28,23 @@ const log = createLogger('XMLTVLoad');
 // would be one long task there.
 const GUIDE_MESSAGE_CHARS = 1024 * 1024;
 const PROGRESS_INTERVAL_BYTES = 8 * 1024 * 1024;
+const activeLoads = new Map<string, AbortController>();
+let nextLoadToken = 1;
+
+export function cancelXMLTVLoad(token: string): void {
+  activeLoads.get(token)?.abort();
+}
 
 export async function fetchAndParseXMLTV(
   url: string,
   timeout = 30000,
   options: XMLTVParseOptions = {},
   holdForCache = false,
+  signal?: AbortSignal,
 ): Promise<XMLTVLoadResult> {
+  if (signal?.aborted) throw new FetchStopError('cancelled');
   const started = Date.now();
+  const token = signal ? `xmltv-${String(nextLoadToken++)}` : undefined;
   log.info(
     'XMLTV stream load started',
     'event=epg.xmltv.load.started',
@@ -42,8 +54,12 @@ export async function fetchAndParseXMLTV(
   );
   let decodeFailed = false;
   try {
-    const blocks: Record<'channels' | 'programmes', string[]> = { channels: [], programmes: [] };
-    const result = await runAppWorkerTask('xmltv.load', {
+    const blocks: Record<'channels' | 'programmes' | 'catchupIds', string[]> = {
+      channels: [],
+      programmes: [],
+      catchupIds: [],
+    };
+    const task = runAppWorkerTask('xmltv.load', {
       url,
       timeout,
       options: {
@@ -52,9 +68,19 @@ export async function fetchAndParseXMLTV(
         channelNames: options.channelNames ? Array.from(options.channelNames) : undefined,
         retainChannelCatalog: options.retainChannelCatalog,
         maxProgrammes: options.maxProgrammes,
+        pastWeight: options.pastWeight,
+        catchupIdChannelIds: options.catchupIdChannelIds
+          ? Array.from(options.catchupIdChannelIds)
+          : undefined,
+        catchupIdChannelNames: options.catchupIdChannelNames
+          ? Array.from(options.catchupIdChannelNames)
+          : undefined,
       },
       ...(holdForCache ? { holdForCache } : {}),
+      ...(token ? { token } : {}),
     }, chunk => {
+      // Nobody reads a cancelled guide; the RPC still acks the chunk.
+      if (signal?.aborted) return;
       if (chunk.kind === 'progress') {
         log.info(
           'XMLTV stream load progress',
@@ -68,6 +94,25 @@ export async function fetchAndParseXMLTV(
       }
       for (const block of chunk.blocks) blocks[chunk.part].push(block);
     });
+    // The caller goes on at once; the worker stops its download.
+    let onAbort = (): void => undefined;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => {
+        runAppWorkerTask('xmltv.load.cancel', { token: token! }).catch(() => undefined);
+        // A guide that finished before the cancel landed holds a copy nobody caches.
+        task.then((late) => {
+          if (late.held) runAppWorkerTask('cache.release-held', { token: late.held.token }).catch(() => undefined);
+        }, () => undefined);
+        reject(new FetchStopError('cancelled'));
+      };
+      signal?.addEventListener('abort', onAbort);
+    });
+    let result: XMLTVWorkerResponse;
+    try {
+      result = await (signal ? Promise.race([task, aborted]) : task);
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
     if (result.metrics.attempts > 1) logRetry();
     const data = result.data;
     // Held before the decode: holding retains the worker, which would
@@ -107,7 +152,7 @@ export async function fetchAndParseXMLTV(
     logCompleted(result, Date.now() - decodeStarted, Date.now() - started);
     return result;
   } catch (error) {
-    if (decodeFailed) throw error;
+    if (decodeFailed || signal?.aborted) throw error;
     const details = workerFailureDetails(error);
     if (details?.retried) logRetry();
     if (details) {
@@ -205,7 +250,7 @@ function workerFailureDetails(error: unknown): {
 interface XMLTVWorkerFailureDetails {
   pass: 'initial' | 'retry';
   stage: string;
-  reason: 'timeout' | 'http' | 'exception';
+  reason: 'cancelled' | 'timeout' | 'http' | 'exception';
   elapsedMs: number;
   retried: boolean;
   transport: 'stream' | 'array_buffer';
@@ -230,29 +275,35 @@ export async function fetchAndParseXMLTVInWorker(
 ): Promise<XMLTVWorkerResponse> {
   const started = Date.now();
   const options = deserializeOptions(request);
-  let first: PassResult | null = await parsePass(
-    request.url,
-    request.timeout,
-    options,
-    'initial',
-    false,
-    emitChunk,
-    1,
-  );
-  if (!first.parser.needsOrderRetry()) {
-    return deliverGuide(createResponse(first, 1, Date.now() - started), first.guide, request, emitChunk);
+  const { token } = request;
+  const abort = token ? new AbortController() : null;
+  if (token && abort) activeLoads.set(token, abort);
+  try {
+    let first: PassResult | null = await parsePass(
+      request.url,
+      request.timeout,
+      options,
+      'initial',
+      false,
+      emitChunk,
+      1,
+      abort?.signal,
+    );
+    if (!first.parser.needsOrderRetry()) {
+      return deliverGuide(createResponse(first, 1, Date.now() - started), first.guide, request, emitChunk);
+    }
+    const retryOptions = first.parser.retryOptions(options);
+    const { inputBytes, chunks } = first;
+    // Its parser's sink holds the whole first guide, which the retry rebuilds.
+    first = null;
+    const retry = await parsePass(
+      request.url, request.timeout, retryOptions, 'retry', true, emitChunk, 2, abort?.signal);
+    retry.inputBytes += inputBytes;
+    retry.chunks += chunks;
+    return deliverGuide(createResponse(retry, 2, Date.now() - started), retry.guide, request, emitChunk);
+  } finally {
+    if (token) activeLoads.delete(token);
   }
-  const channelIds = first.parser.acceptedChannelIds();
-  const { inputBytes, chunks } = first;
-  // Its parser's sink holds the whole first guide, which the retry rebuilds.
-  first = null;
-  const retry = await parsePass(request.url, request.timeout, {
-    ...options,
-    channelIds,
-  }, 'retry', true, emitChunk, 2);
-  retry.inputBytes += inputBytes;
-  retry.chunks += chunks;
-  return deliverGuide(createResponse(retry, 2, Date.now() - started), retry.guide, request, emitChunk);
 }
 
 // The page gets the guide once, as packed text blocks: cloning strings is
@@ -266,15 +317,17 @@ function deliverGuide(
 ): XMLTVWorkerResponse {
   const cacheable = request.holdForCache
     && response.stats.droppedBudget === 0
+    && !response.stats.incomplete
     && response.stats.programmesKept > 0;
   const packed = packEpg(guide);
   sendBlocks('channels', packed.channels, emitChunk);
   sendBlocks('programmes', packed.programmes, emitChunk);
+  if (packed.catchupIds) sendBlocks('catchupIds', packed.catchupIds, emitChunk);
   return cacheable ? { ...response, held: { token: holdEpg(() => packed) } } : response;
 }
 
 function sendBlocks(
-  part: 'channels' | 'programmes',
+  part: 'channels' | 'programmes' | 'catchupIds',
   blocks: string[],
   emitChunk: (chunk: XMLTVWorkerChunk) => void,
 ): void {
@@ -310,11 +363,9 @@ async function parsePass(
   retried: boolean,
   emitChunk: (chunk: XMLTVWorkerChunk) => void,
   attempt = 1,
+  signal?: AbortSignal,
 ): Promise<PassResult> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
-  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-  let complete = false;
+  const session = new FetchSession(url, progressTimeouts(timeout, signal));
   let stage = 'fetch';
   let encoding: 'gzip' | 'plain' = 'plain';
   let transport: 'stream' | 'array_buffer' = 'stream';
@@ -323,18 +374,15 @@ async function parsePass(
   let nextProgressBytes = PROGRESS_INTERVAL_BYTES;
   const started = Date.now();
   try {
-    const response = await fetch(url, { signal: controller.signal });
+    const response = await session.open();
     if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
     stage = 'read';
-    reader = typeof response.body?.getReader === 'function'
-      ? response.body.getReader()
-      : null;
     const accumulator = new XMLTVAccumulator();
     const parser = new XMLTVStreamParser(options, accumulator);
-    if (!reader) {
+    if (!session.streaming) {
       transport = 'array_buffer';
       stage = 'decode_parse';
-      const bytes = new Uint8Array(await response.arrayBuffer());
+      const bytes = await session.readAll();
       inputBytes = bytes.length;
       chunks = bytes.length ? 1 : 0;
       encoding = isGzip(bytes) ? 'gzip' : 'plain';
@@ -342,9 +390,10 @@ async function parsePass(
       consumeBytes(bytes, encoding === 'gzip', parser);
     } else {
       let prefix: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
+      let complete = false;
       while (prefix.length < 2) {
         stage = 'read';
-        const next = await reader.read();
+        const next = await session.read(64 * 1024);
         if (next.done) {
           complete = true;
           break;
@@ -352,6 +401,8 @@ async function parsePass(
         if (next.value?.length) prefix = appendBytes(prefix, next.value);
       }
       encoding = isGzip(prefix) ? 'gzip' : 'plain';
+      // Gunzip can retain a partial header across reads.
+      if (encoding === 'gzip') session.stopReusingBuffer();
       const decoder = new TextDecoder();
       const gunzip = encoding === 'gzip'
         ? new Gunzip(chunk => writeDecoded(parser, decoder, chunk))
@@ -369,7 +420,7 @@ async function parsePass(
       }
       while (!complete) {
         stage = 'read';
-        const next = await reader.read();
+        const next = await session.read();
         if (next.done) {
           complete = true;
           break;
@@ -400,8 +451,8 @@ async function parsePass(
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const reason = controller.signal.aborted
-      ? 'timeout'
+    const reason = session.stopReason
+      ? session.stopReason
       : stage === 'fetch' && message.startsWith('HTTP ')
         ? 'http'
         : 'exception';
@@ -417,8 +468,7 @@ async function parsePass(
       chunks,
     });
   } finally {
-    if (reader && !complete) void reader.cancel().catch(() => {});
-    clearTimeout(timer);
+    session.close();
   }
 
   function emitProgress(): void {
@@ -438,25 +488,31 @@ async function parsePass(
 
 class XMLTVAccumulator implements XMLTVRecordSink {
     private channels: Record<string, EpgChannel> = {};
-    private programmes: Record<string, Programme[]> = {};
+    private readonly programmes = new ProgrammeLists();
     private unsortedChannels = new Set<string>();
+    private lastStart = new Map<string, number>();
 
     channel(id: string, channel: EpgChannel): void {
       this.channels[id] = channel;
     }
 
     programme(id: string, programme: Programme): void {
-      const list = this.programmes[id] ?? (this.programmes[id] = []);
-      const previous = list[list.length - 1];
-      if (previous && programme.start.getTime() < previous.start.getTime()) {
-        this.unsortedChannels.add(id);
-      }
-      list.push(programme);
+      const start = programme.start.getTime();
+      const previous = this.lastStart.get(id);
+      if (previous !== undefined && start < previous) this.unsortedChannels.add(id);
+      this.lastStart.set(id, start);
+      this.programmes.add(id, programme);
+    }
+
+    evict(id: string, position: number): void {
+      this.programmes.remove(id, position);
     }
 
     complete(metadata: ParsedEpg): ParsedEpg {
+      const programmes = this.programmes.finish();
       for (const id of this.unsortedChannels) {
-        const list = this.programmes[id];
+        const list = programmes[id];
+        if (!list) continue;
         const ordered = list.map((programme, index) => ({ programme, index }));
         ordered.sort((left, right) =>
           left.programme.start.getTime() - right.programme.start.getTime()
@@ -468,7 +524,7 @@ class XMLTVAccumulator implements XMLTVRecordSink {
       return {
         ...metadata,
         channels: this.channels,
-        programmes: this.programmes,
+        programmes,
       };
     }
 }
@@ -515,6 +571,12 @@ function deserializeOptions(request: XMLTVWorkerRequest): XMLTVParseOptions {
       : undefined,
     channelNames: request.options.channelNames
       ? new Set(request.options.channelNames)
+      : undefined,
+    catchupIdChannelIds: request.options.catchupIdChannelIds
+      ? new Set(request.options.catchupIdChannelIds)
+      : undefined,
+    catchupIdChannelNames: request.options.catchupIdChannelNames
+      ? new Set(request.options.catchupIdChannelNames)
       : undefined,
   };
 }

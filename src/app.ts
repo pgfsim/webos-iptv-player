@@ -1,9 +1,15 @@
+import { retainAppWorker } from './workers/app-worker-client';
+import { availableMemoryMb } from './services/memory-state-client';
+import { openFileCache } from './services/file-cache-client';
 import './polyfills';
 import './engine-quirks';
 import { CONFIG } from './config';
 import { KeyHandler } from './navigation/key-handler';
 import { PlaylistService } from './services/playlist-service';
 import { EpgService } from './services/epg-service';
+import { EpgRefresher } from './services/epg-refresher';
+import { PlaylistRefresher } from './services/playlist-refresher';
+import { ProgramGenres } from './services/program-genres';
 import { ChannelHealthService } from './services/channel-health';
 import { StorageService } from './services/storage-service';
 import {
@@ -13,11 +19,14 @@ import {
   flushCacheWrites,
 } from './services/idb-cache';
 import { SetupClient } from './services/setup-client';
+import { CompanionClient } from './services/companion/companion-client';
+import { COMPANION_ASK_FEATURE } from './services/companion/companion-intent';
+import { LlmService } from './services/llm/llm-service';
+import type { CompanionSection, NavSection } from '../shared/companion';
 import { SearchIndexPrewarmer } from './services/search-index-store';
 import { CATALOG_STORE, EPG_STORE } from './services/idb-schema';
 import type { SearchPrewarmSource } from './workers/tasks';
-import { setServicePort } from './services/service-http';
-import { isLunaAvailable, lunaRequest, type LunaRequestHandle } from './services/luna';
+import { serviceBase } from './services/service-http';
 import { ChannelList } from './components/channel-list';
 import { Player } from './components/player';
 import { LivePreview } from './components/live-preview';
@@ -25,7 +34,7 @@ import { EpgGrid } from './components/epg-grid';
 import { Settings, type SaveAction } from './components/settings';
 import { Sidebar } from './components/sidebar';
 import { PlayerMenu } from './components/player-menu';
-import { TabBar, type Section, sectionForView } from './components/tab-bar';
+import { TabBar, type Section, sectionForView, syncTabBarOverArt } from './components/tab-bar';
 import { Movies } from './components/movies';
 import { Series } from './components/series';
 import { Search } from './components/search';
@@ -33,6 +42,7 @@ import { SearchHistoryDropdown } from './components/search-history-dropdown';
 import { showToast } from './components/toast';
 import { showNumberEntry, hideNumberEntry } from './components/number-entry';
 import { ReminderService } from './services/reminder-service';
+import { BundledServiceLifecycle } from './services/bundled-service-lifecycle';
 import { ReminderPrompt } from './components/reminder-prompt';
 import { ReminderManager } from './components/reminder-manager';
 import { ParentalControls } from './components/parental-controls';
@@ -46,9 +56,9 @@ import { setDisplayTz } from './utils/time';
 import { initTheme, applyTheme, applyOverlayStyle, applyTextSize } from './services/theme-service';
 import { applyAnimationMode } from './services/motion-service';
 import { channelKey } from './utils/channel';
-import { isSourceEnabled, playlistLoadFraction } from './utils/playlist';
+import { isSourceEnabled, playlistLoadFraction, selectedXtreamAccount } from './utils/playlist';
 import { truncate } from './utils/text';
-import { $, show, hide, afterNextPaint } from './utils/dom';
+import { $, show, hide } from './utils/dom';
 import { createLogger, installGlobalErrorHandlers, logEnvironment } from './utils/logger';
 import { withoutGuideOff } from './utils/guide-sources';
 import { preloadSearchCatalog } from './services/xtream-catalog';
@@ -63,6 +73,8 @@ import type {
   ChannelScope,
   EpgSource,
   PlaylistEntry,
+  SeriesItem,
+  VodItem,
 } from './types';
 import { getLocale, initLocale, resolveLocale, setLocale, t, tp } from './i18n';
 
@@ -96,37 +108,61 @@ class App {
   private historyDropdown!: SearchHistoryDropdown;
   private movies!: Movies;
   private series!: Series;
+  private companion: CompanionClient | null = null;
   private lastSearchQuery = '';
   private enterChannelsAfterUploadSync = false;
-  private remindersInitialized = false;
-  private bundledServiceStarting = false;
-  private serviceEventsSubscription: LunaRequestHandle | null = null;
+  private uploadRetryGeneration = 0;
   private deviceSetupSync = Promise.resolve();
-  private playlistRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-  private playlistRefreshIntervalMs: number | null | undefined;
-  private playlistRefreshPromise: Promise<void> | null = null;
+  private readonly bundledService = new BundledServiceLifecycle({
+    onBackground: () => { void this.flushUserData('background'); },
+    onStop: () => this.companion?.stop(),
+    onReady: () => this.syncAfterServiceStart(),
+    onSetupChanged: () => { void this.queueDeviceSetupSync(); },
+    onCompanionRequest: () => { void this.companion?.processRequests(); },
+    onUploadsChanged: () => { void this.syncUploads(true); },
+  });
+  private readonly playlistRefresher = new PlaylistRefresher({
+    loadGeneration: () => this.loadGeneration,
+    loading: () => this.loadingData,
+    sourceIds: () => this.loadedSourceIds(),
+    apply: superseded => this.applyPlaylistRefresh(superseded),
+  });
+  private loadSources = '';
   // The load confirmation toast owns the screen until loadData() settles.
   private loadingData = false;
   // A newer loadData() supersedes an older one still running.
   private loadGeneration = 0;
   private userActions = 0;
-  private epgRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-  private epgRefreshIntervalMs: number | null | undefined;
-  private epgChannelReloadTimer: ReturnType<typeof setTimeout> | null = null;
   private searchCatalogPreloadTimer: ReturnType<typeof setTimeout> | null = null;
+  private searchWarmTimer: ReturnType<typeof setTimeout> | null = null;
+  private searchWarmed = false;
   private hideArabic = StorageService.getHideArabic();
   private pictureShape: PictureShapeFix | null = null;
-  // Bumped to abandon a startup guide restore still waiting for the first paint.
-  private epgStartGeneration = 0;
-  private readonly searchPrewarm = new SearchIndexPrewarmer(() => this.searchPrewarmSources());
+  private readonly epgRefresher = new EpgRefresher(
+    () => this.epgSources(),
+    () => this.refreshEpgDependentViews(),
+  );
+  private readonly searchPrewarm = new SearchIndexPrewarmer(
+    () => this.searchPrewarmSources(),
+    () => this.searchPrewarmBlocked(),
+  );
 
   async init(): Promise<void> {
     const done = log.time('init');
     log.info('Initializing app');
+    // Fork: large caches live in the service's file store; reads wait for it.
+    openFileCache();
+    // Fork: the worker keeps Search's index between opens; letting it go when
+    // idle made every open reload about 50 MB of lists, some 40 seconds.
+    retainAppWorker();
     await StorageService.init();
     ParentalControlService.reload();
-    StorageService.setPlaylistsReplacedHandler((previous, next) =>
-      ParentalControlService.reviewChangedSources(previous, next));
+    // The phone shows the recent and favorite channels as soon as they change.
+    StorageService.setChannelListsChangedHandler(() => this.companion?.notify());
+    StorageService.setPlaylistsReplacedHandler((previous, next) => {
+      this.livePreview?.onSourcesChanged(previous, next);
+      ParentalControlService.reviewChangedSources(previous, next);
+    });
     ParentalControlService.setChallengeHandler(request =>
       this.parentalPinPrompt.showChallenge(request));
     StorageService.setWriteFailureHandler(() => showToast(t('app.saveFailed')));
@@ -153,9 +189,10 @@ class App {
           this.livePreview.selectChannel(idx, catchup, scope, mode),
         onChannelsChanged: () => {
           this.player.syncCurrentIndex();
-          this.scheduleEpgReload();
+          ProgramGenres.scopeChanged();
+          this.epgRefresher.reloadForChannels();
         },
-        onEpgMappingChanged: () => this.scheduleEpgReload(),
+        onEpgMappingChanged: () => this.epgRefresher.reloadForChannels(),
         onEpgOffsetChanged: () => {
           void this.search.refreshPrograms();
         },
@@ -180,12 +217,15 @@ class App {
     }, () => {
       this.livePreview?.refresh();
       this.menu.refresh();
+      this.companion?.notify();
     },
     () => this.livePreview?.canResumePlayback() ?? true,
     (channel, action, preview, ask = true) => {
       const request = liveParentalRequest(channel, preview ? 'preview' : 'play');
       if (!ask && !ParentalControlService.decision(request).allowed) return false;
       return ParentalControlService.authorize(request, () => {
+        // Back from live playback goes to Live, never to a catalog it replaced.
+        if (!preview) this.leaveCatalogs();
         if (!preview && !this.isCurrentView('player')) this.showView('player');
         action();
       });
@@ -215,22 +255,32 @@ class App {
     this.settings = new Settings(
       this.views.settings,
       (action) => this.onSettingsSaved(action),
-      () => this.player.syncCurrentIndex(),
+      () => {
+        this.player.syncCurrentIndex();
+        ProgramGenres.scopeChanged();
+      },
       () => this.openReminderManager('settings'),
       () => this.openParentalControls(),
       (name, proceed) => this.authorizeLiveEditing(name, proceed),
       (id, proceed, turnOff) => this.authorizeSourceRemoval(id, proceed, turnOff),
+      () => this.syncUploads(),
     );
     this.parentalControls = new ParentalControls(
       this.views['parental-controls'],
       () => this.leaveParentalControls(),
       done => this.parentalPinPrompt.showChange(done),
       done => this.parentalPinPrompt.showCreate(done),
+      id => this.selectXtreamAccount(id, false),
     );
 
     this.player.init($('#video-player') as HTMLVideoElement);
-    this.pictureShape = new PictureShapeFix(() => this.player.getVideoElement(), StorageService.getFixPictureShape());
+    this.pictureShape = new PictureShapeFix(
+      () => this.player.getVideoElement(),
+      StorageService.getFixPictureShape(),
+      () => this.player.getAspectRatio() === 'auto',
+    );
     this.pictureShape.start();
+    this.player.onAspectModeChange(() => this.pictureShape?.aspectChanged());
     this.livePreview = new LivePreview($('#live-preview')!, {
       channelView: this.views.channels,
       player: this.player,
@@ -249,8 +299,8 @@ class App {
     const countAction = (): void => { this.userActions++; };
     document.addEventListener('mousedown', countAction, true);
     document.addEventListener('nav:wheel', countAction, true);
-    ParentalControlService.subscribe(concealmentChanged =>
-      this.onParentalLocksChanged(concealmentChanged));
+    ParentalControlService.subscribe((concealmentChanged, uploadChanged) =>
+      this.onParentalLocksChanged(concealmentChanged, uploadChanged));
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         this.parentalPinPrompt.dismiss();
@@ -269,6 +319,8 @@ class App {
       () => this.player.getCurrentIndex(),
       (idx, catchup, scope) => this.playChannel(idx, catchup, scope),
       () => this.player.getCurrentCatchupStart(),
+      // The OSD's Green hint gives way to the sidebar's favorite.
+      () => this.player.refreshOsd(),
     );
     this.menu = new PlayerMenu(
       this.views.player,
@@ -284,6 +336,16 @@ class App {
       (rate) => this.player.setPlaybackRate(rate),
       () => this.player.subtitleSearchAvailable(),
       () => this.player.openSubtitleSearch(),
+      () => this.player.getAspectRatio(),
+      (mode) => this.player.setAspectRatio(mode),
+      () => this.player.getQualityMenu(),
+      (pick) => this.player.setQualityOverride(pick),
+      () => this.player.subtitleTranslationLabel(),
+      (target) => this.player.translateSubtitles(target),
+      () => this.player.refreshOsd(),
+      () => this.player.subtitleTranslationLanguages(),
+      () => serviceBase() !== null,
+      () => SetupClient.getInfo(),
     );
 
     this.movies = new Movies(this.views.movies, {
@@ -325,7 +387,7 @@ class App {
         this.tabBar.blur();
         this.searchDetailViews.add('movies');
         this.showView('movies');
-        this.movies.openItem(account, vod, () => this.showView('search'))
+        this.movies.openItem(account, vod, () => this.returnToSearch())
           .catch((err) => log.error(
             'Open movie failed',
             'event=xtream.view.open.failed',
@@ -337,7 +399,7 @@ class App {
         this.tabBar.blur();
         this.searchDetailViews.add('series');
         this.showView('series');
-        this.series.openItem(account, series, () => this.showView('search'))
+        this.series.openItem(account, series, () => this.returnToSearch())
           .catch((err) => log.error(
             'Open series failed',
             'event=xtream.view.open.failed',
@@ -359,7 +421,7 @@ class App {
     });
     this.tabBar = new TabBar({
       onSwitch: (section) => this.switchSection(section),
-      onEnter: (section, via) => this.enterSection(section, via),
+      onEnter: (section, via, chosen) => this.enterSection(section, via, chosen),
       onSearchQuery: (query) => this.handleSearchQuery(query),
       onSearchLeave: () => {
         if (this.lastSearchQuery.trim()) {
@@ -369,7 +431,7 @@ class App {
         return this.openHistoryDropdown() && this.historyDropdown.focusFirst();
       },
       onSearchClose: () => this.handleSearchClose(),
-      onSelectAccount: (id) => this.selectXtreamAccount(id),
+      onSelectAccount: (id) => { void this.selectXtreamAccount(id); },
       onAccountMenuOpen: () => this.historyDropdown.close('account-menu'),
       onAccountMenuClose: (reason, hit) => {
         // A click into the content dismissed the menu; that click's select
@@ -397,11 +459,13 @@ class App {
       FocusRing.reveal('key', action);
       FocusRing.sync();
       Focus.input();
+      this.companion?.notify();
     });
+    this.companion = this.createCompanion();
     this.initFocusScopes();
     FocusRing.install(() => {
       const owner = Focus.owner();
-      return { root: owner?.root() ?? null, modal: !!owner?.modal, id: owner?.id };
+      return { root: owner?.root() ?? null, modal: !!owner?.modal, id: () => owner?.surface };
     });
     KeyHandler.setChannelCount(() => PlaylistService.channels.length);
 
@@ -409,7 +473,7 @@ class App {
 
     done();
     this.enterChannelsAfterUploadSync = StorageService.getPlaylists().length === 0;
-    this.bindBundledServiceLifecycle();
+    this.bundledService.bindVisibility();
     this.bindReminderLifecycle();
     // Register a retail-safe callback immediately. If Developer Mode is
     // detected below, the same named activities are replaced with alerts.
@@ -421,42 +485,10 @@ class App {
     this.handleLaunchParams(this.coldLaunchParams());
     // Spawning the service process can synchronously stall Luna on a cold TV.
     // Keep LAN setup off the critical path so cached channels render first.
-    const bundledServiceReady = this.startBundledService();
+    const bundledServiceReady = this.bundledService.start();
     void bundledServiceReady
-      .then((started) => started ? this.finishBundledServiceInit() : undefined)
+      .then((started) => started ? this.bundledService.init() : undefined)
       .catch(err => log.error('Bundled service initialization failed:', err));
-  }
-
-  /**
-   * Tie the bundled service's lifetime to the app's foreground state. The
-   * service holds an open LAN HTTP port and a Luna keepAlive activity, so we
-   * stop it when the app is backgrounded (visibility → hidden) so neither
-   * the port nor the service process lingers across the rest of webOS. On
-   * visibility → visible we restart it and resubscribe.
-   *
-   * visibilitychange is reliable on this firmware (verified empirically; the
-   * Player module's suspend/resume listens to the same event).
-   */
-  private bindBundledServiceLifecycle(): void {
-    let lastVisibility = document.visibilityState;
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === lastVisibility) return;
-      lastVisibility = document.visibilityState;
-      if (document.visibilityState === 'hidden') {
-        void this.flushUserData('background');
-        log.info('App backgrounded — stopping bundled service');
-        this.stopBundledService();
-      } else if (document.visibilityState === 'visible') {
-        if (this.bundledServiceStarting) {
-          log.info('App foregrounded while bundled service start is pending');
-          return;
-        }
-        log.info('App foregrounded — restarting bundled service');
-        void this.startBundledService()
-          .then((started) => started ? this.finishBundledServiceInit() : undefined)
-          .catch(err => log.error('Bundled service restart failed:', err));
-      }
-    });
   }
 
   private async flushUserData(reason: 'background' | 'exit'): Promise<boolean> {
@@ -487,243 +519,56 @@ class App {
       showToast(t('app.saveFailed'));
       return;
     }
-    this.stopBundledService();
+    this.bundledService.stop();
     window.close();
   }
 
-  private cancelServiceEventsSubscription(): void {
-    if (!this.serviceEventsSubscription) return;
-    try {
-      this.serviceEventsSubscription.cancel();
-    } catch (e) {
-      log.warn('serviceEvents cancellation threw:', e);
-    }
-    this.serviceEventsSubscription = null;
-  }
-
-  /**
-   * Fire-and-forget Luna call to gracefully shut down the bundled service.
-   * The service closes its HTTP listener, releases its keepAlive activity,
-   * and lets the Node process exit so neither the port nor the process
-   * persists in the background.
-   */
-  private stopBundledService(): void {
-    this.cancelServiceEventsSubscription();
-    if (!isLunaAvailable()) {
-      setServicePort(null);
-      return;
-    }
-    try {
-      lunaRequest(`luna://${CONFIG.SERVICE_ID}`, {
-        method: 'stop',
-        parameters: {},
-        onSuccess: (resp: unknown) => log.info('Bundled service stop onSuccess:', JSON.stringify(resp)),
-        onFailure: (err: unknown) => log.warn('Bundled service stop onFailure:', JSON.stringify(err)),
-      });
-    } catch (e) {
-      log.warn('stopBundledService threw:', e);
-    }
-    // Forget the runtime port — next start will set it again via setServicePort.
-    setServicePort(null);
-  }
-
-  /**
-   * Ask the webOS Luna service bus to start the bundled webOS JS service
-   * (see bundled-service/). On non-webOS environments (desktop preview, e2e)
-   * this is a no-op — the bundled service is only available on device.
-   *
-   * We log onSuccess/onFailure explicitly so device logs (ares-inspect or
-   * ares-monitor-log) show what happened, instead of guessing from silence.
-   */
-  private async startBundledService(): Promise<boolean> {
-    if (this.bundledServiceStarting) return false;
-    this.bundledServiceStarting = true;
-    if (!isLunaAvailable()) {
-      this.bundledServiceStarting = false;
-      log.debug('webOS Luna service bus not available — skipping bundled service start');
-      return false;
-    }
-    log.info('Calling luna://' + CONFIG.SERVICE_ID + '/start ...');
-    return new Promise<boolean>((resolve) => {
-      let settled = false;
-      const finish = (started: boolean, why: string): void => {
-        if (settled) return;
-        settled = true;
-        this.bundledServiceStarting = false;
-        log.info('startBundledService settled:', why);
-        resolve(started);
-      };
-      const timer = setTimeout(() => finish(false, 'timeout after 3s'), 3000);
-      // NOTE: no trailing '/' on the URI — the Luna client appends '/' + method,
-      // so a trailing slash here produces 'luna://.../service//start' (double
-      // slash) which Luna treats as a missing method and returns onFailure.
-      try {
-        lunaRequest(`luna://${CONFIG.SERVICE_ID}`, {
-          method: 'start',
-          parameters: {},
-          onSuccess: (resp: unknown) => {
-            clearTimeout(timer);
-            const lateSuccess = settled;
-            if (document.visibilityState === 'hidden') {
-              log.info('Bundled service started after app was hidden — stopping it');
-              this.stopBundledService();
-              finish(false, 'stopped after app hidden');
-              return;
-            }
-            if (resp && typeof resp === 'object' && 'port' in resp) {
-              const p = (resp as { port?: unknown }).port;
-              if (typeof p === 'number') setServicePort(p);
-            }
-            log.info('Bundled service start onSuccess:', JSON.stringify(resp));
-            finish(true, 'onSuccess');
-            if (lateSuccess) {
-              void this.finishBundledServiceInit()
-                .catch(err => log.error('Late bundled service initialization failed:', err));
-            }
-          },
-          onFailure: (err: unknown) => {
-            clearTimeout(timer);
-            log.error('Bundled service start onFailure:', JSON.stringify(err));
-            finish(false, 'onFailure');
-          },
-        });
-      } catch (e) {
-        clearTimeout(timer);
-        log.error('Bundled service start threw:', e);
-        finish(false, 'threw');
-      }
-    });
-  }
-
-  private async finishBundledServiceInit(): Promise<void> {
-    if (document.visibilityState === 'hidden') return;
-    this.subscribeToServiceEvents();
-    if (!this.remindersInitialized) {
-      const initialized = await this.queryDevMode();
-      ReminderService.reschedulePending();
-      this.remindersInitialized = initialized;
-    }
+  // Applies phone setup queued before events were subscribed, refreshes the
+  // setup info and uploads the service serves.
+  private async syncAfterServiceStart(): Promise<void> {
     await this.queueDeviceSetupSync();
     void SetupClient.publishState();
     await this.settings.refreshSetupInfo();
-    await this.settings.refreshUploads();
-    await this.loadChannelsAfterFirstUpload();
+    await this.syncUploads();
   }
 
   private queueDeviceSetupSync(): Promise<void> {
     this.deviceSetupSync = this.deviceSetupSync
       .then(async () => {
-        if (await SetupClient.applyPendingActions()) {
-          await this.onSettingsSaved('reload');
-        }
+        // Subtitle and AI settings need no reload; an open Settings form
+        // shows them at once, so its Save can't write the old values back.
+        // Settings may sit under Reminders, which returns to it without a
+        // re-render; updating its form while hidden keeps a later Save right.
+        const reload = await SetupClient.applyPendingActions(changed => this.settings.applyExternalChanges(changed));
+        if (reload) await this.onSettingsSaved('reload');
       })
       .catch(err => log.error('Device setup sync failed:', err));
     return this.deviceSetupSync;
   }
 
-  private async loadChannelsAfterFirstUpload(): Promise<void> {
-    if (this.enterChannelsAfterUploadSync &&
-        StorageService.getPlaylists().length > 0) {
-      this.enterChannelsAfterUploadSync = false;
-      await this.loadData();
-    }
+  private hasFailedUpload(): boolean {
+    return PlaylistService.hasFailedSource(
+      StorageService.getLoadedPlaylists().filter(p => p.source === 'upload').map(p => p.id),
+    );
   }
 
-  /**
-   * Ask the bundled service whether Developer Mode is on. In dev mode reminders
-   * fire an interactive system alert instead of the passive toast + in-app
-   * prompt. Guarded: with no Luna bus (desktop/e2e) dev-mode stays false and we
-   * keep the retail in-app path.
-   */
-  private async queryDevMode(): Promise<boolean> {
-    ReminderService.setDevMode(false);
-    if (!isLunaAvailable()) {
-      log.debug('Luna unavailable — dev-mode alert disabled, using in-app prompt');
-      return false;
-    }
-    return new Promise<boolean>((resolve) => {
-      let settled = false;
-      const finish = (initialized: boolean): void => {
-        if (!settled) {
-          settled = true;
-          resolve(initialized);
-        }
-      };
-      const timer = setTimeout(() => finish(false), 3000);
-      try {
-        lunaRequest(`luna://${CONFIG.SERVICE_ID}`, {
-          method: 'getDevMode',
-          parameters: {},
-          onSuccess: (resp: unknown) => {
-            clearTimeout(timer);
-            const lateSuccess = settled;
-            if (document.visibilityState === 'hidden') {
-              finish(false);
-              return;
-            }
-            const dev = !!(resp && typeof resp === 'object' && (resp as { devmode?: unknown }).devmode);
-            ReminderService.setDevMode(dev);
-            log.info('getDevMode:', dev);
-            finish(true);
-            if (lateSuccess) {
-              this.remindersInitialized = true;
-              ReminderService.reschedulePending();
-            }
-          },
-          onFailure: (err: unknown) => {
-            clearTimeout(timer);
-            log.warn('getDevMode onFailure:', JSON.stringify(err));
-            finish(false);
-          },
-        });
-      } catch (e) {
-        clearTimeout(timer);
-        log.warn('getDevMode threw:', e);
-        finish(false);
-      }
-    });
-  }
-
-  /**
-   * Subscribe to the bundled service's `serviceEvents` push channel. Upload
-   * changes refresh the managed upload list; phone setup changes consume the
-   * queued Playlist, Xtream, or EPG action and reload channel data. No polling.
-   *
-   * Subscription is best-effort: if Luna isn't available (desktop/e2e) or
-   * the subscribe call fails, we silently fall back to the explicit
-   * refresh calls that bundled-service initialization runs on open.
-   */
-  private subscribeToServiceEvents(): void {
-    if (!isLunaAvailable()) {
-      log.debug('Luna unavailable — service event subscription skipped');
-      return;
-    }
-    this.cancelServiceEventsSubscription();
-    log.info('Subscribing to luna://' + CONFIG.SERVICE_ID + '/serviceEvents ...');
+  private async syncUploads(fromPush = false): Promise<void> {
     try {
-      this.serviceEventsSubscription = lunaRequest(`luna://${CONFIG.SERVICE_ID}`, {
-        method: 'serviceEvents',
-        subscribe: true,
-        parameters: {},
-        onSuccess: (resp: unknown) => {
-          log.info('serviceEvents push:', JSON.stringify(resp));
-          if (resp && typeof resp === 'object' &&
-              (resp as { subscribed?: unknown }).subscribed === true) return;
-          if (resp && typeof resp === 'object' &&
-              (resp as { event?: unknown }).event === 'setup-changed') {
-            void this.queueDeviceSetupSync();
-            return;
-          }
-          void this.settings.refreshUploads()
-            .then(() => this.loadChannelsAfterFirstUpload())
-            .catch(err => log.error('Upload event refresh failed:', err));
-        },
-        onFailure: (err: unknown) => {
-          log.warn('serviceEvents subscription failed:', JSON.stringify(err));
-        },
-      });
-    } catch (e) {
-      log.warn('serviceEvents subscribe threw:', e);
+      await this.settings.refreshUploads();
+      if (this.loadedSourceIds() === this.loadSources) {
+        if (this.loadingData) {
+          // Coalesce duplicate pushes until this load knows which sources failed.
+          if (fromPush) this.uploadRetryGeneration = this.loadGeneration;
+          return;
+        }
+        if (!this.hasFailedUpload()) return;
+      }
+      const first = this.enterChannelsAfterUploadSync && !this.loadSources;
+      this.enterChannelsAfterUploadSync = false;
+      this.companion?.listsChanged();
+      await this.loadData(false, first, first ? 'live' : 'upload');
+    } catch (err) {
+      log.error('Upload sync failed:', err);
     }
   }
 
@@ -750,176 +595,66 @@ class App {
     return sources.map(source => ({ ...source, offsetMinutes: offsets[source.url] ?? 0 }));
   }
 
-  /**
-   * The guide covers the eligible channels, so a visibility edit and a
-   * mapping edit both have to re-derive it. Narrowing the selection is served
-   * from the cache; only a selection that grew refetches.
-   */
-  private scheduleEpgReload(): void {
-    if (this.epgChannelReloadTimer !== null) clearTimeout(this.epgChannelReloadTimer);
-    this.epgChannelReloadTimer = setTimeout(() => {
-      this.epgChannelReloadTimer = null;
-      const sources = this.epgSources();
-      if (!sources.length) return;
-      void EpgService.load(
-        sources,
+  // Commits a background refresh's channels, then reloads the guide for them.
+  private async applyPlaylistRefresh(superseded: () => boolean): Promise<boolean> {
+    this.player.syncCurrentIndex();
+    if (superseded()) return false;
+    await ChannelHealthService.initialize();
+    if (superseded()) return false;
+
+    const epgSources = this.epgSources();
+    if (epgSources.length) {
+      await EpgService.load(
+        epgSources,
         PlaylistService.getEpgEligibleChannels(),
         () => this.refreshEpgDependentViews(),
-      )
-        .then(() => {
-          this.refreshEpgDependentViews();
-        })
-        .catch(err => log.error('EPG reload after a channel change failed:', err));
-    }, CONFIG.EPG.CHANNEL_CHANGE_RELOAD_DELAY);
-  }
-
-  private stopEpgRefresh(): void {
-    this.epgStartGeneration++;
-    if (this.epgChannelReloadTimer !== null) {
-      clearTimeout(this.epgChannelReloadTimer);
-      this.epgChannelReloadTimer = null;
-    }
-    this.epgRefreshIntervalMs = undefined;
-    if (this.epgRefreshTimer !== null) {
-      clearTimeout(this.epgRefreshTimer);
-      this.epgRefreshTimer = null;
-    }
-  }
-
-  private scheduleEpgRefresh(force = false, delayOverride?: number): void {
-    const intervalMs = StorageService.getEpgRefreshIntervalMs();
-    const shouldRun = intervalMs !== null && this.epgSources().length > 0;
-    if (!force
-      && this.epgRefreshIntervalMs === intervalMs
-      && ((shouldRun && this.epgRefreshTimer !== null)
-        || (!shouldRun && this.epgRefreshTimer === null))) {
-      return;
-    }
-    if (this.epgRefreshTimer !== null) {
-      clearTimeout(this.epgRefreshTimer);
-      this.epgRefreshTimer = null;
-    }
-    this.epgRefreshIntervalMs = intervalMs;
-    if (!shouldRun || intervalMs === null) return;
-    const delayMs = delayOverride ?? EpgService.getNextRefreshDelayMs(intervalMs);
-    this.epgRefreshTimer = setTimeout(() => {
-      this.epgRefreshTimer = null;
-      EpgService.refresh(() => this.refreshEpgDependentViews())
-        .then((complete) => {
-          this.refreshEpgDependentViews();
-          this.scheduleEpgRefresh(
-            true,
-            complete ? undefined : StorageService.getEpgRefreshIntervalMs() ?? undefined,
-          );
-        }, (err) => {
-          log.error('EPG refresh failed:', err);
-          this.scheduleEpgRefresh(true, StorageService.getEpgRefreshIntervalMs() ?? undefined);
-        });
-    }, delayMs);
-  }
-
-  private stopPlaylistRefresh(): void {
-    if (this.playlistRefreshTimer !== null) {
-      clearTimeout(this.playlistRefreshTimer);
-      this.playlistRefreshTimer = null;
-    }
-    this.playlistRefreshIntervalMs = undefined;
-  }
-
-  private schedulePlaylistRefresh(force = false, delayOverride?: number): void {
-    const intervalMs = StorageService.getPlaylistRefreshIntervalMs();
-    const shouldRun = intervalMs !== null
-      && StorageService.getPlaylists().some(isSourceEnabled);
-    if (!force
-      && this.playlistRefreshIntervalMs === intervalMs
-      && ((shouldRun && this.playlistRefreshTimer !== null)
-        || (!shouldRun && this.playlistRefreshTimer === null))) {
-      return;
-    }
-    if (this.playlistRefreshTimer !== null) {
-      clearTimeout(this.playlistRefreshTimer);
-      this.playlistRefreshTimer = null;
-    }
-    this.playlistRefreshIntervalMs = intervalMs;
-    if (!shouldRun || intervalMs === null) return;
-    const delayMs = delayOverride ?? PlaylistService.getNextRefreshDelayMs(intervalMs);
-    this.playlistRefreshTimer = setTimeout(() => {
-      this.playlistRefreshTimer = null;
-      // A running loadData() replaces the channels and reschedules when done.
-      if (this.loadingData) return;
-      void this.queuePlaylistRefresh();
-    }, delayMs);
-  }
-
-  private queuePlaylistRefresh(): Promise<void> {
-    if (this.playlistRefreshPromise) return this.playlistRefreshPromise;
-    const onSettled = () => {
-      this.playlistRefreshPromise = null;
-      this.schedulePlaylistRefresh(
-        true,
-        StorageService.getPlaylistRefreshIntervalMs() ?? undefined,
       );
-    };
-    this.playlistRefreshPromise = this.refreshPlaylistInBackground()
-      .then(() => {
-        onSettled();
-      }, (err) => {
-        onSettled();
-        throw err;
-      });
-    return this.playlistRefreshPromise;
-  }
-
-  private async refreshPlaylistInBackground(): Promise<void> {
-    try {
-      if (!StorageService.getPlaylists().some(isSourceEnabled)) return;
-      await PlaylistService.refresh(undefined, { preserveOnFailure: true });
-      this.player.syncCurrentIndex();
-      await ChannelHealthService.initialize();
-
-      const epgSources = this.epgSources();
-      if (epgSources.length) {
-        await EpgService.load(
-          epgSources,
-          PlaylistService.getEpgEligibleChannels(),
-          () => this.refreshEpgDependentViews(),
-        );
-        await EpgService.refresh(() => this.refreshEpgDependentViews());
-        this.refreshEpgDependentViews();
-      } else {
-        EpgService.reset();
-        this.refreshEpgDependentViews();
-      }
-      this.scheduleEpgRefresh(true);
-
-      const playlists = StorageService.getPlaylists();
-      const xtreamAccounts = playlists
-        .filter((playlist) =>
-          playlist.source === 'xtream' && playlist.xtream && isSourceEnabled(playlist));
-      this.tabBar.setSections(xtreamAccounts.length > 0);
-      this.tabBar.setAccounts(xtreamAccounts, this.activeXtreamAccount()?.id ?? '');
-      this.channelList.render();
-      this.sidebar.refresh();
-      this.livePreview?.refresh();
-      this.showLiveCategoryNotices();
-    } catch (err) {
-      log.error('Automatic playlist refresh failed:', err);
+      if (superseded()) return false;
+      await EpgService.refresh(() => this.refreshEpgDependentViews());
+      if (superseded()) return false;
+      this.refreshEpgDependentViews();
+    } else {
+      EpgService.reset();
+      this.refreshEpgDependentViews();
     }
+    this.epgRefresher.schedule(true);
+
+    const playlists = StorageService.getPlaylists();
+    const xtreamAccounts = playlists
+      .filter((playlist) =>
+        playlist.source === 'xtream' && playlist.xtream && isSourceEnabled(playlist));
+    this.tabBar.setSections(xtreamAccounts.length > 0);
+    this.tabBar.setAccounts(xtreamAccounts, this.activeXtreamAccount()?.id ?? '');
+    this.channelList.render();
+    this.sidebar.refresh();
+    this.livePreview?.refresh();
+    this.showLiveCategoryNotices();
+    return true;
   }
 
-  private async loadData(forceEpgRefresh = false, autoPlay = true): Promise<void> {
+  private async loadData(
+    forceEpgRefresh = false, autoPlay = true, mode: 'live' | 'account' | 'upload' = 'live',
+  ): Promise<void> {
     const done = log.time('loadData');
     const generation = ++this.loadGeneration;
     const superseded = (): boolean => generation !== this.loadGeneration;
     // A load this one replaced leaves its progress behind.
     this.tabBar.endLoadProgress();
     this.loadingData = true;
-    this.stopEpgRefresh();
-    this.stopPlaylistRefresh();
-    if (this.playlistRefreshPromise) {
+    this.epgRefresher.stop();
+    this.playlistRefresher.stop();
+    // Only its playlist part: the guide tail gives way to this load. A load
+    // of other sources stops all of it, and an aborted refresh never commits.
+    const sources = this.loadedSourceIds();
+    const refreshList = this.playlistRefresher.yieldTo(sources);
+    // The guide work for the sources this load replaces, the background
+    // refresh's included, stops too.
+    if (sources !== this.loadSources) EpgService.cancelPending();
+    this.loadSources = sources;
+    if (refreshList) {
       // The background refresh may take a while; show the load has begun.
       this.tabBar.setLoadProgress(0);
-      await this.playlistRefreshPromise;
+      await refreshList;
     }
     if (superseded()) {
       done();
@@ -927,14 +662,14 @@ class App {
     }
 
     this.applyDisplayTz();
-    this.epgGrid.resetDay(); // re-pick today; a tz change invalidates the remembered day index
+    if (mode !== 'upload') this.epgGrid.resetDay();
 
     const actionsAtStart = this.userActions;
     this.search.beginChannelLoad();
     try {
       const playlists = StorageService.getPlaylists();
       log.info('Configured playlists:', playlists.length);
-      if (!playlists.length) {
+      if (!playlists.length && mode !== 'upload') {
         log.info('No playlists configured — opening settings');
         // Clear in-memory state so the channel list does not show stale
         // channels if the user navigates back from settings (e.g. with BACK).
@@ -945,8 +680,8 @@ class App {
         this.tabBar.setSections(false);
         this.tabBar.setAccounts([], '');
         this.channelList.render();
-        this.showView('settings');
         this.settings.render();
+        this.showView('settings');
         showToast(t('app.welcome'));
         return;
       }
@@ -961,17 +696,26 @@ class App {
       // as channels arrive, with the progress along the tab bar.
       let loadFraction = 0;
       let lastProgressAt = 0;
+      // A removed or disabled selection gives way to the account that loads.
+      const account = this.activeXtreamAccount();
+      const storedAccountId = StorageService.getSelectedXtreamAccountId();
+      if (account && account.id !== storedAccountId) {
+        if (storedAccountId !== null) {
+          log.info('Selected Xtream account unavailable', 'event=xtream.account.fallback');
+        }
+        StorageService.setSelectedXtreamAccountId(account.id);
+      }
       dockTabs();
       this.channelList.setLoading(true);
       this.epgGrid.setLoading(true);
-      this.showView('channels');
+      if (mode === 'live') this.showView('channels');
       this.channelList.render();
       this.tabBar.setLoadProgress(loadFraction);
       let arrivalTimer: number | null = null;
       const renderArrivals = (): void => {
         arrivalTimer = null;
         if (this.isCurrentView('channels')) this.channelList.render();
-        else if (this.isCurrentView('epg')) this.epgGrid.render();
+        else if (this.isCurrentView('epg')) this.epgGrid.render(mode === 'upload');
       };
       // The first channels replace the loading message without waiting,
       // and take focus unless the user has already moved it.
@@ -980,7 +724,7 @@ class App {
         if (shownChannels) return false;
         shownChannels = true;
         renderArrivals();
-        if (this.isCurrentView('channels') && this.userActions === actionsAtStart
+        if (mode !== 'upload' && this.isCurrentView('channels') && this.userActions === actionsAtStart
           && !this.tabBar.focused) {
           this.channelList.highlightEntryPoint();
         }
@@ -1029,6 +773,8 @@ class App {
           arrivalTimer = window.setTimeout(renderArrivals, CONFIG.PLAYLIST_ARRIVAL_RENDER_MS);
         }
       };
+      // Keep the browsable list intact until the replacement is ready.
+      const previousChannels = mode === 'upload' ? PlaylistService.channels : null;
       try {
         await PlaylistService.load(progress => {
           if (superseded()) return;
@@ -1037,13 +783,14 @@ class App {
           lastProgressAt = now;
           loadFraction = playlistLoadFraction(progress, CONFIG.PLAYLIST_PROGRESS_SCALE_BYTES);
           this.tabBar.setLoadProgress(loadFraction);
-        }, { onChannels });
+        }, previousChannels ? { retainFailedSources: true } : { onChannels });
       } finally {
         if (arrivalTimer !== null) clearTimeout(arrivalTimer);
       }
       if (superseded()) return;
       this.tabBar.setLoadProgress(1);
-      this.player.syncCurrentIndex();
+      if (previousChannels) this.restoreUploadSelection(previousChannels);
+      this.player.syncCurrentIndex(mode === 'upload' ? 'upload' : 'refresh');
       await ChannelHealthService.initialize();
       if (superseded()) return;
       log.info('Channels loaded:', PlaylistService.channels.length,
@@ -1059,7 +806,7 @@ class App {
       this.channelList.setLoading(false);
       this.epgGrid.setLoading(false);
       if (!showFirstChannels()) renderArrivals();
-      this.sidebar.refresh();
+      this.sidebar.refresh(mode === 'upload');
 
       showToast(tp('app.channelsLoaded', PlaylistService.channels.length));
       // Let the load confirmation finish before a new-category notice replaces it.
@@ -1070,7 +817,7 @@ class App {
       // Reminders opened during the load list their channels once they arrive.
       if (this.isCurrentView('reminders')) this.reminderManager.refresh();
       else if (this.isCurrentView('settings')) this.settings.refreshReminderCount();
-      else if (this.isCurrentView('parental-controls')) this.parentalControls.refreshChannels();
+      else if (this.isCurrentView('parental-controls')) this.parentalControls.refreshChannels(mode === 'upload');
 
       // Someone who started browsing during the load keeps their place.
       if (autoPlay && !autoPlayDecided && StorageService.getAutoPlay()
@@ -1080,24 +827,25 @@ class App {
       }
 
       if (epgSources.length) {
-        this.startEpgAfterPaint(
+        this.epgRefresher.startAfterPaint(
           epgSources,
           PlaylistService.getEpgEligibleChannels(),
           forceEpgRefresh,
         );
       }
-      this.schedulePlaylistRefresh(true);
+      this.playlistRefresher.schedule(true);
       this.searchPrewarm.schedule('startup');
       this.scheduleSearchCatalogPreload();
+      this.scheduleSearchWarm(0);
       // The progress ends only once Live has all it shows.
       this.tabBar.endLoadProgress();
     } catch (err) {
       if (superseded()) return;
       log.error('loadData failed:', err);
       // Someone already browsing what arrived keeps their place.
-      if (this.userActions === actionsAtStart && this.isCurrentView('channels')) {
-        this.showView('settings');
+      if (mode !== 'upload' && this.userActions === actionsAtStart && this.isCurrentView('channels')) {
         this.settings.render();
+        this.showView('settings');
       }
       showToast(t('app.loadFailed'));
     } finally {
@@ -1112,52 +860,11 @@ class App {
       }
       done();
     }
-  }
-
-  // Reading the cached guide blocks the main thread for seconds on a large
-  // playlist, so the channel list paints first and the guide follows it.
-  private startEpgAfterPaint(
-    sources: EpgSource[],
-    channels: Channel[],
-    forceRefresh: boolean,
-  ): void {
-    const generation = this.epgStartGeneration;
-    // A render error must not skip the refreshes, or the guide stays stale.
-    const start = (): void => {
-      if (generation !== this.epgStartGeneration) return;
-      try {
-        this.refreshEpgDependentViews();
-      } catch (err) {
-        log.error('Rendering the restored guide failed:', err);
-      }
-      this.startEpgRefresh(forceRefresh);
-    };
-    void EpgService.restoreCached(sources, channels, afterNextPaint()).then(start);
-  }
-
-  private startEpgRefresh(force: boolean): void {
-    if (force) {
-      EpgService.refresh(() => this.refreshEpgDependentViews(), true)
-        .then(() => {
-          this.refreshEpgDependentViews();
-          this.scheduleEpgRefresh(
-            true,
-            StorageService.getEpgRefreshIntervalMs() ?? undefined,
-          );
-        }, (err) => {
-          log.error('EPG load failed:', err);
-          this.scheduleEpgRefresh(
-            true,
-            StorageService.getEpgRefreshIntervalMs() ?? undefined,
-          );
-        });
-    } else if (StorageService.getEpgRefreshIntervalMs() === null) {
-      EpgService.refresh(() => this.refreshEpgDependentViews())
-        .then(() => {
-          this.refreshEpgDependentViews();
-        }, err => log.error('Initial EPG load failed:', err));
-    } else {
-      this.scheduleEpgRefresh(true);
+    if (!superseded() && this.uploadRetryGeneration === generation
+        && sources === this.loadedSourceIds() && this.hasFailedUpload()) {
+      this.uploadRetryGeneration = 0;
+      this.companion?.listsChanged();
+      await this.loadData(false, false, 'upload');
     }
   }
 
@@ -1184,6 +891,15 @@ class App {
     this.showView('settings');
   }
 
+  private leaveCatalogs(): void {
+    // A title still waiting for its PIN would play with no catalog to go back to.
+    const pending = ParentalControlService.pendingRequest()?.target.kind;
+    if (pending === 'vod-item' || pending === 'series-item') this.parentalPinPrompt.dismiss();
+    this.movies.deactivate();
+    this.series.deactivate();
+    this.searchDetailViews.clear();
+  }
+
   private showView(name: ViewName, preserveChannelFocus = false, resumeChannelFocus = false): void {
     // Every way out of the manager (Back, color keys, tab bar, a reminder)
     // ends management so concealment returns; the manager never stays stacked.
@@ -1194,6 +910,11 @@ class App {
       this.viewStack = ['settings'];
     }
     this.historyDropdown?.close('view-change');
+    // Only the player (a title's playback) and Search (its results' details)
+    // come back to a catalog as they left it; any other view lets go of it.
+    if (name !== 'movies' && name !== 'series' && name !== 'search' && name !== 'player') {
+      this.leaveCatalogs();
+    }
     this.livePreview?.beforeViewChange(name);
     if (name !== 'channels' && this.channelList.isEditing) this.channelList.exitEditMode();
     // Re-assert the persisted theme on every view transition. This reverts any
@@ -1206,6 +927,9 @@ class App {
     this.player.closeSubtitleSearch(); // never let the subtitle overlay linger across a view change
     this.player.closeSubtitleOffset(); // never let the subtitle-sync overlay linger across a view change
     this.epgGrid.dismissPrompt(); // never let the catch-up prompt linger across a view change
+    if (name !== 'epg') this.epgGrid.releaseTranslation();
+    if (name !== 'channels') this.channelList.releaseTranslation();
+    if (name !== 'search') this.search.releaseTranslation();
     this.search.dismissPrompt();
     this.settings.dismissPrompt();
     this.reminderManager.dismissPrompt();
@@ -1213,6 +937,8 @@ class App {
       if (key === name) show(el);
       else hide(el);
     }
+    syncTabBarOverArt();
+    if (name === 'search') this.search.syncTranslation();
 
     if (name === 'player') {
       if (this.viewStack[this.viewStack.length - 1] !== name) this.viewStack.push(name);
@@ -1224,6 +950,7 @@ class App {
     // player / EPG, which render edge-to-edge.
     const section = sectionForView(name);
     this.tabBar.setShown(section !== null);
+    this.syncSearchSession(name);
 
     // Focus the channel entry point on entry — but not while the tab bar holds
     // focus (a live Left/Right preview updates the view beneath it without
@@ -1238,6 +965,35 @@ class App {
     if (section && !this.tabBar.searchOpen) this.tabBar.setActive(section);
     this.livePreview?.refresh();
     if (name === 'channels') this.showLiveCategoryNotices();
+    this.companion?.notify();
+    // Playback or Search may have stopped holding off a Search prewarm.
+    this.searchPrewarm.unblocked();
+  }
+
+  // A color key goes to another section: the box Search was open in closes
+  // with it, as choosing that section's tab does, so Search lets go too.
+  private leaveSearchBoxFor(section: Section): void {
+    if (this.tabBar.searchOpen) this.tabBar.setActive(section);
+  }
+
+  // Back from a result's detail: to Search, or to Live once its box closed
+  // on an emptied query, leaving nothing in Search to return to.
+  private returnToSearch(): void {
+    if (this.search.hasQuery || this.tabBar.searchOpen) this.showView('search');
+    else this.goLive();
+  }
+
+  // Search holds the app worker only while it shows, its box stays open, or a
+  // result's detail it returns to shows; playback, the guide, or Settings
+  // release it, and a return to Search opens it again.
+  private syncSearchSession(name: ViewName): void {
+    if (name === 'search') {
+      // A blank Search, as a detail it opened can return to, needs no index.
+      if (!this.search.active && this.search.hasQuery) void this.search.resume(this.activeXtreamAccount());
+      return;
+    }
+    const resultDetail = (name === 'movies' || name === 'series') && this.searchDetailViews.has(name);
+    if (this.search.active && !this.tabBar.searchOpen && !resultDetail) this.search.deactivate();
   }
 
   // Map a tab-bar section to its view and show it (Live = the channels view).
@@ -1245,7 +1001,11 @@ class App {
     if (section !== 'live' && this.channelList.isEditing) this.channelList.exitEditMode();
     if (section !== 'movies' && section !== 'search') this.movies.deactivate();
     if (section !== 'series' && section !== 'search') this.series.deactivate();
-    if (section !== 'search') this.search.deactivate();
+    if (section !== 'search') {
+      this.search.deactivate();
+      // Nothing shown now returns to Search.
+      this.searchDetailViews.clear();
+    }
     if (section === 'live') {
       if (!this.livePreview.returnFromFullscreen(false)) {
         this.player.stop();
@@ -1291,6 +1051,8 @@ class App {
       this.showView('settings');
       return;
     }
+    // Only highlighted, its box still closed: nothing to search yet.
+    if (!this.tabBar.searchOpen) return;
     // Search: keep the current view, under the recent-searches dropdown; the
     // results view covers it once a query is typed (handleSearchQuery).
     // Remember where to return to.
@@ -1351,6 +1113,9 @@ class App {
     const details = this.searchDetailViews.size;
     this.searchDetailViews.clear();
     this.showView(rv);
+    // Search can set reminders and the guide can learn its time zone while
+    // hidden; the guide repaints only what changed.
+    if (rv === 'epg') this.epgGrid.render();
     if (reopen) this[reopen].leaveDeepLink();
     const account = this.activeXtreamAccount();
     log.debug(
@@ -1411,10 +1176,12 @@ class App {
     this.channelList.render();
     // A Guide opened before its programs arrived shows none until redrawn.
     if (this.isCurrentView('epg')) this.epgGrid.render();
+    else this.epgGrid.releaseStaleChannels();
     this.livePreview.refresh();
     this.player.refreshOsd();
     void this.search.refreshPrograms();
     this.searchPrewarm.schedule('epg');
+    ProgramGenres.schedule();
   }
 
   private openReminderManager(origin: 'settings' | 'epg'): void {
@@ -1463,8 +1230,16 @@ class App {
 
   // Down/Select/Back from the bar, or a click on a tab: switch to the section
   // and drop focus into content.
-  private enterSection(section: Section, via: 'key' | 'pointer'): void {
+  private enterSection(section: Section, via: 'key' | 'pointer', chosen = false): void {
+    const boxOpen = this.tabBar.searchOpen;
     this.tabBar.setActive(section);
+    // A section command, as from the phone, dropped the box Search was under:
+    // its recent searches go with it, and Search lets go of the worker.
+    if (boxOpen && !this.tabBar.searchOpen) {
+      this.historyDropdown.close('dismiss');
+      this.search.deactivate();
+      this.searchPrewarm.unblocked();
+    }
     // Back into the shown section: re-opening it would drop unsaved edits and
     // the position the ring comes back to.
     if (via === 'key' && sectionForView(this.viewStack[this.viewStack.length - 1]) === section) {
@@ -1475,7 +1250,16 @@ class App {
       // The catalog resumes its tile even when a wheel-scrolled rail no
       // longer renders it; enter('resume') would fall back to the first.
       if (section === 'movies' || section === 'series') {
-        (section === 'movies' ? this.movies : this.series).resumeFocus();
+        const view = section === 'movies' ? this.movies : this.series;
+        if (chosen && this.searchDetailViews.has(section)) {
+          // Choosing the section's tab takes over the detail Search opened:
+          // Back now goes to the section's own browse, not to Search. A key
+          // that only goes back down from the bar leaves it Search's.
+          this.searchDetailViews.delete(section);
+          view.adoptDeepLink();
+          this.search.deactivate();
+        }
+        view.resumeFocus();
         return;
       }
       // A view scope without keys of its own (a plain `view.*`) has nothing to resume.
@@ -1502,9 +1286,14 @@ class App {
   }
 
   // Sources the next Search open will read; an open Search stores its own.
-  private searchPrewarmSources(): SearchPrewarmSource[] {
+  // An open Search stores its own index, and playback keeps the worker free:
+  // the build waits until neither shows.
+  private searchPrewarmBlocked(): boolean {
     const current = this.viewStack[this.viewStack.length - 1];
-    if (current === 'search' || this.tabBar.searchOpen) return [];
+    return current === 'player' || current === 'search' || this.tabBar.searchOpen || this.search.active;
+  }
+
+  private searchPrewarmSources(): SearchPrewarmSource[] {
     const sources: SearchPrewarmSource[] = [];
     const playlist = PlaylistService.getChannelCacheSource()?.record;
     if (playlist) sources.push({ ...playlist });
@@ -1530,21 +1319,84 @@ class App {
     }, CONFIG.XTREAM.SEARCH_CATALOG_PRELOAD_DELAY_MS);
   }
 
-  private activeXtreamAccount(): PlaylistEntry | null {
-    const accounts = StorageService.getPlaylists()
-      .filter((p) => p.source === 'xtream' && p.xtream && isSourceEnabled(p));
-    const selId = StorageService.getSelectedXtreamAccountId();
-    return accounts.find((a) => a.id === selId) ?? accounts[0] ?? null;
+  // Fork: loads Search's index in the background, once, while nothing plays
+  // or shows Search and the TV has the memory for it, so the first open
+  // answers at once. Otherwise it tries again later, a few times.
+  private scheduleSearchWarm(tries: number): void {
+    if (this.searchWarmed || tries >= CONFIG.SEARCH.WARM_MAX_TRIES) return;
+    if (this.searchWarmTimer !== null) clearTimeout(this.searchWarmTimer);
+    const delay = tries ? CONFIG.SEARCH.WARM_RETRY_MS : CONFIG.SEARCH.WARM_DELAY_MS;
+    this.searchWarmTimer = setTimeout(() => {
+      this.searchWarmTimer = null;
+      void this.warmSearch().then((done) => {
+        if (!done) this.scheduleSearchWarm(tries + 1);
+      });
+    }, delay);
   }
 
-  // A different Xtream account was picked in the avatar dropdown: persist it and
-  // reload whichever account-scoped section is showing. Live/Settings just store.
-  private selectXtreamAccount(id: string): void {
+  private searchBusy(): boolean {
+    return this.search.active || this.tabBar.searchOpen || this.loadingData
+      || this.isCurrentView('search') || this.isCurrentView('player')
+      || this.player.playingSummary() !== null;
+  }
+
+  // True once warmed, or when it never will be; false to try again.
+  private async warmSearch(): Promise<boolean> {
+    if (this.searchWarmed) return true;
+    if (this.searchBusy()) return false;
+    const availableMb = await availableMemoryMb();
+    if (availableMb === null) {
+      log.info('Search warm skipped', 'event=search.warm.skipped', 'reason=memory-unknown');
+      return true;
+    }
+    if (availableMb < CONFIG.SEARCH.WARM_MIN_AVAILABLE_MB) {
+      log.info('Search warm skipped', 'event=search.warm.skipped', 'reason=memory', `availableMb=${availableMb}`);
+      return false;
+    }
+    if (this.searchBusy()) return false;
+    const started = Date.now();
+    let warmed = false;
+    try {
+      warmed = await this.search.warm(this.activeXtreamAccount(), CONFIG.SEARCH.WARM_SETTLE_TIMEOUT_MS);
+    } catch (err) {
+      log.warn('Search warm failed', 'event=search.warm.failed', err);
+    }
+    // Opened by the user meanwhile: the session is theirs now.
+    if (!this.tabBar.searchOpen && !this.isCurrentView('search') && this.searchDetailViews.size === 0) {
+      this.search.deactivate();
+    }
+    if (warmed) {
+      this.searchWarmed = true;
+      log.info('Search warmed', 'event=search.warm.done', `availableMb=${availableMb}`, `elapsedMs=${Date.now() - started}`);
+    }
+    return warmed;
+  }
+
+  private loadedSourceIds(): string {
+    return StorageService.getLoadedPlaylists().map(source =>
+      source.source === 'upload' ? JSON.stringify([source.id, source.revision]) : source.id,
+    ).join('\n');
+  }
+
+  private activeXtreamAccount(): PlaylistEntry | null {
+    return selectedXtreamAccount(
+      StorageService.getPlaylists(),
+      StorageService.getSelectedXtreamAccountId(),
+    );
+  }
+
+  // A different Xtream account was picked in the avatar dropdown: persist it,
+  // load its live channels and guide in place of the last one's, and reload
+  // whichever account-scoped section is showing.
+  // The parental manager switches inside its PIN session, so it doesn't relock.
+  private selectXtreamAccount(id: string, relock = true): Promise<void> {
+    const previous = this.activeXtreamAccount()?.id;
     StorageService.setSelectedXtreamAccountId(id);
-    ParentalControlService.lock('account-switched');
+    if (relock) ParentalControlService.lock('account-switched');
     const account = this.activeXtreamAccount();
-    if (!account) return;
-    log.info('Xtream account switched to', account.name);
+    if (!account) return Promise.resolve();
+    log.info('Xtream account switched', 'event=xtream.account.switched',
+      `reload=${String(account.id !== previous)}`, `relock=${String(relock)}`);
     this.searchPrewarm.schedule('account');
     this.tabBar.setAccounts(
       StorageService.getPlaylists()
@@ -1552,10 +1404,29 @@ class App {
       account.id,
     );
     this.reopenAccountSection(account);
+    if (account.id === previous) return Promise.resolve();
+    this.companion?.accountChanged();
+    this.stopPreviewOfUnloadedChannel();
+    return this.loadData(false, false, 'account');
+  }
+
+  // A preview of a channel only the last account carried ends with it,
+  // not with the reload's "source unavailable".
+  private stopPreviewOfUnloadedChannel(): void {
+    const playing = this.player.isInLivePreview() && this.player.getLivePlaybackSnapshot();
+    if (!playing) return;
+    const loaded = new Set(StorageService.getLoadedPlaylists().map(source => source.id));
+    if (!playing.channel.playlistIds.some(id => loaded.has(id))) this.livePreview.close();
   }
 
   private reopenAccountSection(account: PlaylistEntry): void {
     const current = this.viewStack[this.viewStack.length - 1];
+    if ((current === 'movies' || current === 'series') && this.searchDetailViews.has(current)
+      && !this.tabBar.searchOpen) {
+      // The section replaces the detail Search opened, which no longer returns to it.
+      this.searchDetailViews.delete(current);
+      this.search.deactivate();
+    }
     if (current === 'movies') {
       this.movies.open(account)
         .catch((err) => log.error(
@@ -1576,8 +1447,7 @@ class App {
     // Recent searches keep the box open over Live/Guide, so the stack may not
     // say 'search' even though the box will search the new account next.
     if (current === 'search' || this.tabBar.searchOpen) {
-      this.search.open(account)
-        .then(() => this.search.setQuery(this.lastSearchQuery))
+      this.search.reopenOn(account, this.lastSearchQuery)
         .catch((err) => log.error(
           'Search reopen failed',
           'event=xtream.view.open.failed',
@@ -1587,20 +1457,30 @@ class App {
     }
   }
 
+  private restoreUploadSelection(previous: readonly Channel[]): void {
+    this.epgGrid.restoreChannelAfterReload(previous);
+    if (this.isCurrentView('channels')) this.channelList.renderAfterReload(previous);
+  }
+
   // Rebuild every surface that drops concealed content. Lists re-derive from the
   // filtered channels and catalogs; stored favorites/history are never touched.
-  private onParentalLocksChanged(concealmentChanged: boolean): void {
+  private onParentalLocksChanged(concealmentChanged: boolean, uploadChanged: boolean): void {
+    // Relocking can remove earlier rows before the upload itself starts loading.
+    const previous = concealmentChanged && uploadChanged ? PlaylistService.channels : null;
     if (concealmentChanged) {
       PlaylistService.applyCustomization();
-      this.player.syncCurrentIndex();
+      if (previous) this.restoreUploadSelection(previous);
+      this.player.syncCurrentIndex(uploadChanged ? 'upload' : 'refresh');
       this.search.invalidateCatalog();
     }
+    ProgramGenres.scopeChanged();
     const current = this.viewStack[this.viewStack.length - 1];
-    if (current === 'channels') this.channelList.render();
-    else if (current === 'epg') this.epgGrid.render();
+    if (current === 'channels' && !previous) this.channelList.render();
+    else if (current === 'epg') this.epgGrid.render(uploadChanged);
     else if (current === 'settings' && concealmentChanged) this.settings.refreshCollectionCounts();
-    // The search box can be open over another view, with Search still live behind it.
-    if (current === 'search' || this.tabBar.searchOpen) {
+    // The search box can be open over another view, or a result's detail over
+    // Search, with Search still live behind it.
+    if (current === 'search' || this.tabBar.searchOpen || this.search.active) {
       if (concealmentChanged) void this.search.refreshConcealment();
       else this.search.refreshLocks();
     }
@@ -1609,12 +1489,127 @@ class App {
       if (concealmentChanged) this.reopenAccountSection(account);
       else (current === 'movies' ? this.movies : this.series).refreshLocks();
     }
-    this.sidebar.refresh();
+    this.sidebar.refresh(uploadChanged);
     ReminderService.refreshParentalCopy();
     this.tabBar?.setParentalSession(ParentalControlService.sessionActive);
     // The Lock button came or went, shifting the search box under the panel.
     if (this.historyDropdown?.isOpen) this.openHistoryDropdown();
     if (concealmentChanged) this.livePreview?.refresh();
+  }
+
+  // The phone remote acts through the same paths as the TV's own remote.
+  private createCompanion(): CompanionClient {
+    return new CompanionClient({
+      press: action => KeyHandler.press(action),
+      // The player itself: in the live preview the view, not the player, gets the keys.
+      setPaused: paused => this.player.handleAction(paused ? 'pause' : 'play'),
+      busy: () => !!Focus.owner()?.modal || this.channelList.isEditing
+        || this.isCurrentView('parental-controls'),
+      section: () => this.companionSection(),
+      openSection: section => this.openCompanionSection(section),
+      playChannel: (index) => {
+        this.tabBar.blur();
+        this.playChannel(index);
+      },
+      playCatchup: (index, catchup) => {
+        this.tabBar.blur();
+        this.playChannel(index, catchup);
+      },
+      stepChannel: (up) => {
+        this.tabBar.blur();
+        if (up) this.player.channelUp();
+        else this.player.channelDown();
+      },
+      setFavorite: (channel, on) => {
+        if (StorageService.getFavorites().includes(channelKey(channel)) !== on) this.toggleChannelFavorite(channel);
+      },
+      skipEpisode: next => this.player.skipEpisode(next ? 1 : -1),
+      seekState: () => this.player.seekState(),
+      setWatchlist: (account, kind, item, on) => this.setWatchlistFromPhone(account, kind, item, on),
+      seekTo: position => this.player.seekFromPhone(position),
+      account: () => this.activeXtreamAccount(),
+      openMovie: (account, vod) => {
+        this.showCatalogFromPhone('movies');
+        this.movies.openAndPlay(account, vod, () => this.switchSection('movies'), () => this.isCurrentView('movies'))
+          .catch((err) => log.error(
+            'Open movie failed',
+            'event=xtream.view.open.failed',
+            'operation=movie_phone',
+            err,
+          ));
+      },
+      openSeries: (account, item) => {
+        this.showCatalogFromPhone('series');
+        this.series.openItem(account, item, () => this.switchSection('series'))
+          .catch((err) => log.error(
+            'Open series failed',
+            'event=xtream.view.open.failed',
+            'operation=series_phone',
+            err,
+          ));
+      },
+      playing: () => this.player.playingSummary(),
+      previousChannel: () => this.player.previousLiveChannelKey(),
+      audioTracks: () => this.player.getAudioTracks(),
+      selectAudioTrack: index => this.player.selectAudioTrack(index),
+      subtitleTracks: () => this.player.getSubtitleTracks(),
+      selectSubtitleTrack: index => this.player.selectSubtitleTrack(index),
+      aiReady: () => LlmService.isReady(COMPANION_ASK_FEATURE),
+      reminderToast: set => showToast(t(set ? 'epg.reminderSet' : 'epg.reminderRemoved')),
+    });
+  }
+
+  private companionSection(): CompanionSection | null {
+    const view = this.viewStack[this.viewStack.length - 1];
+    if (view === 'player') return null;
+    return sectionForView(view);
+  }
+
+  // As the title's own Watchlist button does, toast and all.
+  private setWatchlistFromPhone(
+    account: PlaylistEntry,
+    kind: 'movie' | 'series',
+    item: VodItem | SeriesItem,
+    on: boolean,
+  ): 'added' | 'removed' | 'full' | 'same' {
+    const listKind = kind === 'movie' ? 'vod' : 'series';
+    const id = kind === 'movie' ? (item as VodItem).streamId : (item as SeriesItem).seriesId;
+    if (StorageService.isWatchlisted(account.id, listKind, id) === on) return 'same';
+    const result = StorageService.toggleWatchlist({
+      accountId: account.id,
+      kind: listKind,
+      itemId: id,
+      name: item.name,
+      poster: item.poster,
+      rating: item.rating,
+      categoryId: item.categoryId,
+      ...(kind === 'movie' ? { containerExtension: (item as VodItem).containerExtension } : {}),
+      addedAt: Date.now(),
+    });
+    showToast(t(result === 'full' ? 'catalog.watchlistFull'
+      : result === 'added' ? 'catalog.watchlistAdded' : 'catalog.watchlistRemoved'));
+    const view = kind === 'movie' ? this.movies : this.series;
+    if (this.isCurrentView(kind === 'movie' ? 'movies' : 'series')) view.refreshPlaybackState();
+    return result;
+  }
+
+  // A section the phone opens is chosen, as OK on its tab chooses it.
+  private openCompanionSection(section: NavSection | 'settings'): void {
+    this.tabBar.blur();
+    this.enterSection(section, 'key', true);
+  }
+
+  // A title the phone opens leaves whatever showed, as a section switch does.
+  private showCatalogFromPhone(section: 'movies' | 'series'): void {
+    this.tabBar.blur();
+    if (this.channelList.isEditing) this.channelList.exitEditMode();
+    if (section !== 'movies') this.movies.deactivate();
+    if (section !== 'series') this.series.deactivate();
+    this.search.deactivate();
+    this.searchDetailViews.clear();
+    this.player.stop();
+    this.tabBar.setActive(section);
+    this.showView(section);
   }
 
   private playChannel(index: number, catchup?: CatchupInfo, scope: ChannelScope | null = null): void {
@@ -1707,8 +1702,7 @@ class App {
   // subtitle search's keys); below them the shown view owns the keys.
   private initFocusScopes(): void {
     const current = () => this.viewStack[this.viewStack.length - 1];
-    const views = new Map<ViewName, FocusScope>();
-    const own: Partial<Record<ViewName, FocusScope>> = {
+    const views: Record<ViewName, FocusScope> = {
       epg: this.epgGrid.focusScope,
       channels: this.channelList.focusScope,
       settings: this.settings.focusScope,
@@ -1717,12 +1711,9 @@ class App {
       series: this.series.focusScope,
       search: this.search.focusScope,
       reminders: this.reminderManager.focusScope,
+      player: Focus.register({ id: 'view.player', root: this.views.player, leaveFor: { up: 'tabbar' } }),
     };
-    for (const name of Object.keys(this.views) as ViewName[]) {
-      views.set(name, own[name]
-        ?? Focus.register({ id: `view.${name}`, root: this.views[name], leaveFor: { up: 'tabbar' } }));
-    }
-    Focus.setBase(() => views.get(current()) ?? null);
+    Focus.setBase(() => views[current()] ?? null);
     Focus.install();
   }
 
@@ -1774,6 +1765,7 @@ class App {
       this.sidebar.hide();
       this.menu.hide();
       this.player.stop();
+      this.leaveSearchBoxFor('epg');
       this.openEpg();
       return;
     }
@@ -1782,6 +1774,7 @@ class App {
       this.sidebar.hide();
       this.menu.hide();
       this.player.stop();
+      this.leaveSearchBoxFor('settings');
       this.settings.render();
       this.showView('settings');
       return;
@@ -1803,7 +1796,8 @@ class App {
         } else if (this.menu.visible) {
           // Let the menu step out of its audio sub-menu before closing.
           if (!this.menu.handleBack()) this.menu.hide();
-        } else if (!this.player.hideOsdForBack() && !this.livePreview.returnFromFullscreen(true)) {
+        } else if (!this.player.cancelScrub() && !this.player.hideOsdForBack()
+            && !this.livePreview.returnFromFullscreen(true)) {
           this.player.handleAction('back');
         }
         return;
@@ -2047,7 +2041,15 @@ class App {
       void SetupClient.publishState();
     }
     if (action === 'reload') {
+      // A phone change can reload under the player or a pending unlock:
+      // a hidden player keeps its audio, and its panels or the unlock would
+      // come back over the reloaded list.
+      this.parentalPinPrompt.dismiss();
+      this.sidebar.hide();
+      this.menu.hide();
+      this.player.stop();
       this.search.invalidateCatalog();
+      this.companion?.listsChanged();
       await Promise.all([clearCachedPlaylist(), clearCachedCatalog()]);
       this.showView('channels');
       await this.loadData(true);
@@ -2058,17 +2060,18 @@ class App {
     if (action !== 'cancel' && StorageService.getHideArabic() !== this.hideArabic) {
       this.hideArabic = StorageService.getHideArabic();
       // Hidden titles leave every list the way concealed ones do.
-      this.onParentalLocksChanged(true);
+      this.onParentalLocksChanged(true, false);
     }
     // 'apply': only display settings changed — re-apply + re-render, no re-fetch.
     if (action === 'apply' || action === 'guide') {
       this.search.invalidateCatalog();
+      this.companion?.listsChanged();
       this.applyDisplayTz();
       this.epgGrid.resetDay();
       // A running load schedules both once its channels are all in.
       if (!this.loadingData) {
-        this.scheduleEpgRefresh();
-        this.schedulePlaylistRefresh();
+        this.epgRefresher.schedule();
+        this.playlistRefresher.schedule();
       }
     }
     this.channelList.render();

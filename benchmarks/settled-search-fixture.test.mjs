@@ -1,0 +1,300 @@
+// @vitest-environment jsdom
+import 'fake-indexeddb/auto';
+import { IDBFactory } from 'fake-indexeddb';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { CACHE_FORMAT } from '../src/services/idb-schema.ts';
+import {
+  cleanupBenchmarkFixture,
+  installBenchmarkFixture,
+  installMixedScriptSearchFixture,
+} from './benchmark-suite.mjs';
+
+const EPG_URL = 'http://host/benchmark-epg';
+const FIXTURE = {
+  scale: 60, accountId: 'acct1', epgUrl: EPG_URL, backupKey: '__backup__', catalogFormat: CACHE_FORMAT.catalog,
+};
+const HOUR = 60 * 60_000;
+const STORES = [
+  ['epg-cache', 'url'],
+  ['catalog-cache', 'key'],
+  ['playlist-cache', 'key'],
+  ['playback-progress', 'key'],
+  ['recently-watched', 'key'],
+  ['user-meta', 'key'],
+  ['channel-state', 'key'],
+  ['reminders', 'key'],
+  ['parental-control', 'key'],
+  ['search-index-cache', 'key'],
+  ['channel-health-cache', 'key'],
+  ['cache-meta', 'category'],
+];
+
+function openDb() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open('iptv', 1);
+    request.onupgradeneeded = () => {
+      for (const [name, keyPath] of STORES) request.result.createObjectStore(name, { keyPath });
+    };
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => resolve(request.result);
+  });
+}
+
+async function withStore(name, mode, run) {
+  const db = await openDb();
+  const tx = db.transaction(name, mode);
+  const request = run(tx.objectStore(name));
+  await new Promise((resolve, reject) => {
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+  return request?.result;
+}
+
+const indexRecord = (key, value) => ({ key, value, cacheCategory: 'search-index' });
+
+function ch1Programmes(guide) {
+  for (const block of guide.data.programmes) {
+    const entries = JSON.parse(block);
+    for (let index = 0; index < entries.length; index += 2) {
+      if (entries[index] !== 'ch1') continue;
+      const list = [];
+      for (let field = 0; field < entries[index + 1].length; field += 6) {
+        list.push(entries[index + 1].slice(field, field + 6));
+      }
+      return list;
+    }
+  }
+  return [];
+}
+
+beforeEach(async () => {
+  globalThis.indexedDB = new IDBFactory();
+  localStorage.clear();
+  (await openDb()).close();
+});
+
+describe('TV profiles in the installed player', () => {
+  const playlist = { id: 'p1', url: 'http://host/a' };
+  const snapshot = 'live-categories:p1';
+  const options = {
+    ...FIXTURE, accountId: playlist.id, profilePlaylist: playlist,
+    epgUrl: 'http://host/a/guide',
+  };
+
+  it('keeps other accounts and reminders out of startup pruning and the simulated clock', async () => {
+    const records = {
+      'channel-state': { key: 'live-categories:p2', value: { ids: ['1'] } },
+      reminders: { key: 'reminder:ch1', value: { startMs: Date.now() + HOUR } },
+    };
+    for (const [name, row] of Object.entries(records)) {
+      await withStore(name, 'readwrite', store => store.put(row));
+    }
+    await installBenchmarkFixture(options);
+    for (const name of Object.keys(records)) {
+      expect(await withStore(name, 'readonly', store => store.count())).toBe(0);
+    }
+    await installBenchmarkFixture({ ...options, keepBackup: true });
+    await cleanupBenchmarkFixture(FIXTURE);
+    for (const [name, row] of Object.entries(records)) {
+      expect(await withStore(name, 'readonly', store => store.getAll())).toEqual([row]);
+    }
+  });
+
+  it('starts each profile cold in the player database and restores the first backup after an interruption', async () => {
+    localStorage.setItem('iptv_playlists', 'original');
+    const original = { key: 'combined-v5', data: ['ch1'] };
+    await withStore('playlist-cache', 'readwrite', store => store.put(original));
+    await withStore('parental-control', 'readwrite', store => store.put({ key: 'config', value: 1 }));
+    await withStore('channel-state', 'readwrite', store => store.put({ key: snapshot, value: 1 }));
+    await withStore('catalog-cache', 'readwrite', store => store.put({ key: ['p2|vod_all', 0] }));
+    await withStore('epg-cache', 'readwrite', store => store.put({ url: EPG_URL }));
+    await withStore('cache-meta', 'readwrite', store => store.put({ category: 'entry-index', version: 1 }));
+    await installBenchmarkFixture(options);
+    expect(JSON.parse(localStorage.getItem('iptv_playlists'))).toEqual([playlist]);
+    expect(await withStore('parental-control', 'readonly', store => store.get('config'))).toBeUndefined();
+    await expect(installBenchmarkFixture(options)).rejects.toThrow(/interrupted/);
+    const next = { ...options, keepBackup: true, epgUrl: 'http://host/b/guide',
+      profilePlaylist: { ...playlist, url: 'http://host/b' } };
+    for (const point of [options, next]) {
+      if (point.keepBackup) await installBenchmarkFixture(point);
+      expect(await withStore('playlist-cache', 'readonly', store => store.count())).toBe(0);
+      expect(await withStore('cache-meta', 'readonly', store => store.get('entry-index'))).toBeUndefined();
+      expect(await withStore('channel-state', 'readonly', store => store.get(snapshot))).toBeUndefined();
+      expect(await withStore('catalog-cache', 'readonly', store => store.getAllKeys())).toEqual([['p2|vod_all', 0]]);
+      expect(await withStore('epg-cache', 'readonly', store => store.getAllKeys())).toEqual([EPG_URL]);
+      await withStore('playlist-cache', 'readwrite', store => store.put({ key: 'combined-v5#00000' }));
+      await withStore('epg-cache', 'readwrite', store => store.put({ url: point.epgUrl }));
+      await withStore('channel-state', 'readwrite', store => store.put({ key: snapshot, value: 2 }));
+      await withStore('catalog-cache', 'readwrite', store => {
+        store.put({ key: 'p1|vod_categories' });
+        store.put({ key: ['p1|vod_all', 0] });
+      });
+    }
+    await cleanupBenchmarkFixture(FIXTURE);
+    expect(localStorage.getItem('iptv_playlists')).toBe('original');
+    expect(await withStore('playlist-cache', 'readonly', store => store.getAll())).toEqual([original]);
+    expect(await withStore('epg-cache', 'readonly', store => store.getAllKeys())).toEqual([EPG_URL]);
+    expect(await withStore('catalog-cache', 'readonly', store => store.getAllKeys())).toEqual([['p2|vod_all', 0]]);
+    expect(await withStore('parental-control', 'readonly', store => store.get('config'))).toMatchObject({ value: 1 });
+    expect(await withStore('channel-state', 'readonly', store => store.get(snapshot))).toMatchObject({ value: 1 });
+    expect(await withStore('user-meta', 'readonly', store => store.get(FIXTURE.backupKey))).toBeUndefined();
+  });
+});
+
+describe('settled Search fixture', () => {
+  it('keeps its guide needle on air for the run at any time of day, with the same programme count', async () => {
+    const day = new Date();
+    day.setHours(0, 0, 0, 0);
+    const midnight = day.getTime();
+    const counts = new Set();
+    for (const offset of [10 * 60_000, 11 * HOUR + 59.5 * 60_000, 12 * HOUR, 12 * HOUR + 59 * 60_000 + 59_000,
+      13 * HOUR, 14.5 * HOUR, 23.9 * HOUR]) {
+      globalThis.indexedDB = new IDBFactory();
+      localStorage.clear();
+      (await openDb()).close();
+      await installBenchmarkFixture(FIXTURE);
+      const now = midnight + offset;
+      const fixture = await installMixedScriptSearchFixture({ epgUrl: EPG_URL, now });
+      counts.add(fixture.programmes);
+      const guide = await withStore('epg-cache', 'readonly', store => store.get(EPG_URL));
+      const list = ch1Programmes(guide);
+      const needle = list.find(programme => programme[2] === fixture.guideTitle);
+      expect(needle.slice(0, 2)).toEqual([now - HOUR, now + 2 * HOUR]);
+      expect(list).toHaveLength(4);
+      for (const programme of list) {
+        if (programme === needle) continue;
+        expect(programme[1] <= now - HOUR || programme[0] >= now + 2 * HOUR).toBe(true);
+      }
+      expect(list.map(programme => programme[0])).toEqual(list.map(programme => programme[0]).sort((a, b) => a - b));
+    }
+    expect([...counts]).toEqual([FIXTURE.scale + 4]);
+  });
+
+  it('uses the supplied catalog format for full and category records', async () => {
+    const catalogFormat = CACHE_FORMAT.catalog + 1;
+    await installBenchmarkFixture({ ...FIXTURE, catalogFormat });
+    const rows = await withStore('catalog-cache', 'readonly', store => store.getAll());
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every(row => row.format === catalogFormat)).toBe(true);
+  });
+
+  it('leaves the cache accounting for the app to rebuild, and keeps the backup across a second install', async () => {
+    await withStore('cache-meta', 'readwrite', store => store.put({ category: 'entry-index', version: 1, updatedAt: 1 }));
+    await installBenchmarkFixture(FIXTURE);
+    expect(await withStore('cache-meta', 'readonly', store => store.get('entry-index'))).toBeUndefined();
+    const backup = await withStore('user-meta', 'readonly', store => store.get(FIXTURE.backupKey));
+    await withStore('cache-meta', 'readwrite', store => store.put({ category: 'entry-index', version: 1, updatedAt: 2 }));
+    await installBenchmarkFixture({ ...FIXTURE, keepBackup: true });
+    expect(await withStore('cache-meta', 'readonly', store => store.get('entry-index'))).toBeUndefined();
+    expect(await withStore('user-meta', 'readonly', store => store.get(FIXTURE.backupKey))).toEqual(backup);
+  });
+
+  it('restores the device records and has the app rebuild its accounting from what is stored', async () => {
+    const fields = { timestamp: 5, createdAt: 5, updatedAt: 5, lastAccessedAt: 5, expiresAt: null, byteSize: 100 };
+    const deviceHead = {
+      ...fields, key: 'combined-v5', cacheCategory: 'playlist', data: { chunkCount: 1, channelCount: 1 },
+    };
+    const deviceChunk = { key: 'combined-v5#00000', timestamp: 5, channels: [{ name: 'ch1' }] };
+    const prunedKey = 'device|vod';
+    await withStore('playlist-cache', 'readwrite', (store) => {
+      store.put(deviceHead);
+      store.put(deviceChunk);
+    });
+    await withStore('catalog-cache', 'readwrite', store => store.put({ key: prunedKey, data: [] }));
+    await withStore('cache-meta', 'readwrite', (store) => {
+      store.put({ category: 'entry-index', version: 1, updatedAt: 1 });
+      store.put({ category: 'total', bytes: 777, entries: 1, updatedAt: 1 });
+      store.put({
+        category: `entry:catalog-cache:${prunedKey}`,
+        cacheCategory: 'catalog',
+        store: 'catalog-cache',
+        key: prunedKey,
+        byteSize: 777,
+        expiresAt: null,
+        lastAccessedAt: 1,
+      });
+    });
+    await installBenchmarkFixture(FIXTURE);
+    // During the run the accounting is current again (the runner had the app
+    // rebuild it), then the app prunes a device record and writes its own.
+    await withStore('cache-meta', 'readwrite', store => store.put({ category: 'entry-index', version: 1, updatedAt: 2 }));
+    await withStore('catalog-cache', 'readwrite', store => store.delete(prunedKey));
+    await withStore('channel-health-cache', 'readwrite', store => store.put({
+      ...fields, key: 'h1', cacheCategory: 'health', data: { status: 'healthy' },
+    }));
+
+    await cleanupBenchmarkFixture(FIXTURE);
+    expect(await withStore('cache-meta', 'readonly', store => store.get('entry-index'))).toBeUndefined();
+    expect(await withStore('playlist-cache', 'readonly', store => store.getAll())).toEqual([deviceHead, deviceChunk]);
+    expect(await withStore('user-meta', 'readonly', store => store.get(FIXTURE.backupKey))).toBeUndefined();
+    const counts = {};
+    for (const store of ['epg-cache', 'catalog-cache', 'channel-health-cache']) {
+      counts[store] = (await withStore(store, 'readonly', target => target.getAllKeys())).length;
+    }
+
+    vi.resetModules();
+    const { getCacheUsage } = await import('../src/services/idb-cache');
+    const usage = await getCacheUsage();
+    expect(usage.categories.catalog.entries).toBe(counts['catalog-cache']);
+    expect(usage.categories.epg.entries).toBe(counts['epg-cache']);
+    expect(usage.categories.health.entries).toBe(1);
+    expect(usage.categories.playlist.entries).toBe(1);
+    expect(usage.total.entries).toBe(counts['catalog-cache'] + counts['epg-cache'] + 2);
+  });
+
+  it('leaves the device playlist, guide, and indexes alone without a backup', async () => {
+    const head = { key: 'combined-v5', timestamp: 5, data: { chunkCount: 1, channelCount: 1 } };
+    const chunk = { key: 'combined-v5#00000', timestamp: 5, channels: [{ name: 'ch1' }] };
+    await withStore('playlist-cache', 'readwrite', (store) => {
+      store.put(head);
+      store.put(chunk);
+    });
+    await withStore('epg-cache', 'readwrite', store => store.put({ url: EPG_URL, timestamp: 5, data: {} }));
+    await withStore('search-index-cache', 'readwrite', store => store.put(indexRecord('playlist-cache|combined-v5|5|v1', 'device index')));
+
+    await cleanupBenchmarkFixture(FIXTURE);
+    expect(await withStore('playlist-cache', 'readonly', store => store.getAll())).toEqual([head, chunk]);
+    expect(await withStore('epg-cache', 'readonly', store => store.get(EPG_URL))).toBeDefined();
+    expect(await withStore('search-index-cache', 'readonly', store => store.getAllKeys()))
+      .toEqual(['playlist-cache|combined-v5|5|v1']);
+  });
+
+  it('commits nothing and keeps the backup when the restore fails partway', async () => {
+    const deviceHead = { key: 'combined-v5', timestamp: 5, data: { chunkCount: 1, channelCount: 1 } };
+    const deviceChunk = { key: 'combined-v5#00000', timestamp: 5, channels: [{ name: 'ch1' }] };
+    await withStore('playlist-cache', 'readwrite', (store) => {
+      store.put(deviceHead);
+      store.put(deviceChunk);
+    });
+    localStorage.setItem('device', 'kept');
+    await installBenchmarkFixture(FIXTURE);
+    const snapshot = async () => ({
+      playlist: await withStore('playlist-cache', 'readonly', store => store.getAll()),
+      guide: await withStore('epg-cache', 'readonly', store => store.getAllKeys()),
+      meta: await withStore('cache-meta', 'readonly', store => store.getAll()),
+      backup: await withStore('user-meta', 'readonly', store => store.get(FIXTURE.backupKey)),
+      storage: { ...localStorage },
+    });
+    const before = await snapshot();
+    const put = IDBObjectStore.prototype.put;
+    const spy = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (...args) {
+      if (this.name === 'playlist-cache' && args[0].key === deviceChunk.key) throw new Error('restore failed');
+      return put.apply(this, args);
+    });
+    await expect(cleanupBenchmarkFixture(FIXTURE)).rejects.toThrow('restore failed');
+    spy.mockRestore();
+    expect(await snapshot()).toEqual(before);
+
+    await cleanupBenchmarkFixture(FIXTURE);
+    expect(await withStore('playlist-cache', 'readonly', store => store.getAll())).toEqual([deviceHead, deviceChunk]);
+    expect(localStorage.getItem('device')).toBe('kept');
+    expect(await withStore('user-meta', 'readonly', store => store.get(FIXTURE.backupKey))).toBeUndefined();
+  });
+
+  it('refuses a second install without a backup to keep', async () => {
+    await expect(installBenchmarkFixture({ ...FIXTURE, keepBackup: true }))
+      .rejects.toThrow('No benchmark backup to keep');
+  });
+});

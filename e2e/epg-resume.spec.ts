@@ -2,14 +2,12 @@ import {
   liveLoaded,
   test, expect, type Page, routePlaylist, routeLiveManifest, LIVE_MANIFEST, enterTab, neuterVideo,
   pressStepsAndReadPlayer,
+  pinClock,
 } from './helpers';
 
-// Catch-up resume markers + resume prompt. A fixed clock and a UTC device zone
-// keep wall-clock == absolute time so the past/live/future split is unambiguous.
-test.use({ timezoneId: 'UTC' });
+// Catch-up resume markers + resume prompt.
 
 // "Now" sits inside the middle program: Earlier (past, catch-up-able), Live, Later.
-const NOW = new Date('2024-03-09T12:00:00Z');
 const PAST_START = Date.parse('2024-03-09T10:00:00Z');
 const PAST_END = Date.parse('2024-03-09T11:00:00Z');
 
@@ -37,10 +35,10 @@ async function setup(page: Page, seed?: Seed): Promise<void> {
   await page.route('**/catchup.m3u8**', (r) =>
     r.fulfill({ status: 200, contentType: 'application/vnd.apple.mpegurl', body: LIVE_MANIFEST }));
   await page.route('**/epg.xml', (r) => r.fulfill({ status: 200, contentType: 'application/xml', body: EPG }));
-  await page.clock.setFixedTime(NOW);
+  await pinClock(page);
   await page.addInitScript(({ url, s }) => {
-    localStorage.setItem('iptv_playlists', JSON.stringify([{ name: 'P', url: 'http://host/playlist.m3u' }]));
-    localStorage.setItem('iptv_epg_url', JSON.stringify('http://host/epg.xml'));
+    localStorage.setItem('iptv_playlists', JSON.stringify([{ id: 'p1', name: 'P', url: 'http://host/playlist.m3u' }]));
+    localStorage.setItem('iptv_manual_epg_sources', JSON.stringify([{ url: 'http://host/epg.xml', playlistIds: [] }]));
     localStorage.setItem('iptv_tz_mode', JSON.stringify('device'));
     if (!s) return;
     // Mirror channelKey(): FNV-1a of the URL with query/fragment stripped.
@@ -72,7 +70,7 @@ async function openEpg(page: Page): Promise<void> {
 
 function key(page: Page, keyCode: number): Promise<void> {
   return page.evaluate(
-    (k) => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: k, bubbles: true })),
+    (k) => { document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: k, bubbles: true })); },
     keyCode,
   );
 }
@@ -156,6 +154,28 @@ test.describe('EPG catch-up resume prompt', () => {
 
     const stored = await page.evaluate(() => localStorage.getItem('iptv_catchup_progress'));
     expect(Object.keys(stored ? JSON.parse(stored) : {})).toHaveLength(0);
+  });
+
+  test('the program on air keeps its four actions on one line, each label unbroken', async ({ page }) => {
+    const onAir = Date.parse('2024-03-09T11:00:00Z');
+    await setup(page, { startMs: onAir, endMs: onAir + 7200_000, position: 1132, duration: 7200, completed: false });
+    await page.addInitScript(() => localStorage.setItem('iptv_locale', JSON.stringify('zh-CN')));
+    await openEpg(page);
+    await key(page, 39);
+    await key(page, 40); // the program on air
+    await key(page, 13);
+    const buttons = page.locator('.catchup-resume-prompt:not(.hidden) .catchup-resume-btn');
+    await expect(buttons).toHaveCount(4);
+    const boxes = await buttons.evaluateAll(els => els.map((el) => {
+      const line = parseFloat(getComputedStyle(el).fontSize) * 2; // one line, with room; two are ~3x
+      const r = el.getBoundingClientRect();
+      const pad = parseFloat(getComputedStyle(el).paddingTop) + parseFloat(getComputedStyle(el).paddingBottom);
+      return { top: r.top, text: r.height - pad, line };
+    }));
+    for (const box of boxes) {
+      expect(Math.abs(box.top - boxes[0].top)).toBeLessThanOrEqual(2);
+      expect(box.text).toBeLessThan(box.line);
+    }
   });
 
   test('Cancel keeps the EPG open and does not start playback', async ({ page }) => {
@@ -246,7 +266,8 @@ test('catch-up Back leaves playback even with the OSD up', async ({ page }) => {
 test('catch-up Back hides a paused OSD, so Right reaches the menu, then leaves', async ({ page }) => {
   await startFakeCatchup(page);
   const [paused, seeked, hidden, menu, closed, left] = await pressStepsAndReadPlayer(page, [
-    [YELLOW, ENTER], [RIGHT], [BACK], [RIGHT], [BACK], [BACK],
+    // OK applies the pending seek target without unpausing.
+    [YELLOW, ENTER], [RIGHT, ENTER], [BACK], [RIGHT], [BACK], [BACK],
   ]);
   expect(paused).toMatchObject({ osd: true, message: false, paused: true, currentTime: 0 });
   expect(seeked).toMatchObject({ osd: true, menu: false, paused: true });

@@ -4,6 +4,7 @@ import ISO6391 from 'iso-639-1';
 import { iso6392BTo1 } from 'iso-639-2/2b-to-1';
 import { iso6392TTo1 } from 'iso-639-2/2t-to-1';
 import { t } from '../i18n';
+import { findSubtitleLanguage } from '../../shared/subtitle-languages';
 
 // The hls.js subtitle-track fields we read, structural to avoid an hls.js type dep.
 export interface HlsSubtitleTrackLike {
@@ -29,6 +30,20 @@ export function languageKey(lang: string): string {
   const code = lang.trim().toLowerCase().split('-')[0];
   if (!code || code === 'und') return '';
   return (code.length === 3 ? (iso6392BTo1[code] || iso6392TTo1[code]) : '') || code;
+}
+
+// Provider and media tags may use ISO 639-2 or a more specific locale than the picker.
+export function subtitleTag(value: string): string {
+  const tag = value.trim().toLowerCase().replace(/_/g, '-');
+  if (tag === 'zh-hans') return 'zh-CN';
+  if (tag === 'zh-hant') return 'zh-TW';
+  // CLDR parentLocales for Latin American Spanish.
+  if (/^es-(ar|bo|br|bz|cl|co|cr|cu|do|ec|gt|hn|jp|mx|ni|pa|pe|pr|py|sv|us|uy|ve)$/.test(tag)) return 'es-419';
+  return tag.length === 3 ? languageKey(tag) : tag;
+}
+
+export function subtitleLanguageName(code: string): string {
+  return findSubtitleLanguage(subtitleTag(code))?.label || languageName(code);
 }
 
 /** Display label for a subtitle: its name, then the language (as an endonym when known),

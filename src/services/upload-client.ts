@@ -4,43 +4,37 @@ import { createLogger } from '../utils/logger';
 import { genPlaylistId } from '../utils/playlist';
 import { serviceBase } from './service-http';
 import { StorageService } from './storage-service';
+import { uploadIdFromUrl, uploadPath, type UploadListItem } from '../../shared/upload';
+import { ROUTES } from '../../shared/routes';
 
 const log = createLogger('Upload');
 
 const TIMEOUT = 4000;
 
-export interface UploadMeta {
-  id: string;
-  name: string;
-  count: number;
-  createdAt: number;
-  url: string;
-}
-
-/** Derive the stored upload id from its /uploads/<id>.m3u serve URL. */
-export function uploadIdFromUrl(url: string): string {
-  const m = url.match(/\/uploads\/([^/]+?)(?:\.m3u)?$/i);
-  return m ? decodeURIComponent(m[1]) : '';
-}
+export { uploadIdFromUrl };
 
 class UploadClientImpl {
+  private requestId = 0;
+  private appliedId = 0;
+  private latestSync = Promise.resolve();
+
   /** Returns the stored uploads, or null if the service is unreachable. */
-  async list(): Promise<UploadMeta[] | null> {
+  async list(): Promise<UploadListItem[] | null> {
     const b = serviceBase();
     if (!b) {
       log.debug('list skipped: service port not yet known');
       return null;
     }
     try {
-      const res = await fetchWithTimeout(`${b}/uploads`, {}, TIMEOUT);
+      const res = await fetchWithTimeout(`${b}${ROUTES.uploads}`, {}, TIMEOUT);
       if (!res.ok) {
         log.warn('list: HTTP', res.status);
         return null;
       }
-      const items = (await res.json()) as UploadMeta[];
+      const items = (await res.json()) as UploadListItem[];
       return items.map((it) => ({
         ...it,
-        url: it.url || `${b}/uploads/${encodeURIComponent(it.id)}.m3u`,
+        url: it.url || `${b}${uploadPath(it.id)}`,
       }));
     } catch (e) {
       log.debug('list failed (service likely not running):', e);
@@ -56,11 +50,13 @@ class UploadClientImpl {
       return false;
     }
     try {
-      const res = await fetchWithTimeout(`${b}/uploads/${encodeURIComponent(id)}`, { method: 'DELETE' }, TIMEOUT);
+      const res = await fetchWithTimeout(`${b}${uploadPath(id)}`, { method: 'DELETE' }, TIMEOUT);
       if (!res.ok) {
         log.warn('remove: HTTP', res.status, 'for id', id);
         return false;
       }
+      // A list requested before this deletion cannot restore the removed file.
+      this.appliedId = this.requestId;
       return true;
     } catch (e) {
       log.warn('remove failed:', e);
@@ -74,13 +70,25 @@ class UploadClientImpl {
    * reconcile-delete when the service is unreachable. User-entered playlists
    * (source !== 'upload') are never touched.
    */
-  async reconcile(): Promise<void> {
-    const uploads = await this.list();
-    if (uploads === null) {
-      log.info('LAN service unreachable — skipping upload reconcile');
-      return;
-    }
+  reconcile(): Promise<void> {
+    // A Settings render and a service push can overlap. Both callers need
+    // the newest snapshot before updating their views.
+    const id = ++this.requestId;
+    const sync: Promise<void> = this.list().then(async uploads => {
+      if (this.latestSync !== sync) await this.latestSync;
+      if (id <= this.appliedId) return;
+      if (uploads === null) {
+        log.info('LAN service unreachable — skipping upload reconcile');
+        return;
+      }
+      this.applyUploads(uploads);
+      this.appliedId = id;
+    });
+    this.latestSync = sync;
+    return sync;
+  }
 
+  private applyUploads(uploads: UploadListItem[]): void {
     const existing = StorageService.getPlaylists();
     const manual = existing.filter((p) => p.source !== 'upload');
     const prevUpload = existing.filter((p) => p.source === 'upload');

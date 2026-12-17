@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import type { Channel } from '../types';
 import type { RecentlyWatchedItem } from '../services/recently-watched';
 import { CONFIG } from '../config';
 
-const { channels, epgMock, recentMock, toastMock, healthMock, workerMock } = vi.hoisted(() => {
+const { channels, favoriteIds, epgMock, recentMock, toastMock, healthMock, workerMock } = vi.hoisted(() => {
   function makeChannel(over: Partial<Channel>): Channel {
     return {
       id: '', name: '', logo: '', group: '', url: '', extras: null,
@@ -14,9 +14,11 @@ const { channels, epgMock, recentMock, toastMock, healthMock, workerMock } = vi.
   return {
     channels: [
       makeChannel({ id: 'a', name: 'Alpha', group: 'News', playlistIds: ['PL1'] }),
-      makeChannel({ id: 'b', name: 'Bravo', group: 'News', playlistIds: ['PL1'], favorite: true }),
+      makeChannel({ id: 'b', name: 'Bravo', group: 'News', playlistIds: ['PL1'] }),
       makeChannel({ id: 'c', name: 'Charlie', group: 'Sports', playlistIds: ['PL2'] }),
     ] as Channel[],
+    // Favorites live in storage by channel key, not on the channel.
+    favoriteIds: new Set(['b']),
     epgMock: {
       nowPlaying: null as { title: string } | null,
     },
@@ -44,13 +46,14 @@ vi.mock('../services/playlist-service', () => ({
     playlistTabs: [{ id: 'PL1', name: 'PL1' }, { id: 'PL2', name: 'PL2' }],
     getByIndex: (i: number) => channels[i],
     indexOf: (channel: Channel) => channels.indexOf(channel),
+    indexAfterReload: (channel: Channel) => channels.indexOf(channel),
     getGroupsForPlaylist: (playlist?: string) => {
       const source = playlist ? channels.filter(ch => ch.playlistIds.includes(playlist)) : channels;
       return Array.from(new Set(source.map(ch => ch.group)));
     },
     getByGroup: (group: string, playlist?: string) => {
       let source = playlist ? channels.filter(ch => ch.playlistIds.includes(playlist)) : channels;
-      if (group === 'builtin:favorites') source = source.filter(ch => ch.favorite);
+      if (group === 'builtin:favorites') source = source.filter(ch => favoriteIds.has(ch.id));
       else if (group.startsWith('source:')) source = source.filter(ch => ch.group === group.slice(7));
       return source;
     },
@@ -88,16 +91,19 @@ vi.mock('../workers/app-worker-client', async () => {
 });
 
 import { Sidebar } from './sidebar';
+import { groupIcon } from './group-icon';
 import { setLocale } from '../i18n';
 import { Focus, Tier } from '../navigation/focus-scope';
 import { setInputMode } from '../navigation/input-mode';
 import { PlaylistService } from '../services/playlist-service';
+import { scopeId } from '../test/scope-id';
 
 let container: HTMLElement;
 let el: HTMLElement;
-let getCurrentIndex: ReturnType<typeof vi.fn>;
-let getCurrentCatchupStart: ReturnType<typeof vi.fn>;
-let onSelect: ReturnType<typeof vi.fn>;
+type SidebarArgs = ConstructorParameters<typeof Sidebar>;
+let getCurrentIndex: Mock<SidebarArgs[1]>;
+let getCurrentCatchupStart: Mock<NonNullable<SidebarArgs[3]>>;
+let onSelect: Mock<SidebarArgs[2]>;
 let sidebar: Sidebar;
 
 beforeEach(() => {
@@ -112,9 +118,9 @@ beforeEach(() => {
   container.appendChild(el);
   document.body.appendChild(container);
 
-  getCurrentIndex = vi.fn(() => 1);
-  getCurrentCatchupStart = vi.fn(() => null);
-  onSelect = vi.fn();
+  getCurrentIndex = vi.fn<SidebarArgs[1]>(() => 1);
+  getCurrentCatchupStart = vi.fn<NonNullable<SidebarArgs[3]>>(() => null);
+  onSelect = vi.fn<SidebarArgs[2]>();
   recentMock.items = [];
   recentMock.getItems.mockClear();
   recentMock.catchupInfo.mockReset();
@@ -230,14 +236,14 @@ describe('Sidebar', () => {
       const attached = new Set<EventListenerOrEventListenerObject>();
       const add = el.addEventListener.bind(el);
       const remove = el.removeEventListener.bind(el);
-      el.addEventListener = (type: string, fn: EventListenerOrEventListenerObject | null,
+      el.addEventListener = (type: string, fn: EventListenerOrEventListenerObject,
         options?: boolean | AddEventListenerOptions) => {
-        if (type === 'transitionend' && fn) attached.add(fn);
+        if (type === 'transitionend') attached.add(fn);
         add(type, fn, typeof options === 'object' ? !!options.capture : options);
       };
-      el.removeEventListener = (type: string, fn: EventListenerOrEventListenerObject | null,
+      el.removeEventListener = (type: string, fn: EventListenerOrEventListenerObject,
         options?: boolean | EventListenerOptions) => {
-        if (type === 'transitionend' && fn) attached.delete(fn);
+        if (type === 'transitionend') attached.delete(fn);
         remove(type, fn, options);
       };
       const before = attached.size;
@@ -568,6 +574,23 @@ describe('Sidebar', () => {
       expect(sidebar.pointerDismissX).toBe(740);
     });
 
+    it('settles group icons with the playlist language', () => {
+      const originalGroups = PlaylistService.getGroupsForPlaylist;
+      PlaylistService.getGroupsForPlaylist = () => ['Telenovelas', 'Teletienda', 'Cine Gaming'];
+      PlaylistService.groupsRevision++;
+      try {
+        sidebar.refresh();
+        sidebar.handleAction('left');
+        const item = groupItems().find(g => g.textContent?.indexOf('Cine Gaming') !== -1);
+        const icon = item?.querySelector('.sidebar-group-icon')?.innerHTML;
+        expect(icon).toBe(groupIcon('Cine Gaming', undefined, 'es'));
+        expect(icon).not.toBe(groupIcon('Cine Gaming'));
+      } finally {
+        PlaylistService.getGroupsForPlaylist = originalGroups;
+        PlaylistService.groupsRevision++;
+      }
+    });
+
     it('renders a bounded group window for 50,000 groups', () => {
       const originalGroups = PlaylistService.getGroupsForPlaylist;
       const originalCount = PlaylistService.getGroupCount;
@@ -579,8 +602,8 @@ describe('Sidebar', () => {
         sidebar.refresh();
         sidebar.handleAction('left');
         expect(groupItems().length).toBeLessThan(60);
-        expect(el.querySelector<HTMLElement>('.sidebar-group-spacer')?.style.height)
-          .toBe('3200192px');
+        expect(el.querySelector('.sidebar-group-spacer')?.getAttribute('style'))
+          .toBe('height:3200192px');
       } finally {
         PlaylistService.getGroupsForPlaylist = originalGroups;
         PlaylistService.getGroupCount = originalCount;
@@ -833,12 +856,12 @@ describe('Sidebar', () => {
       expect(groupItems()[1].querySelector('.sidebar-group-count')?.textContent).toBe('1');
 
       sidebar.hide();
-      channels[0].favorite = true;
+      favoriteIds.add('a');
       sidebar.show();
       sidebar.handleAction('left');
 
       expect(groupItems()[1].querySelector('.sidebar-group-count')?.textContent).toBe('2');
-      channels[0].favorite = false;
+      favoriteIds.delete('a');
     });
 
     it('updates Recently Watched count when reopened after history changes', () => {
@@ -865,10 +888,10 @@ describe('Sidebar', () => {
       sidebar.handleAction('select');
       expect(items().map(item => item.querySelector('.ch-name')?.textContent)).toEqual(['Bravo']);
 
-      channels[1].favorite = false;
+      favoriteIds.delete('b');
       sidebar.refresh();
       expect(items()).toHaveLength(0);
-      channels[1].favorite = true;
+      favoriteIds.add('b');
     });
 
     it('retains the selected group after tuning within it', () => {
@@ -992,7 +1015,7 @@ describe('Sidebar', () => {
       expect(row.querySelector('.channel-health-dot')).toBeNull();
     });
 
-    it('marks only the exact recent playback as playing', () => {
+    it('distinguishes the playing and focused recent programs across an upload', () => {
       getCurrentCatchupStart.mockReturnValue(2000);
       recentMock.items = [
         {
@@ -1038,6 +1061,16 @@ describe('Sidebar', () => {
 
       expect(items().map(item => item.classList.contains('playing')))
         .toEqual([false, true, false]);
+      sidebar.handleAction('down');
+      expect(items()[1].classList.contains('focused')).toBe(true);
+      recentMock.items = [recentMock.items[2], recentMock.items[0], recentMock.items[1]];
+      sidebar.refresh(true);
+      expect(items()[2].classList.contains('focused')).toBe(true);
+      sidebar.handleAction('up');
+      sidebar.handleAction('up');
+      recentMock.items = [recentMock.items[1], recentMock.items[2], recentMock.items[0]];
+      sidebar.refresh(true);
+      expect(items()[2].classList.contains('focused')).toBe(true);
     });
   });
 
@@ -1081,7 +1114,7 @@ describe('Sidebar', () => {
       setInputMode('keys');
       const prompt = document.createElement('div');
       document.body.appendChild(prompt);
-      const above = Focus.register({ id: 'test.prompt', root: prompt, tier: Tier.prompt });
+      const above = Focus.register({ id: scopeId('test.prompt'), root: prompt, tier: Tier.prompt });
       Focus.push(above);
       Focus.flush();
       const reveal = vi.spyOn(sidebar as unknown as { reveal(key: string): boolean }, 'reveal');
@@ -1420,6 +1453,7 @@ describe('Sidebar', () => {
         channels.push({
           ...originalChannels[0],
           id: `ch${String(i)}`,
+          url: `http://host/${i}`,
           name: `Channel ${String(i + 1)}`,
           playlistIds: ['PL1'],
         });
@@ -1435,6 +1469,30 @@ describe('Sidebar', () => {
 
       expect(items()).toHaveLength(34);
       expect(el.querySelector<HTMLElement>('.sidebar-channel-spacer')?.style.height).toBe('105600px');
+    });
+
+    it('slides the same band to a neighbor but snaps after the virtual window changes', () => {
+      sidebar.show();
+      const band = el.querySelector<HTMLElement>('.sidebar-focus-band')!;
+      const style = vi.spyOn(window, 'getComputedStyle');
+      try {
+        sidebar.handleAction('down');
+        expect(band.style.transform).toBe(`translate3d(0px, ${items()[1].style.top}, 0px)`);
+        expect(style).not.toHaveBeenCalledWith(band);
+        const list = el.querySelector<HTMLElement>('.sidebar-channel-list')!;
+        Object.defineProperty(list, 'clientHeight', { value: 460, configurable: true });
+        list.scrollTop = 5000;
+        list.dispatchEvent(new Event('scroll'));
+        vi.advanceTimersByTime(40);
+        sidebar.handleAction('down');
+        const row = ringed()[0] as HTMLElement;
+        expect(Number(row.dataset.sidebarPos)).toBeGreaterThan(30);
+        expect(el.querySelector('.sidebar-focus-band')).toBe(band);
+        expect(style).toHaveBeenCalledWith(band);
+        expect(band.style.transform).toBe(`translate3d(0px, ${row.style.top}, 0px)`);
+      } finally {
+        style.mockRestore();
+      }
     });
 
     it('keeps remote focus and selection on global channel positions', () => {

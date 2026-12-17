@@ -144,12 +144,17 @@ describe('ParentalControlService', () => {
     ParentalControlService.reviewChangedSources(before, edit('a1', { xtream: { username: 'u', password: 'new' } }));
     expect(ParentalControlService.sourceApproved('live', 'p1')).toBe(true);
 
+    const listener = vi.fn();
+    const unsubscribe = ParentalControlService.subscribe(listener);
     ParentalControlService.reviewChangedSources(before, edit('p1', { url: 'http://host/other' }));
+    expect(listener).toHaveBeenLastCalledWith(false, false);
     expect(ParentalControlService.sourceApproved('live', 'p1')).toBe(false);
     ParentalControlService.reviewChangedSources(before, edit('a2', { url: 'http://host/y' }));
     expect(ParentalControlService.sourceApproved('vod', 'a2')).toBe(false);
     expect(ParentalControlService.sourceApproved('series', 'a2')).toBe(false);
     ParentalControlService.reviewChangedSources(before, edit('u1', { revision: 2, url: 'http://host:9/uploads/u1.m3u' }));
+    expect(listener).toHaveBeenLastCalledWith(false, true);
+    unsubscribe();
     expect(ParentalControlService.sourceApproved('live', 'u1')).toBe(false);
     expect(ParentalControlService.decision(request([
       { kind: 'live-group', playlistId: 'p1', groupKey: 'Kids' },
@@ -164,6 +169,65 @@ describe('ParentalControlService', () => {
     expect(ParentalControlService.sourceApproved('live', 'p1')).toBe(true);
     expect(ParentalControlService.sourceApproved('vod', 'a1')).toBe(true);
     expect(ParentalControlService.sourceApproved('live', 'p3')).toBe(false);
+  });
+
+  it('keeps dismissed and AI suggestions until Remove all or the source goes', () => {
+    const live = parentalTargetKey({ kind: 'live-group', playlistId: 'p1', groupKey: 'g1' });
+    const vod = parentalTargetKey({ kind: 'vod-category', accountId: 'a1', categoryId: 'c1' });
+    const other = parentalTargetKey({ kind: 'vod-category', accountId: 'a2', categoryId: 'c1' });
+    ParentalControlService.setSuggestionsDismissed([live, other], true);
+    ParentalControlService.setAiSuggestions([vod, other], { [vod]: 'adult-high', [other]: 'mature-low' });
+    ParentalControlService.reload();
+    expect(ParentalControlService.suggestionDismissed(live)).toBe(true);
+    expect(ParentalControlService.aiSuggestion(vod)).toBe('adult-high');
+
+    // A later run that no longer flags a group drops its verdict.
+    ParentalControlService.setAiSuggestions([vod], {});
+    expect(ParentalControlService.aiSuggestion(vod)).toBeNull();
+    ParentalControlService.setSuggestionsDismissed([live], false);
+    expect(ParentalControlService.suggestionDismissed(live)).toBe(false);
+    ParentalControlService.setSuggestionsDismissed([live], true);
+
+    // Unlocking every group of a source keeps what the parent reviewed.
+    ParentalControlService.clearSourceRules('vod', 'a2');
+    ParentalControlService.clearSourceRules('live', 'p1', ['ch1']);
+    expect(ParentalControlService.suggestionDismissed(other)).toBe(true);
+    expect(ParentalControlService.suggestionDismissed(live)).toBe(true);
+    expect(ParentalControlService.aiSuggestion(other)).toBe('mature-low');
+
+    // Removing the source drops them.
+    const remaining = sources.filter(entry => entry.id !== 'a2');
+    storage.playlists = remaining;
+    ParentalControlService.reviewChangedSources(sources, remaining);
+    expect(ParentalControlService.suggestionDismissed(other)).toBe(false);
+    expect(ParentalControlService.aiSuggestion(other)).toBeNull();
+    expect(ParentalControlService.suggestionDismissed(live)).toBe(true);
+    expect(storage.config!.dismissedSuggestions).toEqual([live]);
+
+    ParentalControlService.setAiSuggestions([vod], { [vod]: 'adult-low' });
+    ParentalControlService.clearRules();
+    expect(ParentalControlService.suggestionDismissed(live)).toBe(false);
+    expect(ParentalControlService.aiSuggestion(vod)).toBeNull();
+  });
+
+  it('drops suggestions of a source removed while the app was closed', () => {
+    const gone = parentalTargetKey({ kind: 'live-group', playlistId: 'p9', groupKey: 'g1' });
+    ParentalControlService.setSuggestionsDismissed([gone], true);
+    ParentalControlService.reload();
+    expect(ParentalControlService.suggestionDismissed(gone)).toBe(false);
+  });
+
+  it('loads a config saved without suggestion fields, dropping unknown verdicts', () => {
+    const saved = { ...storage.config! } as Partial<ParentalControlConfig>;
+    delete saved.dismissedSuggestions;
+    const a = parentalTargetKey({ kind: 'live-group', playlistId: 'p1', groupKey: 'a' });
+    const b = parentalTargetKey({ kind: 'live-group', playlistId: 'p1', groupKey: 'b' });
+    saved.aiSuggestions = { [a]: 'adult-high', [b]: 'unsafe' } as unknown as ParentalControlConfig['aiSuggestions'];
+    storage.config = saved as ParentalControlConfig;
+    ParentalControlService.reload();
+    expect(ParentalControlService.snapshot().dismissedSuggestions).toEqual([]);
+    expect(ParentalControlService.snapshot().aiSuggestions).toEqual({ [a]: 'adult-high' });
+    expect(ParentalControlService.configured).toBe(true);
   });
 
   it('guards removing only a source that owns a lock', async () => {
@@ -619,12 +683,12 @@ describe('ParentalControlService', () => {
     const listener = vi.fn();
     const unsubscribe = ParentalControlService.subscribe(listener);
     ParentalControlService.setItemRule(request().target, 'protect');
-    expect(listener).toHaveBeenLastCalledWith(false);
+    expect(listener).toHaveBeenLastCalledWith(false, false);
 
     ParentalControlService.setConcealMode('hide-locked');
-    expect(listener).toHaveBeenLastCalledWith(true);
+    expect(listener).toHaveBeenLastCalledWith(true, false);
     ParentalControlService.setItemRule(request().target, 'allow');
-    expect(listener).toHaveBeenLastCalledWith(true);
+    expect(listener).toHaveBeenLastCalledWith(true, false);
     expect(listener).toHaveBeenCalledTimes(3);
 
     ParentalControlService.setUnlockDuration('until-backgrounded');

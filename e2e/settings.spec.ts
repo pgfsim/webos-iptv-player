@@ -1,13 +1,63 @@
 import {
+  ageCachedPlaylist,
   liveLoaded,
-  test, expect, type Page, routePlaylist, routeLiveManifest, seedPlaylist, PLAYLIST_URL, enterTab, readUserDataStore,
+  test, expect, type Page, routePlaylist, routeLiveManifest, seedPlaylist, PLAYLIST_URL, enterTab, readUserDataStore, afterQueuedTasks, isChromium53,
 } from './helpers';
 import type { Locator } from '@playwright/test';
 import { seedXtream } from './fixtures/xtream';
+import ISO6391 from 'iso-639-1';
 
 // All Settings coverage: navigation, playlist save/removal, Xtream, and uploads.
 
 test.describe('Settings navigation', () => {
+  test('the category band slides one step and snaps on jumps, re-entry and essential motion', async ({ page }) => {
+    await page.goto('/');
+    const list = page.locator('.settings-nav-list');
+    await list.locator('[data-settings-target="general"]').hover();
+    const category = list.locator('[data-settings-target="general"]');
+    await expect(category).toHaveCSS('transition-property', 'transform');
+    await expect(category).toHaveCSS('transition-duration', '0.16s');
+    await expect(category).toHaveCSS('transition-delay', '0.18s');
+    await expect.poll(() => category.evaluate(el => new WebKitCSSMatrix(getComputedStyle(el).transform).m11))
+      .toBeCloseTo(1.03, 3);
+    const positions = await list.evaluate(root => {
+      const rows = root.querySelectorAll<HTMLElement>('.settings-nav-item');
+      const band = root.querySelector<HTMLElement>('.settings-nav-band')!;
+      const y = () => new WebKitCSSMatrix(getComputedStyle(band).transform).m42;
+      const hover = (i: number) => rows[i].dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+      const down = () => document.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, keyCode: 40 }));
+      // Sample in the input task: a stale start position must not pass by settling later.
+      down();
+      const start = rows[0].offsetTop;
+      const adjacent = y();
+      const moved = rows[1].classList.contains('focused');
+      rows[1].dispatchEvent(new CustomEvent('nav:unhover', { bubbles: true }));
+      hover(1);
+      const sameRowReentry = [y(), rows[1].offsetTop];
+      hover(3);
+      const jump = [y(), rows[3].offsetTop];
+      rows[3].dispatchEvent(new CustomEvent('nav:unhover', { bubbles: true }));
+      const hidden = getComputedStyle(band).opacity;
+      hover(4);
+      const reentry = [y(), rows[4].offsetTop];
+      document.documentElement.dataset.animation = 'essential';
+      down();
+      return { adjacent, start, moved, sameRowReentry, jump, hidden, reentry, essential: [y(), rows[5].offsetTop],
+        transition: getComputedStyle(band).transitionProperty,
+        rowTransition: getComputedStyle(rows[5]).transitionDuration,
+        shadow: getComputedStyle(rows[5]).boxShadow };
+    });
+    expect(positions.moved).toBe(true);
+    expect(positions.adjacent).toBe(positions.start);
+    for (const [actual, target] of [positions.sameRowReentry, positions.jump, positions.reentry, positions.essential]) {
+      expect(actual).toBe(target);
+    }
+    expect(positions.hidden).toBe('0');
+    expect(positions.transition).toBe('none');
+    expect(positions.rowTransition).toBe('0s');
+    expect(positions.shadow).toBe('none');
+  });
+
   test('the Settings tab on the channel list opens settings', async ({ page }) => {
     await routePlaylist(page);
     await seedPlaylist(page);
@@ -20,6 +70,35 @@ test.describe('Settings navigation', () => {
     await expect(page.locator('#view-settings')).toBeVisible();
     // The configured playlist URL is populated in the settings form.
     await expect(page.locator('.playlist-url').first()).toHaveValue(PLAYLIST_URL);
+  });
+
+  test('SubDL key input focus ring clears the settings scroll container edges', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.locator('#view-settings')).toBeVisible();
+
+    await page.locator('[data-settings-target="subtitles"]').click();
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('ArrowDown');
+    await expect(page.locator('#subdl-key')).toHaveClass(/focused/);
+
+    const clearance = await page.evaluate(() => {
+      const scroll = document.querySelector<HTMLElement>('.settings-scroll')!;
+      const input = document.querySelector<HTMLElement>('#subdl-key')!;
+      const s = scroll.getBoundingClientRect();
+      const i = input.getBoundingClientRect();
+      return {
+        left: i.left - s.left,
+        right: s.right - i.right,
+        top: i.top - s.top,
+        bottom: s.bottom - i.bottom,
+      };
+    });
+
+    // Focus glow is 20px outside the input border box; every side must clear it.
+    expect(clearance.left).toBeGreaterThanOrEqual(20);
+    expect(clearance.right).toBeGreaterThanOrEqual(20);
+    expect(clearance.top).toBeGreaterThanOrEqual(20);
+    expect(clearance.bottom).toBeGreaterThanOrEqual(20);
   });
 
   test('an open dropdown closes on an outside click or Back before leaving Settings', async ({ page }) => {
@@ -240,17 +319,17 @@ test.describe('Settings navigation', () => {
       document.body.appendChild(liveBadge);
       const motionFixtures = document.createElement('div');
       motionFixtures.innerHTML = `
-        <div class="channel-item"></div>
         <span class="playing-indicator"></span>
         <div class="search-history-scrim"></div>
         <div class="search-history-panel"></div>
         <div class="epg-programme-item state-live"></div>
-        <div class="player-sidebar visible channels-only">
+        <div class="player-sidebar visible channels-only group-picker-hint">
           <div class="sidebar-picker-arrow"><svg></svg></div>
-          <div class="sidebar-ch-item">
+          <div class="sidebar-ch-item focused">
             <div class="ch-name"><span class="ch-name-text scrolling"></span></div>
             <div class="ch-now"><span class="ch-now-text scrolling"></span></div>
           </div>
+          <div class="row-focus-layer"><i class="row-focus-band sidebar-focus-band"></i></div>
         </div>
       `;
       document.body.appendChild(motionFixtures);
@@ -259,9 +338,7 @@ test.describe('Settings navigation', () => {
           .transitionDuration),
         search: seconds(getComputedStyle(document.querySelector('.tab-bar-search-input')!)
           .transitionDuration),
-        channelRow: seconds(getComputedStyle(motionFixtures.querySelector('.channel-item')!)
-          .transitionDuration),
-        sidebarRow: seconds(getComputedStyle(motionFixtures.querySelector('.sidebar-ch-item')!)
+        sidebarBand: seconds(getComputedStyle(motionFixtures.querySelector('.sidebar-focus-band')!)
           .transitionDuration),
         liveBadge: getComputedStyle(liveBadge).animationName,
         playingIndicator: getComputedStyle(
@@ -293,14 +370,13 @@ test.describe('Settings navigation', () => {
     });
     expect(durations.search.every(value => value <= 0.000001)).toBe(true);
     expect(durations.button.some(value => value >= 0.1)).toBe(true);
-    expect(durations.channelRow.every(value => value <= 0.000001)).toBe(true);
-    expect(durations.sidebarRow.every(value => value <= 0.000001)).toBe(true);
+    expect(durations.sidebarBand.every(value => value <= 0.000001)).toBe(true);
     expect(durations.liveBadge).toBe('liveBadgeDotPulse');
     expect(durations.playingIndicator).toBe('none');
     expect(durations.historyScrim).toBe('none');
     expect(durations.historyPanel).toBe('none');
     expect(durations.epgLiveRail).toBe('epgRailPulse');
-    expect(durations.groupPicker).toBe('group-picker-nudge');
+    expect(durations.groupPicker).toBe('none');
     expect(durations.channelMarquee).toBe('marquee-bounce');
     expect(durations.programmeMarquee).toBe('marquee-bounce');
 
@@ -308,23 +384,19 @@ test.describe('Settings navigation', () => {
     await expect(page.locator('html')).toHaveAttribute('data-animation', 'essential');
   });
 
-  test('Reduced mode keeps list focus, the playing pulse, and the history fade', async ({ page }) => {
+  test('Reduced mode keeps the playing pulse and the history fade', async ({ page }) => {
     await page.goto('/');
     await expect(page.locator('html')).toHaveAttribute('data-animation', 'reduced');
     const motion = await page.evaluate(() => {
       const fixtures = document.createElement('div');
       fixtures.innerHTML = `
-        <div class="channel-item"></div>
         <span class="playing-indicator"></span>
         <div class="search-history-scrim"></div>
         <div class="search-history-panel"></div>
-        <div class="player-sidebar"><div class="sidebar-ch-item"></div></div>
       `;
       document.body.appendChild(fixtures);
       const style = (selector: string) => getComputedStyle(fixtures.querySelector(selector)!);
       const result = {
-        channelRow: style('.channel-item').transitionDuration,
-        sidebarRow: style('.sidebar-ch-item').transitionDuration,
         playingIndicator: style('.playing-indicator').animationName,
         historyScrim: style('.search-history-scrim').animationName,
         historyPanel: style('.search-history-panel').animationName,
@@ -332,8 +404,6 @@ test.describe('Settings navigation', () => {
       fixtures.remove();
       return result;
     });
-    expect(motion.channelRow).toBe('0.2s');
-    expect(motion.sidebarRow).toBe('0.2s');
     expect(motion.playingIndicator).toBe('pulse');
     expect(motion.historyScrim).toBe('search-history-in');
     expect(motion.historyPanel).toBe('search-history-in');
@@ -355,7 +425,9 @@ test.describe('Settings navigation', () => {
         supported: typeof document.documentElement.style.scrollBehavior === 'string',
         value: getComputedStyle(element).scrollBehavior,
       }));
-      if (policy.supported) expect(policy.value).toBe(expected);
+      // The simulation removes post-53 CSSOM, so only the attribute is checked there.
+      expect(policy.supported).toBe(!isChromium53());
+      if (!isChromium53()) expect(policy.value).toBe(expected);
     }
   });
 
@@ -482,11 +554,11 @@ test.describe('Settings navigation', () => {
     await expect(page.locator('#view-settings')).toBeVisible();
     await page.locator('#cancel-settings').click();
 
-    // Give the document-level deferred select (setTimeout 0) a chance to fire,
-    // then assert we still land on the channel list rather than the player.
-    // Before the fix, that second select fired on the channels view and played
-    // the focused channel.
-    await page.waitForTimeout(50);
+    // Let the document-level deferred select (setTimeout 0) fire, then assert
+    // we still land on the channel list rather than the player. Before the fix,
+    // that second select fired on the channels view and played the focused
+    // channel.
+    await afterQueuedTasks(page);
     await liveLoaded(page);
     await expect(page.locator('#view-player')).toBeHidden();
     await expect(page.locator('#view-settings')).toBeHidden();
@@ -641,7 +713,7 @@ test.describe('Settings navigation', () => {
   });
 
   test('keeps every localized sidebar label on one line', async ({ page }) => {
-    const locales = ['en', 'de', 'es', 'fr', 'it', 'pt-BR', 'ru', 'uk', 'zh-CN'];
+    const locales = ['en', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'uk', 'zh-CN'];
     await page.goto('/');
 
     for (const locale of locales) {
@@ -668,6 +740,106 @@ test.describe('Settings navigation', () => {
       expect(result.bad, locale).toEqual([]);
       expect(result.width, locale).toBeGreaterThanOrEqual(252);
       expect(result.width, locale).toBeLessThanOrEqual(328);
+    }
+  });
+
+  test('keeps every localized sidebar label inside the sidebar at text sizes 80 and 150', async ({ page }) => {
+    const locales = ['en', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'uk', 'zh-CN'];
+    await page.route('http://127.0.0.1:9999/info', (r) => r.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ip: '192.168.100.200',
+        port: 9999,
+        setupUrl: 'http://192.168.100.200:9999/?token=abc123',
+        manualUrl: 'http://192.168.100.200:9999',
+        pairingCode: '1234',
+      }),
+    }));
+    await page.route('http://127.0.0.1:9999/uploads', (r) => r.fulfill({
+      status: 200, contentType: 'application/json', body: '[]',
+    }));
+    await page.route('http://127.0.0.1:9999/setup-state', (r) => r.fulfill({
+      status: 200, contentType: 'application/json', body: '{"updated":true}',
+    }));
+    await page.addInitScript(() => {
+      class FakePalmServiceBridge {
+        onservicecallback: ((message: string) => void) | null = null;
+        call(uri: string): void {
+          const method = uri.slice(uri.lastIndexOf('/') + 1);
+          const response = method === 'start'
+            ? { running: true, port: 9999 }
+            : method === 'serviceEvents'
+              ? { subscribed: true }
+              : { returnValue: false, errorText: 'unmocked: ' + method };
+          setTimeout(() => this.onservicecallback?.(JSON.stringify(response)), 0);
+        }
+        cancel(): void { this.onservicecallback = null; }
+      }
+      (window as unknown as { PalmServiceBridge?: unknown }).PalmServiceBridge = FakePalmServiceBridge;
+    });
+    await page.goto('/');
+
+    for (const size of ['80', '150'] as const) {
+      for (const locale of locales) {
+        const tag = `${locale}@${size}`;
+        await page.evaluate(([loc, sz]) => {
+          localStorage.setItem('iptv_locale', JSON.stringify(loc));
+          localStorage.setItem('iptv_text_size', JSON.stringify(sz));
+        }, [locale, size]);
+        await page.reload();
+        await expect(page.locator('html')).toHaveAttribute('lang', locale);
+        await expect(page.locator('#setup-info .setup-url')).toBeVisible();
+
+        const result = await page.locator('#view-settings').evaluate((view) => {
+          const sidebar = view.querySelector<HTMLElement>('.settings-sidebar')!;
+          const title = sidebar.querySelector<HTMLElement>('.settings-title')!;
+          const bad = Array.from(sidebar.querySelectorAll<HTMLElement>(
+            '.settings-nav-item, .settings-nav-help-row'))
+            .filter((item) => {
+              const label = item.lastElementChild;
+              if (!label) return true;
+              const range = document.createRange();
+              range.selectNodeContents(label);
+              const innerRight = item.getBoundingClientRect().right
+                - parseFloat(getComputedStyle(item).paddingRight);
+              return range.getClientRects().length !== 1
+                || item.scrollWidth > item.clientWidth
+                || label.getBoundingClientRect().right > innerRight + 0.5;
+            })
+            .map((item) => item.textContent?.trim() ?? '');
+          const dropdown = view.querySelector<HTMLElement>('#app-language')!.getBoundingClientRect();
+          const device = view.querySelector<HTMLElement>('.settings-general-device')!;
+          const deviceRight = device.getBoundingClientRect().right;
+          const setupUrl = device.querySelector<HTMLElement>('.setup-url')!;
+          const urlRange = document.createRange();
+          urlRange.selectNodeContents(setupUrl);
+          const deviceOverflow = Array.from(device.querySelectorAll<HTMLElement>(
+            '.setup-qr, .setup-url, .setup-pairing-code'))
+            .filter((el) => el.getBoundingClientRect().right > deviceRight + 0.5)
+            .map((el) => el.className);
+          const preview = view.querySelector<HTMLElement>('.theme-swatch-preview')!;
+          const previewInnerRight = preview.getBoundingClientRect().right
+            - parseFloat(getComputedStyle(preview).paddingRight);
+          const lastTab = preview.querySelector<HTMLElement>('.tsp-tab:last-child')!;
+          const swatchTabOverflow = Math.round(lastTab.getBoundingClientRect().right - previewInnerRight);
+          return {
+            bad,
+            titleOverflow: title.scrollWidth - title.clientWidth,
+            dropdownOverlap: Math.round(dropdown.right - device.getBoundingClientRect().left),
+            deviceOverflow,
+            urlLines: urlRange.getClientRects().length,
+            swatchTabOverflow,
+          };
+        });
+
+        expect(result.bad, tag).toEqual([]);
+        expect(result.titleOverflow, tag).toBeLessThanOrEqual(0);
+        expect(result.dropdownOverlap, tag).toBeLessThanOrEqual(0);
+        expect(result.deviceOverflow, tag).toEqual([]);
+        expect(result.urlLines, tag).toBe(1);
+        expect(result.swatchTabOverflow, tag).toBeLessThanOrEqual(0);
+      }
     }
   });
 
@@ -715,7 +887,7 @@ test.describe('Settings navigation', () => {
     }
   });
 
-  test('lays out the 15 theme swatches across three full rows', async ({ page }) => {
+  test('lays out the 17 theme swatches and the New theme tile five per row', async ({ page }) => {
     await page.goto('/');
     await page.locator('[data-settings-target="appearance"]').click();
 
@@ -728,7 +900,77 @@ test.describe('Settings navigation', () => {
       return Array.from(rows.values());
     });
 
-    expect(rowCounts).toEqual([5, 5, 5]);
+    expect(rowCounts).toEqual([5, 5, 5, 3]);
+
+    // The plus sits centered over the tile's art on every engine.
+    const tile = page.locator('[data-theme-new]');
+    const art = await tile.locator('.theme-swatch-new-art').boundingBox();
+    const plus = await tile.locator('.theme-swatch-new-icon svg').boundingBox();
+    expect(Math.abs((plus!.x + plus!.width / 2) - (art!.x + art!.width / 2))).toBeLessThan(1);
+    expect(Math.abs((plus!.y + plus!.height / 2) - (art!.y + art!.height / 2))).toBeLessThan(1);
+  });
+
+  test('makes a custom theme with the remote and keeps it from first paint', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('[data-settings-target="appearance"]').click();
+    await page.locator('[data-theme-new]').click();
+    await page.mouse.move(1, 1);
+    const editor = page.locator('.theme-editor');
+    const accentRow = editor.locator('[data-color-seed="accent"]');
+    await expect(accentRow).toHaveClass(/focused/);
+
+    await page.keyboard.press('Enter');
+    const picker = page.locator('.theme-color-picker');
+    await expect(picker).toBeVisible();
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    const chosen = await picker.locator('.theme-picker-cell.active').getAttribute('data-color');
+    expect(chosen).toMatch(/^#[0-9a-f]{6}$/);
+    await page.keyboard.press('Escape');
+    await expect(picker).toBeHidden();
+    await expect(accentRow).toHaveClass(/focused/);
+    await expect(accentRow.locator('.theme-editor-hex')).toHaveText(chosen!.toUpperCase());
+
+    // Only the preview pane takes the draft; the app keeps its theme.
+    const accentOf = (selector: string) => page.locator(selector).first()
+      .evaluate(el => getComputedStyle(el).getPropertyValue('--accent').trim());
+    const draftAccent = await accentOf('.theme-editor-preview');
+    expect(draftAccent).not.toBe(await accentOf('html'));
+
+    await editor.locator('[data-theme-save]').click();
+    await expect(editor).toBeHidden();
+    // The swatch the closed editor uncovered under the pointer previews until it moves.
+    await page.mouse.move(1, 1);
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toMatch(/^custom-[a-z0-9]+$/);
+    const id = await page.evaluate(() => document.documentElement.dataset.theme);
+    expect(await accentOf('html')).toBe(draftAccent);
+    // A reopened editor starts again from its top, wherever the last one scrolled.
+    await page.locator('[data-theme-action="edit"]').click();
+    const list = editor.locator('.theme-editor-list');
+    await list.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await page.keyboard.press('Escape');
+    await expect(editor).toBeHidden();
+    await page.locator('[data-theme-action="edit"]').click();
+    expect(await list.evaluate(el => el.scrollTop)).toBe(0);
+    await page.keyboard.press('Escape');
+    await expect(editor).toBeHidden();
+    await page.locator('#save-settings').click();
+
+    await page.reload();
+    await expect(page.locator('#custom-theme-rules')).toBeAttached();
+    expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe(id);
+    expect(await accentOf('html')).toBe(draftAccent);
+  });
+
+  test('outlines a changed choice in the preview without moving it', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('[data-settings-target="appearance"]').click();
+    await page.locator('[data-theme-new]').click();
+    const glass = page.locator('.theme-editor-glass');
+    const before = await glass.boundingBox();
+    await page.locator('#te-overlayOpacity [data-value="100"]').click();
+    await expect(glass).toHaveClass(/theme-editor-flash/);
+    expect(await glass.boundingBox()).toEqual(before);
   });
 
   test('selects and saves Local proxy for HTTP headers', async ({ page }) => {
@@ -860,6 +1102,123 @@ test.describe('Settings hover under the tab bar', () => {
 });
 
 test.describe('Settings text fields', () => {
+  test('the remote can browse, search and select more subtitle languages', async ({ page }) => {
+    await page.goto('/');
+    await page.addStyleTag({ content: '#os-language-results button { transition: none; }' });
+    await page.locator('[data-settings-target="subtitles"]').click();
+    const menu = page.locator('#os-pref-lang');
+    await menu.locator('.dropdown-trigger').click();
+    const options = menu.locator('.dropdown-option');
+    const count = await options.count();
+    for (let i = 1; i < count; i++) await page.keyboard.press('ArrowDown');
+    await expect(options.last()).toHaveClass(/focused/);
+    await page.keyboard.press('Enter');
+    const field = page.locator('#os-language-search');
+    await expect(field).toHaveClass(/focused/);
+    const layout = await menu.evaluate(root => {
+      const box = (selector: string) => root.querySelector(selector)!.getBoundingClientRect();
+      const trigger = box('.dropdown-trigger');
+      const results = box('#os-language-results');
+      const cells = Array.from(root.querySelectorAll('[data-language-choice]'), el => el.getBoundingClientRect());
+      return {
+        trigger: [trigger.left, trigger.width],
+        boxes: ['.dropdown-menu', '#os-language-search', '#os-language-results'].map(selector => {
+          const rect = box(selector);
+          return [rect.left, rect.width];
+        }),
+        columns: new Set(cells.map(cell => cell.left)).size,
+        visible: cells.filter(cell => cell.top >= results.top && cell.bottom <= results.bottom).length,
+      };
+    });
+    expect(layout.trigger[1]).toBe(320);
+    for (const box of layout.boxes) expect(box).toEqual([layout.trigger[0], 960]);
+    expect(layout.columns).toBe(3);
+    expect(layout.visible).toBe(18);
+    const cells = menu.locator('[data-language-choice]');
+    await page.keyboard.press('ArrowDown');
+    await expect(cells.first()).toHaveClass(/focused/);
+    await page.keyboard.press('ArrowLeft');
+    await expect(cells.first()).toHaveClass(/focused/);
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('ArrowRight');
+    await expect(cells.nth(2)).toHaveClass(/focused/);
+    await page.keyboard.press('ArrowDown');
+    await expect(cells.nth(5)).toHaveClass(/focused/);
+    await page.keyboard.press('ArrowLeft');
+    await expect(cells.nth(4)).toHaveClass(/focused/);
+    await page.keyboard.press('ArrowUp');
+    await expect(cells.nth(1)).toHaveClass(/focused/);
+    expect(await page.locator('#os-language-results').evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+    await page.keyboard.press('ArrowUp');
+    await expect(field).toHaveClass(/focused/);
+    await page.keyboard.press('Enter');
+    await expect(field).toBeFocused();
+    const code = ISO6391.getCode('Dutch');
+    await page.keyboard.type('Dutch');
+    await expect(menu.locator(`[data-language-choice="${code}"]`)).toHaveText(ISO6391.getNativeName(code));
+    await page.keyboard.press('ArrowDown');
+    await expect(menu.locator(`[data-language-choice="${code}"]`)).toHaveClass(/focused/);
+    await page.keyboard.press('Enter');
+    await expect(field).toBeHidden();
+    await expect(menu.locator('.dropdown-current')).toHaveText(ISO6391.getNativeName(code));
+    await expect(menu.locator('.dropdown-trigger')).toHaveClass(/focused/);
+  });
+
+  test('large subtitle language names fit six even rows without widening the settings pane', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('iptv_text_size', JSON.stringify('150')));
+    await page.goto('/');
+    await page.locator('[data-settings-target="subtitles"]').click();
+    const menu = page.locator('#os-pref-lang');
+    await menu.locator('.dropdown-trigger').click();
+    await menu.locator('[data-dropdown-value="more"]').click();
+    const layout = await menu.evaluate(root => {
+      const pane = root.closest('.settings-scroll')!;
+      const field = root.querySelector('#os-language-search')!.getBoundingClientRect();
+      const results = root.querySelector('#os-language-results')!;
+      const box = results.getBoundingClientRect();
+      const cells = Array.from(results.querySelectorAll('[data-language-choice]'));
+      return {
+        heights: new Set(cells.map(cell => cell.clientHeight)).size,
+        clipped: cells.filter(cell => cell.scrollWidth > cell.clientWidth || cell.scrollHeight > cell.clientHeight)
+          .map(cell => cell.textContent),
+        visible: cells.filter(cell => cell.getBoundingClientRect().bottom <= box.bottom).length,
+        aligned: field.left === box.left && field.right === box.right && box.left === root.getBoundingClientRect().left,
+        inside: box.right <= pane.getBoundingClientRect().right && pane.scrollWidth <= pane.clientWidth,
+      };
+    });
+    expect(layout).toEqual({ heights: 1, clipped: [], visible: 18, aligned: true, inside: true });
+  });
+
+  test('the wide subtitle dropdown scrolls under its search field and Back keeps the preference', async ({ page }) => {
+    await page.goto('/');
+    await page.locator('[data-settings-target="subtitles"]').click();
+    const menu = page.locator('#os-pref-lang');
+    const trigger = menu.locator('.dropdown-trigger');
+    await trigger.click();
+    await menu.locator('[data-dropdown-value="more"]').click();
+    const field = page.locator('#os-language-search');
+    const results = page.locator('#os-language-results');
+    await field.hover();
+    await expect(field).toHaveClass(/focused/);
+    const top = await field.evaluate(el => el.getBoundingClientRect().top);
+    for (let i = 0; i < 8; i++) await page.keyboard.press('ArrowDown');
+    await expect(results.locator('[data-language-choice]').nth(21)).toHaveClass(/focused/);
+    await expect.poll(() => results.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    expect(await field.evaluate(el => el.getBoundingClientRect().top)).toBeCloseTo(top);
+    await page.keyboard.press('Escape');
+    await expect(trigger).toHaveClass(/focused/);
+    await expect(menu).toHaveAttribute('data-value', '');
+    await trigger.click();
+    await menu.locator('[data-dropdown-value="more"]').click();
+    await field.fill('Portuguese');
+    const choices = results.locator('[data-language-choice]');
+    await expect(choices).toHaveCount(3);
+    await choices.nth(2).click();
+    await expect(menu).toHaveAttribute('data-value', ISO6391.getCode('Portuguese'));
+    await expect(field).toBeHidden();
+  });
+
   test('OK on a field the pointer left only shows it', async ({ page }) => {
     await page.goto('/');
     await page.locator('[data-settings-target="subtitles"]').click();
@@ -1216,7 +1575,7 @@ test.describe('Settings playlists', () => {
   // Regression: a global document click handler fired a deferred "select" after
   // the clicked Remove button detached (its `.settings-view` ancestor gone, so
   // the guard missed it), deleting a second row — clicking Remove on row N wiped
-  // out N and N+1. waitForTimeout lets that deferred select fire.
+  // out N and N+1. afterQueuedTasks lets that deferred select fire.
   test.describe('playlist removal', () => {
     // Seed three playlists and stub their URLs so the app boots into the channel
     // list without real network.
@@ -1249,7 +1608,7 @@ test.describe('Settings playlists', () => {
       await seedThree(page);
       await openSettings(page);
       await page.locator('.remove-playlist').first().click();
-      await page.waitForTimeout(200);
+      await afterQueuedTasks(page);
       expect(await names(page)).toEqual(['Playlist 2', 'Playlist 4']);
     });
 
@@ -1257,7 +1616,7 @@ test.describe('Settings playlists', () => {
       await seedThree(page);
       await openSettings(page);
       await page.locator('.remove-playlist').nth(1).click();
-      await page.waitForTimeout(200);
+      await afterQueuedTasks(page);
       expect(await names(page)).toEqual(['Playlist 1', 'Playlist 4']);
     });
 
@@ -1268,7 +1627,7 @@ test.describe('Settings playlists', () => {
       await openSettings(page);
       for (let i = 0; i < 3; i++) {
         await page.locator('.remove-playlist').first().click();
-        await page.waitForTimeout(150);
+        await afterQueuedTasks(page);
       }
       await expect(page.locator('.playlist-name')).toHaveCount(0);
       await expect(page.locator('#playlist-entries .empty-hint')).toBeVisible();
@@ -1461,8 +1820,8 @@ test.describe('Settings Xtream live categories', () => {
     });
   }
 
-  function seedAccount(page: Page, liveCategories?: unknown): Promise<void> {
-    return page.addInitScript((filter) => {
+  async function seedAccount(page: Page, liveCategories?: unknown): Promise<void> {
+    await page.addInitScript((filter) => {
       if (localStorage.getItem('iptv_playlists')) return;
       localStorage.setItem('iptv_playlists', JSON.stringify([{
         id: 'x1',
@@ -1632,6 +1991,8 @@ test.describe('Settings Xtream live categories', () => {
       .find(record => record.key === 'live-categories:x1')?.value.knownIds)
       .toEqual(['c1', 'c2']);
 
+    // Fetch the changed catalog on reload even if the first cache write already finished.
+    await ageCachedPlaylist(page);
     count = 3;
     await page.reload();
     await expect(channels(page)).toHaveCount(1);
@@ -1670,7 +2031,7 @@ test.describe('Settings Xtream live categories', () => {
 });
 
 test.describe('Settings upload', () => {
-  test('Settings shows an uploaded playlist after a serviceEvents upload notification', async ({ page }) => {
+  test('Settings and Live update after a serviceEvents upload notification', async ({ page }) => {
     // End-to-end coverage for the push-driven upload refresh flow:
     //   service POST /uploads succeeds → service broadcasts Luna `serviceEvents`
     //   → app's subscription onSuccess fires → settings.refreshUploads() →
@@ -1702,7 +2063,7 @@ test.describe('Settings upload', () => {
         body: JSON.stringify({
           ip: '192.168.1.2',
           port: 9999,
-          setupUrl: 'http://192.168.1.2:9999/setup?token=abc123',
+          setupUrl: 'http://192.168.1.2:9999/?token=abc123',
           manualUrl: 'http://192.168.1.2:9999',
           pairingCode: '1234',
         }),
@@ -1762,11 +2123,13 @@ test.describe('Settings upload', () => {
       win.PalmServiceBridge = FakePalmServiceBridge;
     });
 
+    await routePlaylist(page);
     await seedPlaylist(page);
     await page.goto('/');
 
     // Boots into channels from the seeded URL playlist.
     await liveLoaded(page);
+    await expect(page.locator('.channel-main .channel-item')).toHaveCount(2);
 
     // Open settings via the tab bar; the upload list starts empty.
     await enterTab(page, 'settings');
@@ -1779,7 +2142,14 @@ test.describe('Settings upload', () => {
       id: 'channel-one', name: 'Channel One', count: 2, createdAt: Date.now(),
       url: 'http://127.0.0.1:9999/uploads/channel-one.m3u',
     }];
-    await page.evaluate(() => (window as unknown as { __triggerUploadPush__: () => void }).__triggerUploadPush__());
+    let uploadedChannels = '#EXTINF:-1,Alpha\nhttp://host/a\n#EXTINF:-1,Bravo\nhttp://host/b';
+    await page.route(uploads[0].url, route => route.fulfill({
+      contentType: 'application/x-mpegurl',
+      body: `#EXTM3U\n${uploadedChannels}`,
+    }));
+    const push = () => page.evaluate(() =>
+      (window as unknown as { __triggerUploadPush__: () => void }).__triggerUploadPush__());
+    await push();
 
     // Settings re-morphs #upload-entries from the new /uploads response. No
     // navigation, no manual refresh. Label appends the channel count from the
@@ -1796,13 +2166,97 @@ test.describe('Settings upload', () => {
       ]),
     );
 
-    // A second push that drops the upload also flows through (covers the
+    await expect(page.locator('#view-settings')).toBeVisible();
+    await enterTab(page, 'live');
+    const channels = page.locator('.channel-main .channel-item');
+    await expect(channels).toHaveCount(4);
+    await expect(channels).toContainText(['Alpha', 'Bravo']);
+
+    // Replacing the same file keeps its ID, URL and channel count.
+    await liveLoaded(page);
+    await page.keyboard.press('ArrowDown');
+    for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowDown');
+    const focused = page.locator('.channel-main .channel-item.focused');
+    await expect(focused).toContainText('Bravo');
+    uploadedChannels = '#EXTINF:-1,Bravo\nhttp://host/b\n#EXTINF:-1,Charlie\nhttp://host/c';
+    uploads[0].createdAt++;
+    await push();
+    await expect(channels).toContainText(['Bravo', 'Charlie']);
+    await liveLoaded(page);
+    await expect(focused).toContainText('Bravo');
+
+    // The new first row shares Bravo's URL but requires different headers.
+    uploadedChannels = '#EXTINF:-1,Delta\n#EXTVLCOPT:http-user-agent=Agent 1\nhttp://host/b\n'
+      + '#EXTINF:-1,Bravo\nhttp://host/b';
+    uploads[0].createdAt++;
+    await push();
+    await expect(channels).toContainText(['Delta', 'Bravo']);
+    await liveLoaded(page);
+    await expect(focused).toContainText('Bravo');
+    await enterTab(page, 'settings');
+
+    // A push that drops the upload also flows through (covers the
     // "delete in the setup page's M3U section" case → DELETE /uploads/:id fires
     // onChange too).
     uploads = [];
-    await page.evaluate(() => (window as unknown as { __triggerUploadPush__: () => void }).__triggerUploadPush__());
+    await push();
     await expect(page.locator('#upload-entries .settings-row')).toHaveCount(0);
     await expect(page.locator('#upload-entries .empty-hint')).toBeVisible();
+  });
+});
+
+test.describe('Settings phone AI changes', () => {
+  test('a phone AI change while Reminders is open is not saved over on return', async ({ page }) => {
+    let actions: unknown[] = [];
+    await page.route('http://127.0.0.1:9999/uploads', (route) => route.fulfill({ json: [] }));
+    await page.route('http://127.0.0.1:9999/info', (route) => route.fulfill({ status: 404, body: '' }));
+    await page.route('http://127.0.0.1:9999/setup-state', (route) => route.fulfill({ json: { updated: true } }));
+    await page.route('http://127.0.0.1:9999/setup-actions', (route) => route.fulfill({ json: actions }));
+    await page.route('http://127.0.0.1:9999/setup-actions/*', (route) => {
+      actions = [];
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.addInitScript(() => {
+      type Cb = (data: unknown) => void;
+      const win = window as unknown as { PalmServiceBridge?: unknown; __push__?: (data: unknown) => void };
+      const callbacks: Cb[] = [];
+      win.__push__ = (data) => callbacks.forEach((cb) => cb(data));
+      class FakePalmServiceBridge {
+        onservicecallback: ((message: string) => void) | null = null;
+        private respond(response: unknown): void {
+          setTimeout(() => this.onservicecallback?.(JSON.stringify(response)), 0);
+        }
+        call(uri: string): void {
+          const method = uri.slice(uri.lastIndexOf('/') + 1);
+          if (method === 'start') this.respond({ running: true, port: 9999 });
+          else if (method === 'serviceEvents') {
+            this.respond({ subscribed: true });
+            callbacks.push((data) => this.onservicecallback?.(JSON.stringify(data)));
+          } else this.respond({ returnValue: true });
+        }
+        cancel(): void {
+          this.onservicecallback = null;
+        }
+      }
+      win.PalmServiceBridge = FakePalmServiceBridge;
+      localStorage.setItem('iptv_llm', JSON.stringify({ baseUrl: 'http://host:8080/v1', model: 'm1' }));
+    });
+    await seedPlaylist(page);
+    await page.goto('/');
+    await liveLoaded(page);
+    await enterTab(page, 'settings');
+    await page.locator('#manage-reminders').click();
+    await expect(page.locator('#view-reminders')).toBeVisible();
+
+    actions = [{ id: 1, type: 'ai', baseUrl: 'http://host:8080/v1', model: 'm2' }];
+    await page.evaluate(() => (window as unknown as { __push__: (d: unknown) => void }).__push__({ event: 'setup-changed' }));
+    await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('iptv_llm') || '{}').model)).toBe('m2');
+
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#view-settings')).toBeVisible();
+    await expect(page.locator('#ai-model')).toHaveValue('m2');
+    await page.locator('#save-settings').click();
+    await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('iptv_llm') || '{}').model)).toBe('m2');
   });
 });
 
@@ -1820,7 +2274,7 @@ test.describe('Settings phone setup card', () => {
         call(uri: string): void {
           const method = uri.slice(uri.lastIndexOf('/') + 1);
           const response = method === 'start'
-            ? { returnValue: true, port: 8890 }
+            ? { returnValue: true, running: true, port: 8890 }
             : { returnValue: true };
           this.onservicecallback?.(JSON.stringify(response));
         }
@@ -1839,7 +2293,7 @@ test.describe('Settings phone setup card', () => {
       body: JSON.stringify({
         ip: '10.0.0.2',
         port: 8890,
-        setupUrl: 'http://10.0.0.2:8890/setup',
+        setupUrl: 'http://10.0.0.2:8890/?token=abc123',
         manualUrl: 'http://10.0.0.2:8890',
         pairingCode: '123456',
       }),
@@ -1860,5 +2314,42 @@ test.describe('Settings phone setup card', () => {
 
     expect(layout.gap).toBe(24);
     expect(layout.centerOffset).toBe(0);
+  });
+});
+
+test.describe('Settings multilingual search', () => {
+  const ringIn = (page: Page) => page.evaluate(() => {
+    const ring = document.querySelector('#view-settings .focused');
+    return ring?.closest('[id]')?.id ?? null;
+  });
+
+  test('the D-pad reaches the toggle from the daily limits, turns it on, and leaves it again', async ({ page }) => {
+    await seedPlaylist(page);
+    await routePlaylist(page);
+    await routeLiveManifest(page);
+    await page.goto('/');
+    await liveLoaded(page);
+    await enterTab(page, 'settings');
+    const limit = page.locator('#ai-daily-tokens');
+    await limit.scrollIntoViewIfNeeded();
+    await limit.hover();
+
+    await page.keyboard.press('ArrowDown');
+    expect(await ringIn(page)).toBe('ai-search-expansion');
+    await page.keyboard.press('ArrowLeft');
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#ai-search-expansion .toggle-option.active')).toHaveAttribute('data-value', 'on');
+    await expect.poll(() => rings(page)).toHaveLength(1);
+
+    await page.keyboard.press('ArrowDown');
+    expect(await ringIn(page)).not.toBe('ai-search-expansion');
+    await page.keyboard.press('ArrowUp');
+    expect(await ringIn(page)).toBe('ai-search-expansion');
+    await page.keyboard.press('ArrowUp');
+    expect(await ringIn(page)).toBe('ai-daily-tokens');
+
+    await page.locator('#save-settings').click();
+    await expect.poll(() => page.evaluate(() =>
+      JSON.parse(localStorage.getItem('iptv_llm') || '{}').features?.['search-expansion'])).toBe(true);
   });
 });

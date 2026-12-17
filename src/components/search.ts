@@ -1,34 +1,21 @@
 import type { Action, CatchupInfo, Channel, PlaylistEntry, Programme, VodItem, SeriesItem } from '../types';
 import { SpatialNav, isFocusMove } from '../navigation/spatial-nav';
 import { Focus, type FocusScope } from '../navigation/focus-scope';
-import { html, raw } from '../utils/dom';
+import { InputMode } from '../navigation/input-mode';
+import { fontScale, html, inShownView, raw, type Safe } from '../utils/dom';
+import { liveSource, ProgramTranslation, programTitle, programView } from './program-translation';
 import { channelLockBadge, seriesLockBadge, vodLockBadge } from './parental-badge';
 import { morph } from '../utils/morph';
 import { PlaylistService } from '../services/playlist-service';
 import { EpgService } from '../services/epg-service';
 import { ReminderService } from '../services/reminder-service';
 import { StorageService } from '../services/storage-service';
+import { catchupProgramme, findCatchupProgress } from '../utils/catchup-progress';
 import { XtreamArchiveService } from '../services/xtream-archive';
-import { persistSearchIndexes } from '../services/search-index-store';
-import {
-  getSearchCatalogExpiresAt,
-  loadAllSeries,
-  loadAllVodStreams,
-  loadSeriesCategories,
-  loadVodCategories,
-  onCatalogListRefreshed,
-  syncAllSeries,
-  syncAllVodStreams,
-} from '../services/xtream-catalog';
-import { sameCatalogConcealment, type CatalogConcealment } from '../utils/catalog-concealment';
-import { hasArabicScript } from '../utils/arabic-text';
-import {
-  prepareNameSearchItems,
-  prepareSearchItems,
-  rankPreparedNamesTopK,
-  rankPreparedTopK,
-} from '../utils/channel-search';
-import { channelKey, legacyChannelKey } from '../utils/channel';
+import { catchupNeedsId, hasCatchup } from '../utils/catchup-url';
+import { SearchQueryExpansion } from './search-query-expansion';
+import { expansionQuery } from '../services/search-expansion';
+import { channelExactStreamKey, channelKey } from '../utils/channel';
 import { formatDayLabel, formatTime } from '../utils/time';
 import { showToast } from './toast';
 import { CatchupResumePrompt } from './catchup-resume-prompt';
@@ -37,42 +24,54 @@ import { createLogger } from '../utils/logger';
 import { t } from '../i18n';
 import { VirtualList } from '../utils/virtual-list';
 import { VirtualScrollGuard, type VirtualScrollAxis } from '../utils/virtual-scroll';
-import { runInFrameSlices } from '../utils/frame-slices';
-import {
-  appWorkerGeneration,
-  retainAppWorker,
-  runAppWorkerTask,
-} from '../workers/app-worker-client';
 import {
   catalogParentalRequest,
-  isSeriesConcealed,
-  isVodConcealed,
   liveParentalRequest,
   ParentalControlService,
 } from '../services/parental-control';
-import type {
-  SearchCachedNames,
-  SearchCacheRecord,
-  SearchCatalogRecord,
-  SearchIndexChunk,
-  SearchIndexRequest,
-  SearchIndexSource,
-  SearchQueryRequest,
-  SearchQueryResponse,
-} from '../workers/tasks';
+import type { SearchQueryResponse } from '../workers/tasks';
+import { LlmService } from '../services/llm/llm-service';
+import { LlmError } from '../services/llm/client';
 import {
-  cachedChannelsRequest,
-  cachedNamesRequest,
-  channelDocument,
-  ProgrammeRuns,
-  sampleDocuments,
-  selectCatalogItems,
-} from './search-cache-source';
+  askSearch,
+  SEARCH_ASK_FEATURE,
+  type AskFilter,
+  type AskType,
+} from '../services/ask-search/ask-query';
+import { askPlan, askWeekday, askWindows } from '../services/ask-search/time-window';
+import {
+  askCatalogCategories,
+  unlockedCategories,
+  type AskCatalogCategories,
+} from '../services/ask-search/catalog-source';
+import { AI_ICON } from './icons';
+import { genreLabel, programGenre } from '../services/program-genres';
+import {
+  SearchSession,
+  type ProgramResult,
+  type ResultLists,
+} from '../services/search/search-engine';
 
 const log = createLogger('Search');
 const SEARCH_LIST_VIEWPORT = 420;
 const SEARCH_RAIL_VIEWPORT = 1760;
 const SEARCH_ROW_OVERSCAN = 6;
+// A program row's height, as `.search-program-row` sets it in css/search.css,
+// plus the 8px gap to the next row: the part that grows with the text size,
+// and the part that doesn't.
+const SEARCH_PROGRAM_ROW_TEXT = 69;
+const SEARCH_PROGRAM_ROW_FIXED = 40;
+
+// The guide's category, else the AI model's genre behind the AI mark.
+function programGenreText(programme: Programme): Safe | string {
+  if (programme.category) return html` · ${programme.category}`;
+  const genre = programGenre(programme);
+  return genre ? html` · <span class="ai-icon">${raw(AI_ICON)}</span>${genreLabel(genre)}` : '';
+}
+
+function programRowStride(scale: number): number {
+  return SEARCH_PROGRAM_ROW_FIXED + SEARCH_PROGRAM_ROW_TEXT * scale;
+}
 const SEARCH_RAIL_OVERSCAN = 4;
 
 export interface SearchHandlers {
@@ -85,206 +84,46 @@ export interface SearchHandlers {
   onOpenSeries: (account: PlaylistEntry, series: SeriesItem) => void;
 }
 
-interface ProgramResult {
-  channel: Channel;
-  channelIndex: number;
-  programme: Programme;
+// The result the remote was on, by what it shows rather than where it sat:
+// a channel's or programme's place in the list can change while Search is away.
+interface FocusTarget {
+  key: string;
+  // The result's data-focus-id: null when it had none, as for the AI action.
+  id: string | null;
 }
 
-function programDocument(result: ProgramResult): string[] {
-  return [
-    result.programme.title,
-    result.programme.category,
-    result.programme.description,
-    result.channel.name,
-    result.channel.group,
-  ];
-}
-
-type CatalogLoadResult<T> =
-  | { ok: true; data: T }
-  | { ok: false; error: unknown };
-
-interface CatalogSources {
-  movies: boolean;
-  series: boolean;
-}
-
-// Sources still on their way to the worker in this session.
-interface PendingIndex {
-  channels: boolean;
-  programmes: boolean;
-  catalog: boolean;
-}
-
-interface SourcePost {
-  id: number;
-  // Settles once this post stops sending chunks.
-  sent: Promise<void>;
-  result: Promise<boolean>;
-}
-
-function nextFrame(): Promise<void> {
-  return new Promise(resolve => requestAnimationFrame(() => resolve()));
-}
-
-function captureCatalogLoad<T>(promise: Promise<T>): Promise<CatalogLoadResult<T>> {
-  return promise.then(
-    (data) => ({ ok: true, data }),
-    (error: unknown) => ({ ok: false, error }),
-  );
-}
-
-// A catalog the worker holds as a record: an empty list stands in for it, so
-// identity checks still see a change, and answers carry the ranked items.
-const recordLists = new WeakSet<unknown[]>();
-
-function recordList<T>(): T[] {
-  const list: T[] = [];
-  recordLists.add(list);
-  return list;
-}
-
-function isRecordList(list: unknown[]): boolean {
-  return recordLists.has(list);
-}
-
-function sameCatalogRecord(left: SearchCatalogRecord | null, right: SearchCatalogRecord): boolean {
-  return !!left && left.record.store === right.record.store && left.record.key === right.record.key
-    && left.record.timestamp === right.record.timestamp
-    && sameCatalogConcealment(left.concealment, right.concealment);
-}
-
-type CatalogSourceLoad<T> = { record: SearchCacheRecord; data: null } | { record: null; data: T[] };
-
-// The synced record when the worker can hold the catalog, else the list.
-async function loadCatalogSource<T>(
-  account: PlaylistEntry,
-  signal: AbortSignal,
-  sync: (account: PlaylistEntry, signal: AbortSignal) => Promise<SearchCacheRecord | null>,
-  load: (account: PlaylistEntry, signal: AbortSignal) => Promise<T[]>,
-): Promise<CatalogSourceLoad<T>> {
-  const record = await sync(account, signal);
-  return record ? { record, data: null } : { record: null, data: await load(account, signal) };
-}
-
-// "Hide Arabic titles" travels with the parental rules, so the worker drops
-// those titles before any result leaves it.
-interface ArabicCategories { vod: string[]; series: string[] }
-
-async function arabicCategories(account: PlaylistEntry, signal: AbortSignal): Promise<ArabicCategories> {
-  const ids = async (load: Promise<Array<{ id: string; name: string }>>): Promise<string[]> => {
-    try {
-      return (await load).filter(category => hasArabicScript(category.name)).map(category => category.id);
-    } catch {
-      return [];
-    }
-  };
-  const [vod, series] = await Promise.all([
-    ids(loadVodCategories(account, signal)),
-    ids(loadSeriesCategories(account, signal)),
-  ]);
-  return { vod, series };
-}
-
-function searchConcealment(
-  kind: 'vod' | 'series',
-  accountId: string,
-  arabic: ArabicCategories | null,
-): CatalogConcealment | null {
-  const rules = ParentalControlService.catalogConcealment(kind, accountId);
-  if (!arabic) return rules;
-  return {
-    ...(rules ?? {
-      sourceApproved: true,
-      lockedCategories: [],
-      allowedItems: [],
-      protectedItems: [],
-      uncategorizedLocked: false,
-    }),
-    hideArabicNames: true,
-    arabicCategories: arabic[kind],
-  };
-}
-
-// The page's own filter for a catalog it loaded without the worker.
-function pageConcealed<T extends { name: string; categoryId: string }>(
-  concealed: (item: T) => boolean,
-  concealing: boolean,
-  arabic: string[] | undefined,
-): (item: T) => boolean {
-  if (!arabic) return concealed;
-  const categories = new Set(arabic);
-  return item => hasArabicScript(item.name) || categories.has(item.categoryId) || (concealing && concealed(item));
-}
-
-// Record items the worker sent this epoch, by catalog index.
-interface DeliveredItems {
-  epoch: number;
-  movies: Map<number, VodItem>;
-  series: Map<number, SeriesItem>;
-}
-
-function deliveredItems(epoch: number): DeliveredItems {
-  return { epoch, movies: new Map(), series: new Map() };
-}
-
-type RecordFallback = Array<{ name: string }> | 'synced' | 'replaced' | null;
-
-function sameCacheRef(left: SearchCacheRecord, right: SearchCacheRecord): boolean {
-  return left.store === right.store && left.key === right.key && left.timestamp === right.timestamp;
-}
-
-function sameCatalogSource(left: SearchCachedNames | null, right: SearchCachedNames | null): boolean {
-  if (!left || !right || left.record.key !== right.record.key
-    || left.record.timestamp !== right.record.timestamp || left.length !== right.length) return false;
-  if (!left.selection || !right.selection) return left.selection === right.selection;
-  if (left.selection.length !== right.selection.length) return false;
-  for (let i = 0; i < left.selection.length; i++) {
-    if (left.selection[i] !== right.selection[i]) return false;
-  }
-  return true;
-}
+// Ask mode: an AI search for the query, its filter shown above its results.
+type AskView =
+  | { phase: 'idle' }
+  | { phase: 'loading'; query: string }
+  | { phase: 'shown'; query: string; filter: AskFilter; catalog: AskCatalogCategories | null }
+  | { phase: 'failed'; query: string; reason: string };
 
 // The Search section: one query box over Channels / Programs / Movies / Series.
 // Results are relevance-ranked and capped; movies and series match the account's
-// full catalogs, loaded once on open and cached.
+// full catalogs, loaded once on open and cached. A SearchSession holds the
+// index and answers the queries; this view shows them and owns the focus.
 // Up from the box reveals the tab bar; Back returns to Live. The global key
 // handler ignores INPUT keydowns, so the box owns its own text input + focus-out
 // keys.
 export class Search {
   private nav: SpatialNav;
   readonly focusScope: FocusScope;
-  private account: PlaylistEntry | null = null;
+  private readonly engine: SearchSession;
   private query = '';
-  private allVod: VodItem[] = [];
-  private allSeries: SeriesItem[] = [];
-  private programIndex: ProgramResult[] = [];
-  private programRuns = new ProgrammeRuns();
-  // The catalog-cache selections behind allVod / allSeries, when available.
-  private vodCache: SearchCachedNames | null = null;
-  private seriesCache: SearchCachedNames | null = null;
-  // The catalog records the worker holds for allVod / allSeries in record mode.
-  private vodRecord: SearchCatalogRecord | null = null;
-  private seriesRecord: SearchCatalogRecord | null = null;
-  private delivered = deliveredItems(-1);
-  // The worker generation that sent the delivered items.
-  private deliveredWorker: number | null = null;
   // The query whose catalog results are shown; only the worker ranks a record.
   private catalogQuery: string | null = null;
-  // The channel list whose documents the worker holds in this session.
-  private workerChannels: Channel[] | null = null;
-  private indexedChannels: Channel[] | null = null;
-  private indexedGuideRevision: number | null = null;
-  private loadedFor: string | null = null;
-  private catalogExpiresAt = 0;
+  // The query the results shown answer.
+  private resultsQuery: string | null = null;
   private visibleChannels: Channel[] = [];
   private visiblePrograms: ProgramResult[] = [];
   private visibleMovies: VodItem[] = [];
   private visibleSeries: SeriesItem[] = [];
   private resumePrompt = new CatchupResumePrompt('prompt.search');
-  private readonly channelListVirtualizer = this.createVirtualizer(88, SEARCH_ROW_OVERSCAN, SEARCH_LIST_VIEWPORT);
-  private readonly programVirtualizer = this.createVirtualizer(109, SEARCH_ROW_OVERSCAN, SEARCH_LIST_VIEWPORT);
+  private programVirtualizer = this.createVirtualizer(programRowStride(1), SEARCH_ROW_OVERSCAN, SEARCH_LIST_VIEWPORT);
+  private programStride = programRowStride(1);
+  // The text size the program rows were last sized for.
+  private programTextSize: string | null = null;
   private readonly channelRailVirtualizer = this.createVirtualizer(240, SEARCH_RAIL_OVERSCAN, SEARCH_RAIL_VIEWPORT);
   private readonly movieVirtualizer = this.createVirtualizer(240, SEARCH_RAIL_OVERSCAN, SEARCH_RAIL_VIEWPORT);
   private readonly seriesVirtualizer = this.createVirtualizer(240, SEARCH_RAIL_OVERSCAN, SEARCH_RAIL_VIEWPORT);
@@ -295,83 +134,51 @@ export class Search {
   private queryFrame: number | null = null;
   private queryGeneration = 0;
   private queryPending = false;
+  private readonly expansion = new SearchQueryExpansion(
+    (key: string) => this.applyExpansion(key),
+    (key: string) => this.moreWhenSettled === key,
+  );
+  // The other queries that added the results shown.
+  private expandedTerms: string[] = [];
+  // The normalized query whose settled ranking the worker said would try more.
+  private moreWhenSettled: string | null = null;
+  // The query generation an expansion reranks: its sections keep their order
+  // and its render keeps the focused result in place.
+  private expansionGeneration = -1;
+  private sectionOrder: string[] = [];
   // Down/Enter handed focus over before the results existed; focus them once a query renders.
   private focusPending = false;
   private focusWaitingInBox = false;
-  private catalogController: AbortController | null = null;
-  // The load that stands in for a catalog record the worker could not read.
-  private recordFallback: AbortController | null = null;
-  private arabic: ArabicCategories | null = null;
-  // The session that already synced each record again after a failed read.
-  private readonly resynced = { movies: -1, series: -1 };
-  // A second caller in the same session shares the first one's fallback.
-  private readonly fallbacks: {
-    movies?: { sessionId: number; result: Promise<RecordFallback> };
-    series?: { sessionId: number; result: Promise<RecordFallback> };
-  } = {};
-  // Shared by a reopen, so closing Search does not restart the load.
-  private catalogLoad: { accountId: string; promise: Promise<CatalogSources> } | null = null;
-  private catalogLoading = false;
-  // The generation of the full query that replaces partial results, while in flight.
-  private completingPartial: number | null = null;
-  // A playlist load is running; refreshChannels() ends it once the load is done.
-  private channelLoad = false;
-  // Until every source is indexed, queries wait and the results show a hint.
-  private pendingIndex: PendingIndex | null = null;
-  // The worker's channels are empty until a channels-only repost lands.
-  private channelRepost: { sessionId: number; done: Promise<void> } | null = null;
-  private active = false;
-  private programIndexGeneration = 0;
-  private resultLimit: number = CONFIG.SEARCH.INITIAL_RESULTS;
-  private hasMoreResults = false;
-  private expandingGeneration: number | null = null;
-  private workerSession = 0;
-  private workerIndexReady = false;
-  // A post failed, so the worker may hold a partial index; the next query rebuilds it.
-  private workerIndexLost = false;
-  // Sources that settled without an index: answers leave them out until the rebuild.
-  private lostSources: Partial<Record<keyof PendingIndex, true>> | null = null;
-  // One rebuild of a lost index per session; queries meanwhile wait for it.
-  private recovery: { sessionId: number; done: Promise<boolean> } | null = null;
-  // A rebuild of the session's lost index failed: until `at`, its queries rank
-  // on the main thread rather than post the whole index to that worker again.
-  // `logged`: the failure was logged, and is not again until a rebuild succeeds.
-  private recoveryRetry: {
-    sessionId: number;
-    at: number;
-    generation: number | null;
-    logged: boolean;
-  } | null = null;
-  // The catalog lists the worker ranks, which can trail allVod/allSeries
-  // while a refresh is posted; worker indices map onto these.
-  private indexedVod: VodItem[] = [];
-  private indexedSeries: SeriesItem[] = [];
-  // How this session's index reached the worker, for its diagnostic event.
-  private indexStats = { startedAt: 0, hintAt: 0, persisted: 0, built: 0, posted: 0 };
-  // The latest chunked post of each source; a source posts one sequence at a time.
-  private sourcePosts: Partial<Record<SearchIndexSource, SourcePost>> = {};
-  private sourcePostId = 0;
-  private workerIndexedChannels: Channel[] | null = null;
-  // Whether the posted channels were the whole list: a running load grows it
-  // in place, so the same array may hold more by now.
-  private workerChannelsComplete = false;
-  private workerIndexedChannelsComplete = false;
-  private workerIndexedGuideRevision: number | null = null;
-  private workerIndexedAccountId: string | null = null;
-  private workerIndexedGeneration: number | null = null;
-  private workerResetGeneration: number | null = null;
-  private workerIndexedVod: VodItem[] | null = null;
-  private workerIndexedSeries: SeriesItem[] | null = null;
-  private releaseWorker: (() => void) | null = null;
+  // Resumed over the results it kept: they and their focus stand until the
+  // rebuilt index reruns the query.
+  private keptForResume = false;
+  // A pending focus that waits without handing the keys to the search box,
+  // for the result the remote was on when Search was left, if it comes back.
+  private focusQuietly = false;
+  private quietFocus: FocusTarget | null = null;
+  private quietTimer: number | null = null;
+  // The result the remote was on when Search was left.
+  private leftFocus: FocusTarget | null = null;
   private readonly scrollGuard = new VirtualScrollGuard();
+  private ask: AskView = { phase: 'idle' };
+  // Bumped by each AI search and each way out of one, so a late reply is dropped.
+  private askSeq = 0;
+  private askController: AbortController | null = null;
+  // The query the AI last searched, whose action stays offered.
+  private askUsedFor: string | null = null;
 
   constructor(private container: HTMLElement, private handlers: SearchHandlers) {
+    ProgramTranslation.subscribe(() => {
+      if (this.active && inShownView(this.container)) this.render();
+    });
     this.focusScope = Focus.register({
       id: 'view.search',
       root: container,
       leaveFor: { up: 'tabbar' },
       defaultKey: () => this.navKey(),
       resolve: (key) => this.resolveKey(key),
+      // The keys went elsewhere: a result waited for no longer comes.
+      onRelease: () => this.viewerMoved(),
     });
     this.nav = new SpatialNav(container, undefined, { scope: this.focusScope });
     // Activate the result under the pointer by coordinate hit-test, so it lands
@@ -380,12 +187,78 @@ export class Search {
     this.container.setAttribute('data-self-activate', '');
     this.container.addEventListener('click', (e: MouseEvent) => this.onPointerRelease(e.clientX, e.clientY));
     this.container.addEventListener('scroll', (e: Event) => this.onVirtualScroll(e), true);
-    onCatalogListRefreshed((key, changed) => this.onCatalogRefreshed(key, changed));
+    this.container.addEventListener('nav:hover', () => this.viewerMoved());
+    // The wheel scrolls the results pane itself, which no virtual list sees.
+    this.container.addEventListener('nav:wheel', () => this.viewerMoved());
+    this.engine = new SearchSession({
+      expansion: this.expansion,
+      indexChanged: (wasPartial, settled) => {
+        if (this.keptForResume) {
+          if (!settled) return;
+          this.keptForResume = false;
+          if (this.query.trim()) {
+            void this.startQuery(++this.queryGeneration, true);
+            return;
+          }
+        }
+        if (this.query.trim()) this.requery(wasPartial);
+        else if (settled) this.render();
+      },
+      catalogSettled: () => this.applyPendingFocus(),
+      catalogRefreshed: () => {
+        // Keep current results and focus on screen when they already belong to this query.
+        const keep = !this.queryPending && this.queryFrame === null;
+        return this.query.trim() ? this.startQuery(++this.queryGeneration, keep) : Promise.resolve();
+      },
+      // The same query reruns: its results, and the focus on them, stay up until
+      // the new ones replace them, so a guide landing never blanks the focused row.
+      programmesRefreshed: () => (
+        this.query.trim() ? this.startQuery(++this.queryGeneration, true) : Promise.resolve()
+      ),
+      // The results on screen, their focus, and how many are shown stay until
+      // the query reruns on the new list.
+      channelsRefreshed: (reindexed) => {
+        if (reindexed && this.query.trim()) this.requery(true);
+        else this.render();
+      },
+      reopen: () => this.reopen(),
+      released: () => this.clearResults(),
+    }, 'search');
+  }
+
+  get active(): boolean {
+    return this.engine.active;
+  }
+
+  /**
+   * Fork: opens a session out of view and resolves once its index settles,
+   * true when it did. The worker keeps the index for the next open; the
+   * caller deactivates the session unless Search was opened meanwhile.
+   */
+  async warm(account: PlaylistEntry | null, timeoutMs: number): Promise<boolean> {
+    if (this.active) return false;
+    await this.open(account);
+    const until = Date.now() + timeoutMs;
+    for (;;) {
+      if (!this.engine.active) return false;
+      if (!this.engine.pendingIndex && !this.engine.catalogLoading) return true;
+      if (Date.now() >= until) return false;
+      await new Promise<void>(resolve => setTimeout(resolve, 500));
+    }
+  }
+
+  get hasQuery(): boolean {
+    return !!this.query.trim();
+  }
+
+  private get account(): PlaylistEntry | null {
+    return this.engine.account;
   }
 
   private onPointerRelease(x: number, y: number): void {
     const el = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-focusable]');
     if (!el || !this.container.contains(el)) return;
+    if (this.focusQuietly) this.cancelPendingFocus();
     this.nav.focus(el, 'pointer');
     this.onSelect();
   }
@@ -404,128 +277,141 @@ export class Search {
       .find((item) => item.dataset.key === key) ?? null;
   }
 
-  async open(account: PlaylistEntry | null, query = ''): Promise<void> {
-    this.active = true;
-    // Another task may have started a new, empty worker since the index was built.
-    const generation = appWorkerGeneration();
-    if (generation === null || generation !== this.workerIndexedGeneration) {
-      this.invalidateWorkerIndex();
+  open(account: PlaylistEntry | null, query = ''): Promise<void> {
+    // Not async, so the index build's promise is returned as is; a throw
+    // still rejects it, as callers expect.
+    try {
+      // Reopened over the same search, as after a PIN or a list change: shown AI
+      // results stay and run again on the new lists; only a running one stops.
+      const ask = this.ask;
+      const keep = ask.phase === 'shown' && account?.id === this.account?.id && ask.query === query.trim();
+      const reuseWorkerIndex = this.engine.prepare(account);
+      this.cancelScheduledQuery();
+      if (!keep) this.cancelAsk();
+      // A focus handoff waiting for the last query's results is not for this one.
+      if (query.trim() !== this.query.trim()) this.cancelPendingFocus();
+      this.query = query;
+      if (!reuseWorkerIndex) this.clearResults();
+      this.render();
+      if (reuseWorkerIndex) {
+        this.engine.reuse();
+        return Promise.resolve();
+      }
+      return this.engine.start(query);
+    } catch (error) {
+      return Promise.reject(error);
     }
-    const reuseWorkerIndex = this.canReuseWorkerIndex(account);
-    if (!this.releaseWorker) this.releaseWorker = retainAppWorker();
-    this.cancelScheduledQuery();
-    if (this.catalogLoad && this.catalogLoad.accountId !== account?.id) this.abortCatalogLoad();
-    if (this.loadedFor !== account?.id) {
-      this.allVod = [];
-      this.allSeries = [];
-      this.vodCache = null;
-      this.seriesCache = null;
-      this.vodRecord = null;
-      this.seriesRecord = null;
-      this.loadedFor = null;
-      this.catalogExpiresAt = 0;
-    }
-    this.account = account;
-    this.query = query;
-    this.resultLimit = CONFIG.SEARCH.INITIAL_RESULTS;
-    if (!reuseWorkerIndex) {
-      this.pendingIndex = { channels: true, programmes: true, catalog: !!account };
-      this.clearResults();
-    }
-    this.render();
-    if (reuseWorkerIndex) {
-      this.logIndexReady('reused');
-      if (account && Date.now() >= this.catalogExpiresAt) this.refreshCatalogIndex(account);
-      return;
-    }
-
-    const sessionId = ++this.workerSession;
-    this.invalidateWorkerIndex();
-    this.workerIndexLost = false;
-    this.lostSources = null;
-    this.completingPartial = null;
-    this.recoveryRetry = null;
-    const now = Date.now();
-    this.indexStats = { startedAt: now, hintAt: query.trim() ? now : 0, persisted: 0, built: 0, posted: 0 };
-    this.workerChannels = null;
-    const workerReset = new Promise<boolean>((resolve, reject) => {
-      requestAnimationFrame(() => {
-        if (!this.active || sessionId !== this.workerSession) {
-          resolve(false);
-          return;
-        }
-        this.indexWorker({ sessionId, reset: true }).then(resolve, reject);
-      });
-    });
-    const primary = this.indexChannelsAndProgrammes(sessionId, workerReset).catch((error: unknown) => {
-      if (sessionId !== this.workerSession) return;
-      // Queries rebuild a lost index themselves; don't leave the hint up.
-      log.error('Search index build failed', 'event=search.worker.index.failed', error);
-      this.indexLost(sessionId, 'error', 'channels', 'programmes');
-    });
-    if (account) {
-      this.catalogLoading = true;
-      // A landing catalog holds the UI thread for seconds, so channels and
-      // programs get indexed, and answer, first.
-      const catalogIndexed = primary.then(() => {
-        if (sessionId !== this.workerSession) return false;
-        return this.loadCatalog(account).then(async (sources) => {
-          if (!await workerReset || sessionId !== this.workerSession) return false;
-          return this.indexCatalog(sessionId, sources.movies, sources.series);
-        });
-      });
-      const settled = (indexed: boolean): void => {
-        if (sessionId !== this.workerSession) return;
-        this.catalogLoading = false;
-        if (indexed) this.indexSettled(sessionId, 'catalog');
-        else this.indexLost(sessionId, 'rejected', 'catalog');
-        this.applyPendingFocus();
-      };
-      catalogIndexed.then(settled, () => {
-        if (sessionId !== this.workerSession) return;
-        this.catalogLoading = false;
-        this.indexLost(sessionId, 'error', 'catalog');
-        this.applyPendingFocus();
-      });
-    }
-    await primary;
   }
 
-  private async indexChannelsAndProgrammes(
-    sessionId: number,
-    workerReset: Promise<boolean>,
-  ): Promise<void> {
-    const reset = await workerReset;
-    if (!reset || !this.active || sessionId !== this.workerSession) return;
-    const channels = PlaylistService.channels;
-    const complete = PlaylistService.complete;
-    const postChannels = (): Promise<boolean> => this.postSource(
-      sessionId,
-      'channels',
-      channels.length,
-      index => channelDocument(channels[index]),
-    );
-    const cachedChannels = cachedChannelsRequest(channels, PlaylistService.getChannelCacheSource());
-    const channelsIndexed = cachedChannels
-      ? await this.indexWorkerFromCache({ sessionId, cachedChannels }, postChannels)
-      : await postChannels();
-    if (!channelsIndexed) {
-      this.indexLost(sessionId, 'rejected', 'channels', 'programmes');
-      return;
+  // Shown again after leaving for something it does not return from, such as
+  // playback: the session opens again over the query and results it kept.
+  resume(account: PlaylistEntry | null): Promise<void> {
+    let mode = 'kept';
+    const query = this.query;
+    let session = this.engine.session;
+    // Results the session could not reopen over must not stand for it.
+    const failed = (error: unknown): void => {
+      log.error('Search resume failed', 'event=search.resume.failed', `mode=${mode}`, error);
+      // A newer open or query took over since: the failure is not its own.
+      if (this.engine.session !== session || this.query !== query) return;
+      this.cancelPendingFocus();
+      this.keptForResume = false;
+      // Nothing this attempt began stays pending or holds the worker; the next
+      // showing of Search tries again.
+      this.engine.abandon();
+      this.clearResults();
+      try {
+        this.render();
+      } catch {
+        // The failure above is already reported; nothing more is shown.
+      }
+    };
+    try {
+      // The query's expansion picks up where leaving stopped it.
+      this.expansion.plan(this.query);
+      // Results kept for another query than the one now in the box, as one
+      // typed but not run before leaving, are no answer to show for it.
+      const shown = this.resultsQuery === this.query.trim()
+        && (this.visibleChannels.length > 0 || this.visiblePrograms.length > 0
+          || this.visibleMovies.length > 0 || this.visibleSeries.length > 0);
+      // Results cleared or out of date while away: search again from the start.
+      if (!this.query.trim() || !shown || !this.engine.canResumeOver(account)) {
+        mode = 'fresh';
+        const target = this.leftFocus;
+        this.queryPending = !!this.query.trim();
+        const opened = this.open(account, this.query);
+        session = this.engine.session;
+        // A reused index settles nothing that would run the query.
+        if (this.query.trim() && !this.engine.pendingIndex) void this.startQuery(++this.queryGeneration);
+        if (target) {
+          // The remote was on a result: it, or else the first new one, takes the focus.
+          this.focusPending = true;
+          this.focusWaitingInBox = false;
+          this.focusQuietly = true;
+          this.quietFocus = target;
+          this.quietTimer = window.setTimeout(() => {
+            this.quietTimer = null;
+            if (this.focusQuietly) this.quietWaitExpired();
+          }, CONFIG.SEARCH.RESUME_FOCUS_WAIT_MS);
+        }
+        return opened.catch(failed);
+      }
+      const reuse = this.engine.prepare(account);
+      this.keptForResume = !reuse;
+      // Locks and translations may have changed while away.
+      this.render();
+      if (!reuse) {
+        const started = this.engine.start(this.query);
+        session = this.engine.session;
+        return started.catch(failed);
+      }
+      this.engine.reuse();
+      // The results kept may answer an older query, or one a lock changed
+      // since: the query runs again over them, keeping their place and focus.
+      void this.startQuery(++this.queryGeneration, true);
+      return Promise.resolve();
+    } catch (error) {
+      failed(error);
+      return Promise.resolve();
     }
-    if (!this.active || sessionId !== this.workerSession) return;
-    this.workerChannels = channels;
-    this.workerChannelsComplete = complete;
-    this.indexSettled(sessionId, 'channels');
-    this.programIndexDone(sessionId, await this.buildProgramIndex(false, sessionId));
+  }
+
+  // Opens on an account the viewer switched to, over the query the box holds:
+  // it runs once the new index is in, or at once on an index reused.
+  reopenOn(account: PlaylistEntry | null, query: string): Promise<void> {
+    this.expansion.plan(query);
+    const opened = this.open(account, query);
+    if (query.trim() && this.active && !this.engine.pendingIndex) void this.startQuery(++this.queryGeneration);
+    return opened;
+  }
+
+  // Typing reached a Search whose session ended, as a failed resume leaves
+  // it: the session opens again, and the query runs once its index is in.
+  private reopenForTyping(query: string): void {
+    if (this.active || !query.trim()) return;
+    this.open(this.account, query).catch((err: unknown) => log.error(
+      'Search open failed',
+      'event=xtream.view.open.failed',
+      'operation=search_typing',
+      err,
+    ));
+  }
+
+  // The index starts over on the same account and query, which stays pending.
+  private reopen(): Promise<void> {
+    this.queryPending = !!this.query.trim();
+    return this.open(this.account, this.query);
   }
 
   /** The tab bar's search box drives the query; re-render the results for it. */
   async setQuery(query: string): Promise<void> {
+    this.reopenForTyping(query);
     this.focusPending = false;
+    this.keptForResume = false;
     this.cancelScheduledQuery();
+    this.leaveAskFor(query);
     this.query = query;
-    this.resultLimit = CONFIG.SEARCH.INITIAL_RESULTS;
+    this.expansion.plan(query);
     if (!query.trim()) {
       this.clearResults();
       this.render();
@@ -535,9 +421,12 @@ export class Search {
   }
 
   scheduleQuery(query: string): void {
+    this.reopenForTyping(query);
     this.focusPending = false;
+    this.keptForResume = false;
+    this.leaveAskFor(query);
     this.query = query;
-    this.resultLimit = CONFIG.SEARCH.INITIAL_RESULTS;
+    this.expansion.plan(query);
     const generation = ++this.queryGeneration;
     if (this.queryFrame !== null) cancelAnimationFrame(this.queryFrame);
     if (!query.trim()) {
@@ -553,102 +442,26 @@ export class Search {
     });
   }
 
-  async refreshPrograms(): Promise<void> {
-    this.programIndexGeneration++;
-    this.indexedChannels = null;
-    this.indexedGuideRevision = null;
-    if (!this.active) return;
-    const sessionId = this.workerSession;
-    // While sources are pending, the last one to settle runs the query.
-    const wasPending = !!this.pendingIndex;
-    try {
-      this.programIndexDone(sessionId, await this.buildProgramIndex(true, sessionId));
-    } catch (error) {
-      log.error('Search program index failed', 'event=search.worker.index.failed', 'scope=programmes', error);
-      this.indexLost(sessionId, 'error', 'programmes');
-    }
-    if (!wasPending && this.active && !this.pendingIndex && this.query.trim()) {
-      await this.startQuery(++this.queryGeneration);
-    }
+  refreshPrograms(): Promise<void> {
+    return this.engine.refreshPrograms();
   }
 
   beginChannelLoad(): void {
-    this.channelLoad = true;
+    this.engine.beginChannelLoad();
   }
 
-  // Indexes the channels a load finished while Search was open. The results
-  // on screen, their focus, and how many are shown stay until the query
-  // reruns on the new list.
-  async refreshChannels(): Promise<void> {
-    this.channelLoad = false;
-    if (!this.active) return;
-    if (this.canReuseWorkerIndex(this.account)) {
-      // The load left the list as it was; only the loading hint goes.
-      this.render();
-      return;
-    }
-    // A channel build in flight or a lost index starts over; a catalog or
-    // guide still indexing carries on and settles the index itself.
-    if (this.pendingIndex?.channels || this.workerIndexLost
-      || (!this.pendingIndex && !this.workerIndexReady)) {
-      this.queryPending = !!this.query.trim();
-      await this.open(this.account, this.query);
-      return;
-    }
-    const sessionId = this.workerSession;
-    const repost = { sessionId, done: this.repostChannels(sessionId) };
-    this.channelRepost = repost;
-    try {
-      await repost.done;
-    } finally {
-      if (this.channelRepost === repost) this.channelRepost = null;
-    }
-    if (!this.active || sessionId !== this.workerSession) return;
-    if (!this.query.trim()) {
-      this.render();
-      return;
-    }
-    this.requery(true);
-  }
-
-  private async repostChannels(sessionId: number): Promise<void> {
-    const channels = PlaylistService.channels;
-    const complete = PlaylistService.complete;
-    this.invalidateWorkerIndex();
-    const posted = await this.postSource(
-      sessionId,
-      'channels',
-      channels.length,
-      index => channelDocument(channels[index]),
-    );
-    if (sessionId !== this.workerSession) return;
-    if (!posted) {
-      this.workerIndexLost = true;
-      return;
-    }
-    this.workerChannels = channels;
-    this.workerChannelsComplete = complete;
-    // Program results point at channel indexes, so they follow the new list.
-    let programs = await this.buildProgramIndex(true, sessionId);
-    // A guide that landed meanwhile restarted the build; the repost still
-    // owns marking the index ready, so it builds again.
-    while (programs === null && this.active && sessionId === this.workerSession) {
-      programs = await this.buildProgramIndex(true, sessionId);
-    }
-    if (sessionId !== this.workerSession || programs === null) return;
-    if (this.pendingIndex) {
-      this.programIndexDone(sessionId, programs);
-      return;
-    }
-    if (!programs) {
-      this.workerIndexLost = true;
-      return;
-    }
-    this.markWorkerIndexReady(this.account);
+  refreshChannels(): Promise<void> {
+    return this.engine.refreshChannels();
   }
 
   refreshLocks(): void {
-    if (this.container.querySelector('.search-view')) this.render();
+    if (!this.container.querySelector('.search-view')) return;
+    // A rule change can lock a name the shown AI filter picked: run it again.
+    if (this.active && this.askShownFor(this.query)) {
+      void this.startQuery(++this.queryGeneration);
+      return;
+    }
+    this.render();
   }
 
   // Locked content was hidden or revealed: drop the rendered results at once,
@@ -656,52 +469,60 @@ export class Search {
   async refreshConcealment(): Promise<void> {
     this.invalidateCatalog();
     if (!this.active) return;
-    this.queryPending = !!this.query.trim();
-    await this.open(this.account, this.query);
+    await this.reopen();
   }
 
   invalidateCatalog(): void {
-    this.abortCatalogLoad();
-    this.pendingIndex = null;
-    this.completingPartial = null;
-    this.workerSession++;
-    this.recoveryRetry = null;
-    this.allVod = [];
-    this.allSeries = [];
-    this.vodCache = null;
-    this.seriesCache = null;
-    this.vodRecord = null;
-    this.seriesRecord = null;
-    this.delivered = deliveredItems(-1);
-    this.loadedFor = null;
+    this.engine.invalidateCatalog();
     this.nav.resetRecovery();
     this.clearResults();
-    this.invalidateWorkerIndex();
   }
 
   dismissPrompt(): void {
     this.resumePrompt.hide();
   }
 
-  private abortRecordFallback(): void {
-    this.recordFallback?.abort();
-    this.recordFallback = null;
+  /** Search shows again: rows rendered while translation was off elsewhere translate now. */
+  syncTranslation(): void {
+    if (this.active && ProgramTranslation.active && inShownView(this.container)) this.render();
+  }
+
+  /** Search no longer shows: what its rows showed is not sent. */
+  releaseTranslation(): void {
+    ProgramTranslation.release(this);
   }
 
   deactivate(): void {
-    this.active = false;
-    this.abortRecordFallback();
-    this.focusPending = false;
-    this.programIndexGeneration++;
-    this.recoveryRetry = null;
-    this.releaseWorker?.();
-    this.releaseWorker = null;
+    if (this.active) this.leftFocus = this.focusTarget(this.focusScope.focusKey);
+    // A query typed but not yet run has no session to run on.
+    if (this.queryFrame !== null) this.cancelScheduledQuery();
+    this.engine.deactivate();
+    this.keptForResume = false;
+    this.releaseTranslation();
+    this.expansion.pause();
+    // Shown AI results stay for a return to them; one still running stops.
+    if (this.ask.phase === 'shown') {
+      this.askController?.abort();
+      this.askController = null;
+    } else {
+      this.cancelAsk();
+    }
+    this.cancelPendingFocus();
     this.queryPending = false;
-    this.delivered = deliveredItems(-1);
   }
 
   handleAction(action: Action): void {
+    const wasPending = this.focusPending;
     this.focusPending = false;
+    // Keys while a resumed Search waits for results with nothing to move to
+    // keep waiting for them, rather than send the remote up to the tab bar.
+    if (wasPending && this.focusQuietly && !this.firstResult() && !this.resumePrompt.visible
+      && (action === 'down' || action === 'left' || action === 'right' || action === 'select')) {
+      this.focusPending = true;
+      return;
+    }
+    // Any other key is the viewer's own move: the result waited for no longer comes.
+    if (wasPending && this.focusQuietly) this.cancelPendingFocus();
     if (this.resumePrompt.visible) {
       this.resumePrompt.handleAction(action);
       return;
@@ -713,6 +534,12 @@ export class Search {
         if (!this.nav.move('up')) this.handlers.onRevealTabBar();
         return;
       case 'down':
+        if (!this.nav.move('down') && !this.firstResult()
+          && (this.queryPending || this.engine.pendingIndex || this.engine.catalogLoading || this.engine.channelsArriving())) {
+          if (wasPending && (this.focusWaitingInBox || this.focusQuietly)) this.focusPending = true;
+          else this.focusFirstResult();
+        }
+        return;
       case 'left':
       case 'right':
         this.nav.move(action);
@@ -721,242 +548,15 @@ export class Search {
         this.onSelect();
         return;
       case 'back':
+        if (this.ask.phase === 'loading' || this.ask.phase === 'shown') {
+          this.exitAsk();
+          return;
+        }
         this.handlers.onBack();
         return;
       default:
         return;
     }
-  }
-
-  // Load the whole catalogs once per account (cached in IndexedDB). A reopen
-  // shares the load in flight; only an account switch or a concealment change
-  // aborts it, so a stale load can't clobber the current account's catalog.
-  private loadCatalog(account: PlaylistEntry): Promise<CatalogSources> {
-    if (this.loadedFor === account.id && Date.now() < this.catalogExpiresAt) {
-      return Promise.resolve({ movies: true, series: true });
-    }
-    if (this.catalogLoad?.accountId === account.id) return this.catalogLoad.promise;
-    const controller = new AbortController();
-    this.catalogController = controller;
-    const promise = this.fetchCatalog(account, controller.signal);
-    const load = { accountId: account.id, promise };
-    this.catalogLoad = load;
-    const done = (): void => {
-      if (this.catalogLoad === load) this.catalogLoad = null;
-      if (this.catalogController === controller) this.catalogController = null;
-    };
-    promise.then(done, done);
-    return promise;
-  }
-
-  private async fetchCatalog(account: PlaylistEntry, signal: AbortSignal): Promise<CatalogSources> {
-    const [vod, series, arabic] = await Promise.all([
-      captureCatalogLoad(loadCatalogSource(account, signal, syncAllVodStreams, loadAllVodStreams)),
-      captureCatalogLoad(loadCatalogSource(account, signal, syncAllSeries, loadAllSeries)),
-      StorageService.getHideArabic() ? arabicCategories(account, signal) : Promise.resolve(null),
-    ]);
-    if (signal.aborted || this.account?.id !== account.id
-      || this.catalogController?.signal !== signal) return { movies: false, series: false };
-    this.arabic = arabic;
-    const concealing = ParentalControlService.concealing;
-    if (vod.ok && vod.data.record) {
-      const record = {
-        record: vod.data.record,
-        concealment: searchConcealment('vod', account.id, arabic),
-      };
-      if (!sameCatalogRecord(this.vodRecord, record)) this.allVod = recordList();
-      this.vodRecord = record;
-      this.vodCache = null;
-    } else if (vod.ok && vod.data.data) {
-      const visible = selectCatalogItems(vod.data.data, concealing || !!arabic,
-        pageConcealed(isVodConcealed, concealing, arabic?.vod));
-      const cache = cachedNamesRequest(vod.data.data, visible.items, visible.selection);
-      if (!sameCatalogSource(this.vodCache, cache)) this.allVod = visible.items;
-      this.vodRecord = null;
-      this.vodCache = cache;
-    } else if (!vod.ok) {
-      log.error(
-        'Movie search catalog load failed',
-        'event=xtream.search.load.failed',
-        'resource=movies',
-        vod.error,
-      );
-    }
-    if (series.ok && series.data.record) {
-      const record = {
-        record: series.data.record,
-        concealment: searchConcealment('series', account.id, arabic),
-      };
-      if (!sameCatalogRecord(this.seriesRecord, record)) this.allSeries = recordList();
-      this.seriesRecord = record;
-      this.seriesCache = null;
-    } else if (series.ok && series.data.data) {
-      const visible = selectCatalogItems(series.data.data, concealing || !!arabic,
-        pageConcealed(isSeriesConcealed, concealing, arabic?.series));
-      const cache = cachedNamesRequest(series.data.data, visible.items, visible.selection);
-      if (!sameCatalogSource(this.seriesCache, cache)) this.allSeries = visible.items;
-      this.seriesRecord = null;
-      this.seriesCache = cache;
-    } else if (!series.ok) {
-      log.error(
-        'Series search catalog load failed',
-        'event=xtream.search.load.failed',
-        'resource=series',
-        series.error,
-      );
-    }
-    if (vod.ok && series.ok) {
-      const expiresAt = await getSearchCatalogExpiresAt(account.id) ?? 0;
-      if (signal.aborted || this.account?.id !== account.id
-        || this.catalogController?.signal !== signal) return { movies: false, series: false };
-      this.loadedFor = account.id;
-      this.catalogExpiresAt = expiresAt;
-      log.debug(
-        'catalog loaded',
-        vod.data.data?.length ?? 'record',
-        'movies,',
-        series.data.data?.length ?? 'record',
-        'series',
-      );
-    }
-    return { movies: vod.ok, series: series.ok };
-  }
-
-  private abortCatalogLoad(): void {
-    this.abortRecordFallback();
-    this.catalogController?.abort();
-    this.catalogController = null;
-    this.catalogLoad = null;
-    this.catalogLoading = false;
-  }
-
-  // A stale catalog was served at once and has now been re-fetched: index the
-  // new copy for an open Search, or leave it for the next open.
-  private onCatalogRefreshed(key: string, changed = true): void {
-    const account = this.account;
-    if (!account || this.loadedFor !== account.id) return;
-    if (key !== `${account.id}|vod_all` && key !== `${account.id}|series_all`) return;
-    if (!changed) {
-      void getSearchCatalogExpiresAt(account.id).then(expiresAt => {
-        if (this.account?.id === account.id && this.loadedFor === account.id) {
-          this.catalogExpiresAt = expiresAt ?? 0;
-        }
-      }).catch((error: unknown) => {
-        log.error('Search catalog refresh failed', 'event=search.worker.index.failed', 'scope=catalog', error);
-      });
-      return;
-    }
-    this.loadedFor = null;
-    this.catalogExpiresAt = 0;
-    this.abortCatalogLoad();
-    if (!this.active || this.pendingIndex) return;
-    this.refreshCatalogIndex(account);
-  }
-
-  private refreshCatalogIndex(account: PlaylistEntry): void {
-    const sessionId = this.workerSession;
-    const refreshed = async (indexed: boolean, reason = 'rejected'): Promise<void> => {
-      if (!this.active || sessionId !== this.workerSession || this.account?.id !== account.id) return;
-      if (!indexed) this.indexLost(sessionId, reason, 'catalog');
-      else if (this.workerIndexReady) this.markWorkerIndexReady(account);
-      if (this.query.trim()) await this.startQuery(++this.queryGeneration);
-    };
-    void this.loadCatalog(account).then(async (sources) => {
-      if (!this.active || sessionId !== this.workerSession || this.account?.id !== account.id) return;
-      if (this.workerIndexLost) {
-        // The rebuild re-reads the lists; a post of this copy could land after its own.
-        if (this.query.trim()) await this.startQuery(++this.queryGeneration);
-        return;
-      }
-      const movies = sources.movies && this.indexedVod !== this.allVod;
-      const series = sources.series && this.indexedSeries !== this.allSeries;
-      if (movies || series) await refreshed(await this.indexCatalog(sessionId, movies, series));
-    }).catch(async (error: unknown) => {
-      log.error('Search catalog refresh failed', 'event=search.worker.index.failed', 'scope=catalog', error);
-      await refreshed(false, 'error');
-    });
-  }
-
-  // null: a newer program index build took over and settles instead.
-  private programIndexDone(sessionId: number, indexed: boolean | null): void {
-    if (indexed) this.indexSettled(sessionId, 'programmes');
-    else if (indexed === false) this.indexLost(sessionId, 'rejected', 'programmes');
-  }
-
-  // The sources are settled but the worker may hold a partial index: the
-  // first query after the last pending source rebuilds it whole.
-  private indexLost(sessionId: number, reason: string, ...sources: Array<keyof PendingIndex>): void {
-    if (sessionId !== this.workerSession) return;
-    for (const source of sources) {
-      log.warn(
-        'Search index incomplete; the next query rebuilds it',
-        'event=search.index.lost',
-        `session=${String(sessionId)}`,
-        `source=${source}`,
-        `reason=${reason}`,
-      );
-    }
-    this.workerIndexLost = true;
-    if (this.pendingIndex) {
-      this.lostSources = { ...this.lostSources };
-      for (const source of sources) this.lostSources[source] = true;
-    }
-    this.indexSettled(sessionId, ...sources);
-  }
-
-  private logIndexReady(mode: string): void {
-    const stats = this.indexStats;
-    const now = Date.now();
-    const fields = mode === 'reused'
-      ? []
-      : [
-        `persisted=${String(stats.persisted)}`,
-        `built=${String(stats.built)}`,
-        `posted=${String(stats.posted)}`,
-        `elapsedMs=${String(now - stats.startedAt)}`,
-        `hintMs=${String(stats.hintAt ? now - stats.hintAt : 0)}`,
-      ];
-    log.info(
-      'Search index ready',
-      'event=search.index.ready',
-      `session=${String(this.workerSession)}`,
-      `mode=${mode}`,
-      `channels=${String(PlaylistService.channels.length)}`,
-      `programmes=${String(this.programIndex.length)}`,
-      `items=${String(this.allVod.length + this.allSeries.length)}`,
-      ...fields,
-      `catalog=${this.vodRecord || this.seriesRecord ? 'record' : 'list'}`,
-    );
-  }
-
-  private indexMode(): string {
-    const stats = this.indexStats;
-    if (this.workerIndexLost) return 'lost';
-    if (stats.posted) return 'fallback';
-    if (stats.built) return 'cache';
-    return 'persisted';
-  }
-
-  private indexSettled(sessionId: number, ...sources: Array<keyof PendingIndex>): void {
-    const pending = this.pendingIndex;
-    if (!pending || sessionId !== this.workerSession) return;
-    const wasPartial = this.partialIndex();
-    for (const source of sources) pending[source] = false;
-    if (pending.channels) return;
-    if (pending.programmes || pending.catalog) {
-      // Channels answer at once; programs and the catalog join as they land.
-      if (this.active && this.query.trim()) this.requery(wasPartial);
-      return;
-    }
-    this.pendingIndex = null;
-    this.logIndexReady(this.indexMode());
-    if (!this.workerIndexLost) this.markWorkerIndexReady(this.account);
-    if (!this.active) return;
-    if (!this.query.trim()) {
-      this.render();
-      return;
-    }
-    this.requery(wasPartial);
   }
 
   private requery(wasPartial: boolean): void {
@@ -966,27 +566,12 @@ export class Search {
       return;
     }
     // Keep the partial results on screen, and their focus, until the fuller set replaces them.
-    this.completingPartial = generation;
+    this.engine.beginCompletion(generation);
     void this.startQuery(generation, true).then(() => {
-      if (this.completingPartial === generation) this.completingPartial = null;
+      this.engine.endCompletion(generation);
       if (generation !== this.queryGeneration) return;
       this.applyPendingFocus();
     });
-  }
-
-  // The playlist is still loading, or its full list is being indexed and
-  // searched again: channel results may still change.
-  private channelsArriving(): boolean {
-    return this.channelLoad
-      || this.channelRepost?.sessionId === this.workerSession
-      || this.completingPartial !== null;
-  }
-
-  // Channels are searchable while programs or the catalog still load.
-  private partialIndex(): boolean {
-    const pending = this.pendingIndex;
-    if (!pending || pending.channels || !(pending.programmes || pending.catalog)) return false;
-    return !this.workerIndexLost || (!!this.lostSources && !this.lostSources.channels);
   }
 
   private onSelect(): void {
@@ -997,6 +582,10 @@ export class Search {
       const input = el as HTMLInputElement;
       input.focus();
       input.setSelectionRange(input.value.length, input.value.length);
+      return;
+    }
+    if (el.dataset.searchAsk !== undefined) {
+      this.onAskAction(el);
       return;
     }
     // Only a query that opened something is worth remembering, not every keystroke.
@@ -1021,35 +610,64 @@ export class Search {
     }
   }
 
+  private firstResult(): HTMLElement | null {
+    // Enter from the box opens results; the AI search, which spends a
+    // request, takes the focus only when there are none.
+    return this.container.querySelector<HTMLElement>('.search-results [data-focusable]:not([data-search-ask])')
+      ?? this.container.querySelector<HTMLElement>('.search-results [data-search-ask]');
+  }
+
   /** Move focus into the first result (called when the tab bar's search box
    *  hands off with Enter / Down). */
   focusFirstResult(): void {
     this.focusPending = true;
     this.focusWaitingInBox = false;
+    this.focusQuietly = false;
+    this.quietFocus = null;
     if (this.queryFrame !== null) {
       this.cancelScheduledQuery();
       void this.startQuery(this.queryGeneration);
-      return;
     }
     this.applyPendingFocus();
+  }
+
+  private waitInSearchBox(): void {
+    if (!this.focusWaitingInBox) {
+      this.focusWaitingInBox = true;
+      this.handlers.onRevealTabBar();
+    }
   }
 
   // Waits out superseded queries and a catalog still loading: only a render of
   // the latest query with something to focus completes the handoff.
   private applyPendingFocus(): void {
-    if (!this.focusPending || !this.active || this.queryPending) return;
-    const first = this.container.querySelector<HTMLElement>('.search-results [data-focusable]');
-    if (!first && (this.catalogLoading || this.pendingIndex || this.channelsArriving())) {
+    if (!this.focusPending || !this.active) return;
+    // The viewer moved on from Search while it waited quietly.
+    if (this.focusQuietly && Focus.owner() !== this.focusScope) {
+      this.cancelPendingFocus();
+      return;
+    }
+    if (this.queryPending) {
+      // Wait in the search box, not on a blank screen, while the query runs.
+      if (!this.focusQuietly) this.waitInSearchBox();
+      return;
+    }
+    const first = this.firstResult();
+    if (!first && (this.engine.catalogLoading || this.engine.pendingIndex || this.engine.channelsArriving())) {
       // Wait in the search box, not on a blank screen, for the catalog or channels.
-      if (!this.focusWaitingInBox) {
-        this.focusWaitingInBox = true;
-        this.handlers.onRevealTabBar();
-      }
+      if (!this.focusQuietly) this.waitInSearchBox();
       return;
     }
     const waited = this.focusWaitingInBox;
-    this.focusWaitingInBox = false;
-    this.focusPending = false;
+    const target = this.focusQuietly ? this.quietFocus : null;
+    let kept: HTMLElement | null = null;
+    if (target && first) {
+      const key = this.currentKey(target);
+      kept = key ? this.revealFocusedKey(key) : null;
+      // Its source still indexes, or the answer with it is on its way.
+      if (!kept && this.targetPending(target.key)) return;
+    }
+    this.cancelPendingFocus();
     // Nothing matched: keep the remote in the search box, not on a blank screen.
     if (!first) {
       if (!waited) this.handlers.onRevealTabBar();
@@ -1060,7 +678,70 @@ export class Search {
       if (!document.activeElement?.classList.contains('tab-bar-search-input')) return;
       this.handlers.onReleaseTabBar();
     }
-    this.nav.focus(first);
+    this.nav.focus(kept ?? first);
+  }
+
+  private cancelPendingFocus(): void {
+    this.focusPending = false;
+    this.focusWaitingInBox = false;
+    this.focusQuietly = false;
+    this.quietFocus = null;
+    if (this.quietTimer !== null) window.clearTimeout(this.quietTimer);
+    this.quietTimer = null;
+  }
+
+  // The pointer, a scroll, or the keys left the wait: what they reached stays.
+  private viewerMoved(): void {
+    if (this.focusQuietly) this.cancelPendingFocus();
+  }
+
+  // Waited long enough: the first result takes the focus Search still owns,
+  // or, with none, the keys go up to the bar as from an empty search.
+  private quietWaitExpired(): void {
+    const first = this.firstResult();
+    const owns = this.active && Focus.owner() === this.focusScope;
+    this.cancelPendingFocus();
+    if (!owns) return;
+    if (first) this.nav.focus(first);
+    else this.handlers.onRevealTabBar();
+  }
+
+  // What the result rendered for `key` is, read from what it showed, so a
+  // list that changes position under it cannot change the answer.
+  private focusTarget(key: string | null): FocusTarget | null {
+    if (!key) return null;
+    return { key, id: this.resolveKey(key)?.getAttribute('data-focus-id') ?? null };
+  }
+
+  // The key the target has among the results shown; null when it is gone or
+  // more than one result now claims it.
+  private currentKey(target: FocusTarget): string | null {
+    const id = target.id;
+    if (!id) return null;
+    const one = <T>(matches: T[]): T | null => (matches.length === 1 ? matches[0] : null);
+    if (id.startsWith('ch|')) {
+      const channel = one(this.visibleChannels.filter(ch => channelFocusId(ch) === id));
+      return channel ? `ch:${String(PlaylistService.indexOf(channel))}` : null;
+    }
+    if (id.startsWith('p|')) {
+      const result = one(this.visiblePrograms.filter(r => programFocusId(r) === id));
+      return result ? `p:${String(result.channelIndex)}:${String(result.programme.start.getTime())}` : null;
+    }
+    if (id.startsWith('v|')) {
+      const vod = one(this.visibleMovies.filter(v => vodFocusId(v) === id));
+      return vod ? `v:${vod.streamId}` : null;
+    }
+    const series = one(this.visibleSeries.filter(s => seriesFocusId(s) === id));
+    return series ? `s:${series.seriesId}` : null;
+  }
+
+  // Results of the target's kind may still arrive.
+  private targetPending(key: string): boolean {
+    const engine = this.engine;
+    if (engine.completingPartial !== null) return true;
+    if (key.startsWith('v:') || key.startsWith('s:')) return !!engine.pendingIndex?.catalog || engine.catalogLoading;
+    if (key.startsWith('p:')) return !!engine.pendingIndex?.programmes;
+    return !!engine.pendingIndex?.channels || engine.channelsArriving();
   }
 
   private posterCell(name: string, poster: string): ReturnType<typeof html> {
@@ -1081,8 +762,9 @@ export class Search {
     )?.clientWidth || SEARCH_RAIL_VIEWPORT;
     const range = virtualizer.getRange(items.length, viewport);
     this.railWindows.set(key, this.railWindow(items.length, range));
+    // Left and Right stop at a section's ends; only Up and Down leave it.
     return html`
-      <div class="catalog-rail">
+      <div class="catalog-rail" data-nav-container data-nav-leave-left="" data-nav-leave-right="">
         <h2 class="catalog-rail-title">${title}</h2>
         <div class="catalog-rail-track search-virtual-rail ${
                key === 'channels-rail' ? 'search-channel-rail' : ''
@@ -1119,9 +801,7 @@ export class Search {
     )?.clientHeight || SEARCH_LIST_VIEWPORT;
     const range = virtualizer.getRange(items.length, viewport);
     return html`
-      <div class="search-virtual-section ${
-        key === 'channels-list' ? 'search-channels' : key === 'programmes' ? 'search-programs' : ''
-      }">
+      <div class="search-virtual-section ${key === 'programmes' ? 'search-programs' : ''}" data-nav-container data-nav-leave-left="" data-nav-leave-right="">
         <h2 class="catalog-rail-title">${title}</h2>
         <div class="search-virtual-scroll"
              data-search-virtual="${key}" data-search-axis="vertical">
@@ -1148,6 +828,7 @@ export class Search {
     const idx = PlaylistService.indexOf(ch);
     return html`
       <div class="catalog-tile search-channel-tile" data-focusable data-key="ch:${String(idx)}"
+           data-focus-id="${channelFocusId(ch)}"
            data-channel-index="${String(idx)}">
         <div class="catalog-poster-wrap">${this.posterCell(ch.name, ch.logo)}${
           raw(channelLockBadge(ch))}</div>
@@ -1156,23 +837,10 @@ export class Search {
     `;
   }
 
-  // A vertical-list row (logo + name) used for the M3U-only channel results.
-  private channelRow(ch: Channel): ReturnType<typeof html> {
-    const idx = PlaylistService.indexOf(ch);
-    return html`
-      <div class="search-channel-row" data-focusable data-key="ch:${String(idx)}"
-           data-channel-index="${String(idx)}">
-        ${ch.logo
-          ? html`<img class="search-row-logo" src="${ch.logo}" alt="" loading="lazy" onerror="this.style.display='none'">`
-          : html`<div class="search-row-logo search-row-logo-empty">${ch.name.charAt(0)}</div>`}
-        <span class="search-row-name">${raw(channelLockBadge(ch))}${ch.name}</span>
-      </div>
-    `;
-  }
-
   private movieTile(v: VodItem): ReturnType<typeof html> {
     return html`
-      <div class="catalog-tile" data-focusable data-key="v:${v.streamId}" data-stream-id="${v.streamId}">
+      <div class="catalog-tile" data-focusable data-key="v:${v.streamId}" data-stream-id="${v.streamId}"
+           data-focus-id="${vodFocusId(v)}">
         <div class="catalog-poster-wrap">${this.posterCell(v.name, v.poster)}${
           raw(vodLockBadge(v))}</div>
         <div class="catalog-tile-name">${v.name}</div>
@@ -1182,7 +850,8 @@ export class Search {
 
   private seriesTile(s: SeriesItem): ReturnType<typeof html> {
     return html`
-      <div class="catalog-tile" data-focusable data-key="s:${s.seriesId}" data-series-id="${s.seriesId}">
+      <div class="catalog-tile" data-focusable data-key="s:${s.seriesId}" data-series-id="${s.seriesId}"
+           data-focus-id="${seriesFocusId(s)}">
         <div class="catalog-poster-wrap">${this.posterCell(s.name, s.poster)}${
           raw(seriesLockBadge(s))}</div>
         <div class="catalog-tile-name">${s.name}</div>
@@ -1190,302 +859,42 @@ export class Search {
     `;
   }
 
-  private async buildProgramIndex(force: boolean, sessionId: number): Promise<boolean | null> {
-    if (!force
-        && this.indexedChannels === PlaylistService.channels
-        && this.indexedGuideRevision === EpgService.guideRevision) {
-      return this.indexProgrammes(sessionId);
-    }
-    const generation = ++this.programIndexGeneration;
-    const channels = PlaylistService.channels;
-    const guideRevision = EpgService.guideRevision;
-    const programs: ProgramResult[] = [];
-    const runs = new ProgrammeRuns();
-    let channelIndex = 0;
-    let channelPrograms: Programme[] = [];
-    let programmeIndex = 0;
-    const shouldContinue = (): boolean =>
-      this.active && generation === this.programIndexGeneration;
-    const collected = await runInFrameSlices(() => {
-      if (programmeIndex < channelPrograms.length) {
-        programs.push({
-          channel: channels[channelIndex - 1],
-          channelIndex: channelIndex - 1,
-          programme: channelPrograms[programmeIndex++],
-        });
-        return false;
-      }
-      if (channelIndex >= channels.length) return true;
-      const channel = channels[channelIndex++];
-      const epgId = EpgService.findChannelId(channel);
-      channelPrograms = epgId ? EpgService.getProgrammes(epgId) ?? [] : [];
-      programmeIndex = 0;
-      if (epgId && channelPrograms.length) {
-        runs.add(channelIndex - 1, EpgService.programmeCacheOrigin(epgId), channelPrograms.length);
-      }
-      return false;
-    }, { shouldContinue });
-    if (!collected) return null;
-
-    this.programIndex = programs;
-    this.programRuns = runs;
-    this.indexedChannels = channels;
-    this.indexedGuideRevision = guideRevision;
-    return this.indexProgrammes(sessionId);
+  // Typing settled or AI alternatives arrived for the query shown: rank it
+  // again, which only appends results and sections, so focus stays.
+  private applyExpansion(key: string): void {
+    // Shown AI results come from the AI's filter; the expansion waits for all results.
+    if (!this.active || expansionQuery(this.query) !== key || this.askShownFor(this.query)) return;
+    const preserveOffsets = !this.queryPending;
+    this.cancelScheduledQuery();
+    this.expansionGeneration = this.queryGeneration;
+    void this.startQuery(this.queryGeneration, preserveOffsets);
   }
 
-  private indexProgrammes(sessionId: number): Promise<boolean> {
-    const programs = this.programIndex;
-    const postProgrammes = (): Promise<boolean> => this.postSource(
-      sessionId,
-      'programmes',
-      programs.length,
-      index => programDocument(programs[index]),
-    );
-    // Cached programme documents join the worker's channel documents, so
-    // they must come from the very channel list the program index walked.
-    const cachedProgrammes = this.workerChannels === this.indexedChannels
-      && sessionId === this.workerSession
-      ? this.programRuns.request(
-        sampleDocuments(programs.length, index => programDocument(programs[index])),
-      )
-      : null;
-    return cachedProgrammes
-      ? this.indexWorkerFromCache({ sessionId, cachedProgrammes }, postProgrammes)
-      : postProgrammes();
+  // Where the focused result sits, when the keys drive a ring shown in the results.
+  private focusAnchor(): { key: string; top: number } | null {
+    if (Focus.owner() !== this.focusScope || InputMode.current !== 'keys' || this.focusScope.concealed) return null;
+    const focused = this.nav.focused;
+    const key = focused && this.container.contains(focused) ? focused.getAttribute('data-key') : null;
+    return key && focused ? { key, top: focused.getBoundingClientRect().top } : null;
   }
 
-  private async indexCatalog(sessionId: number, movies: boolean, series: boolean): Promise<boolean> {
-    const vod = this.allVod;
-    const allSeries = this.allSeries;
-    // A newer refresh may have replaced a list; its own index adopts that one.
-    const adopt = (sources: SearchIndexSource[]): void => {
-      if (sessionId !== this.workerSession) return;
-      if (sources.indexOf('movies') >= 0 && vod === this.allVod) this.indexedVod = vod;
-      if (sources.indexOf('series') >= 0 && allSeries === this.allSeries) this.indexedSeries = allSeries;
-    };
-    const post = async (sources: SearchIndexSource[]): Promise<boolean> => {
-      for (const source of sources) {
-        let items: Array<{ name: string }> = source === 'movies' ? vod : allSeries;
-        // A newer refresh replaced this list and posts its own; an older post
-        // landing after it would leave the worker on the older list.
-        if (items !== (source === 'movies' ? this.allVod : this.allSeries)) continue;
-        if (isRecordList(items)) {
-          const group = source === 'movies' ? 'movies' : 'series';
-          const list = await this.leaveRecordMode(sessionId, group);
-          if (list === 'replaced') continue;
-          if (list === 'synced') {
-            const record = group === 'movies' ? this.vodRecord : this.seriesRecord;
-            if (!record) return false;
-            const retry: SearchIndexRequest = group === 'movies'
-              ? { sessionId, catalogMovies: record }
-              : { sessionId, catalogSeries: record };
-            if (!await this.indexWorkerFromCache(retry, post, adopt)) return false;
-            continue;
-          }
-          if (!list) return false;
-          items = list;
-        }
-        const names = items;
-        const result = this.postSource(sessionId, source, names.length, index => names[index].name);
-        const own = this.sourcePosts[source];
-        if (!await result) return false;
-        // A newer post replaced this one and shares its outcome, not its list.
-        if (this.sourcePosts[source] === own && sessionId === this.workerSession) {
-          if (source === 'movies') this.indexedVod = names as VodItem[];
-          else this.indexedSeries = names as SeriesItem[];
-        }
-      }
-      return true;
-    };
-    const request: SearchIndexRequest = { sessionId };
-    const posted: SearchIndexSource[] = [];
-    if (movies && this.vodRecord) request.catalogMovies = this.vodRecord;
-    else if (movies && this.vodCache) request.cachedMovies = this.vodCache;
-    else if (movies) posted.push('movies');
-    if (series && this.seriesRecord) request.catalogSeries = this.seriesRecord;
-    else if (series && this.seriesCache) request.cachedSeries = this.seriesCache;
-    else if (series) posted.push('series');
-    if (!request.cachedMovies && !request.cachedSeries
-      && !request.catalogMovies && !request.catalogSeries) return post(posted);
-    const cached = await this.indexWorkerFromCache(request, post, adopt);
-    return cached && post(posted);
-  }
-
-  // The worker could not read the catalog record. Syncing it again once lets
-  // the worker read or fetch it; failing that, the list loads here and its
-  // names are posted. 'replaced': a newer load took over the source.
-  private leaveRecordMode(sessionId: number, source: 'movies' | 'series'): Promise<RecordFallback> {
-    const running = this.fallbacks[source];
-    if (running && running.sessionId === sessionId) return running.result;
-    const result = this.fallBack(sessionId, source);
-    const entry = { sessionId, result };
-    this.fallbacks[source] = entry;
-    const done = (): void => { if (this.fallbacks[source] === entry) delete this.fallbacks[source]; };
-    result.then(done, done);
-    return result;
-  }
-
-  private async fallBack(sessionId: number, source: 'movies' | 'series'): Promise<RecordFallback> {
-    const account = this.account;
-    if (!account || !this.active) return null;
-    const standIn = source === 'movies' ? this.allVod : this.allSeries;
-    const current = (): boolean => sessionId === this.workerSession
-      && (source === 'movies' ? this.allVod : this.allSeries) === standIn;
-    const concealing = ParentalControlService.concealing;
-    if (!this.recordFallback) this.recordFallback = new AbortController();
-    const signal = this.recordFallback.signal;
-    try {
-      if (this.resynced[source] !== sessionId) {
-        this.resynced[source] = sessionId;
-        const record = await (source === 'movies' ? syncAllVodStreams : syncAllSeries)(account, signal);
-        if (!current()) return 'replaced';
-        const failed = source === 'movies' ? this.vodRecord : this.seriesRecord;
-        // The same reference would only fail the same way again.
-        if (record && !(failed && sameCacheRef(failed.record, record))) {
-          const kind = source === 'movies' ? 'vod' : 'series';
-          const catalog = { record, concealment: searchConcealment(kind, account.id, this.arabic) };
-          if (source === 'movies') this.vodRecord = catalog;
-          else this.seriesRecord = catalog;
-          return 'synced';
-        }
-      }
-      if (source === 'movies') {
-        const data = await loadAllVodStreams(account, signal);
-        if (!current()) return 'replaced';
-        this.allVod = selectCatalogItems(data, concealing || !!this.arabic,
-          pageConcealed(isVodConcealed, concealing, this.arabic?.vod)).items;
-        this.vodRecord = null;
-        return this.allVod;
-      }
-      const data = await loadAllSeries(account, signal);
-      if (!current()) return 'replaced';
-      this.allSeries = selectCatalogItems(data, concealing || !!this.arabic,
-        pageConcealed(isSeriesConcealed, concealing, this.arabic?.series)).items;
-      this.seriesRecord = null;
-      return this.allSeries;
-    } catch (error) {
-      if (signal.aborted) return null;
-      log.error('Search catalog load failed', 'event=xtream.search.load.failed', `resource=${source}`, error);
-      return null;
-    }
-  }
-
-  private async indexWorker(request: SearchIndexRequest): Promise<boolean> {
-    const pending = runAppWorkerTask('search.index', request);
-    // Record the worker that took the reset, not whichever one runs when the index is marked ready.
-    const generation = appWorkerGeneration();
-    const response = await pending;
-    const accepted = response.accepted && request.sessionId === this.workerSession;
-    if (accepted && request.reset) {
-      this.workerResetGeneration = generation;
-      this.indexedVod = [];
-      this.indexedSeries = [];
-    }
-    return accepted;
-  }
-
-  // The worker reads the documents from IndexedDB; whatever it could not
-  // read or verify is posted as plain arrays instead.
-  private async indexWorkerFromCache(
-    request: SearchIndexRequest,
-    post: (sources: SearchIndexSource[]) => Promise<boolean>,
-    loaded?: (sources: SearchIndexSource[]) => void,
-  ): Promise<boolean> {
-    const response = await runAppWorkerTask('search.index', request);
-    void persistSearchIndexes(response.persist);
-    if (!response.accepted || request.sessionId !== this.workerSession) return false;
-    if (loaded) {
-      const unresolved = (response.unresolved ?? []).map(entry => entry.source);
-      const sources: SearchIndexSource[] = [];
-      if ((request.cachedMovies || request.catalogMovies) && unresolved.indexOf('movies') < 0) sources.push('movies');
-      if ((request.cachedSeries || request.catalogSeries) && unresolved.indexOf('series') < 0) sources.push('series');
-      loaded(sources);
-    }
-    if (response.loaded) {
-      this.indexStats.persisted += response.loaded.persisted;
-      this.indexStats.built += response.loaded.built;
-    }
-    const unresolved = response.unresolved;
-    if (!unresolved?.length) return true;
-    for (const entry of unresolved) {
-      log.info(
-        'Search index cache unavailable; posting documents',
-        'event=search.worker.cache.fallback',
-        `session=${String(request.sessionId)}`,
-        `source=${entry.source}`,
-        `reason=${entry.reason}`,
-      );
-    }
-    return post(unresolved.map(entry => entry.source));
-  }
-
-  // The worker stages one sequence per source, so posts of a source take
-  // turns; one replaced by a newer post ends early and shares its outcome.
-  private postSource(
-    sessionId: number,
-    source: SearchIndexSource,
-    total: number,
-    documentAt: (index: number) => string[] | string,
-  ): Promise<boolean> {
-    const previous = this.sourcePosts[source];
-    if (total && this.pendingIndex && sessionId === this.workerSession) this.indexStats.posted++;
-    let sent = (): void => undefined;
-    const post: SourcePost = {
-      id: ++this.sourcePostId,
-      sent: new Promise<void>(resolve => { sent = resolve; }),
-      result: Promise.resolve(false),
-    };
-    this.sourcePosts[source] = post;
-    post.result = (async (): Promise<boolean> => {
-      let posts: Promise<boolean>[] | null;
-      try {
-        if (previous) await previous.sent;
-        posts = await this.postChunks(post.id, sessionId, source, total, documentAt);
-      } finally {
-        sent();
-      }
-      if (!posts) return this.sourcePosts[source]!.result;
-      const accepted = await Promise.all(posts);
-      return accepted.length > 0 && accepted.every(Boolean) && sessionId === this.workerSession;
-    })();
-    return post.result;
-  }
-
-  // Post a source in slices, one per frame, so no single message clones
-  // enough text to stall an animation. null: a newer post replaced this one.
-  private async postChunks(
-    id: number,
-    sessionId: number,
-    source: SearchIndexSource,
-    total: number,
-    documentAt: (index: number) => string[] | string,
-  ): Promise<Promise<boolean>[] | null> {
-    const size = CONFIG.SEARCH.INDEX_CHUNK_SIZE;
-    const posts: Promise<boolean>[] = [];
-    let start = 0;
-    do {
-      if (start > 0) await nextFrame();
-      if (this.sourcePosts[source]?.id !== id) {
-        void Promise.all(posts).catch(() => undefined);
-        return null;
-      }
-      if (sessionId !== this.workerSession) break;
-      const end = Math.min(total, start + size);
-      const chunk: SearchIndexChunk = { source, start, total };
-      if (source === 'movies' || source === 'series') {
-        const names: string[] = [];
-        for (let index = start; index < end; index++) names.push(documentAt(index) as string);
-        chunk.names = names;
-      } else {
-        const documents: string[][] = [];
-        for (let index = start; index < end; index++) documents.push(documentAt(index) as string[]);
-        chunk.documents = documents;
-      }
-      posts.push(this.indexWorker({ sessionId, chunk }));
-      start = end;
-    } while (start < total);
-    return posts;
+  // Chromium 53 has no scroll anchoring: scroll a focused result that results
+  // added above it pushed down back to where it was, when the view is
+  // scrolled already or the result would leave it, and keep it above the hint.
+  private keepFocusAnchor(anchor: { key: string; top: number }): void {
+    const view = this.container.querySelector<HTMLElement>('.search-view');
+    const moved = Array.prototype.filter.call(
+      this.container.querySelectorAll('[data-key]'),
+      (el: Element) => el.getAttribute('data-key') === anchor.key,
+    )[0] as HTMLElement | undefined;
+    if (!view || !moved) return;
+    const box = moved.getBoundingClientRect();
+    const bottom = view.getBoundingClientRect().bottom;
+    const shift = box.top - anchor.top;
+    if (shift && (view.scrollTop > 0 || box.bottom > bottom)) view.scrollTop += shift;
+    // The hint's band can take the room the result sat in.
+    const below = moved.getBoundingClientRect().bottom - bottom;
+    if (below > 0) view.scrollTop += below;
   }
 
   private startQuery(generation: number, preserveOffsets = false): Promise<void> {
@@ -1499,23 +908,31 @@ export class Search {
   }
 
   private async runWorkerQuery(generation: number, preserveOffsets: boolean): Promise<void> {
-    const repost = this.channelRepost;
-    if (repost && repost.sessionId === this.workerSession) {
+    // A closed session has no worker to ask; reopening it runs the query.
+    if (!this.active) return;
+    const repost = this.engine.pendingRepost();
+    if (repost) {
       // A new query must not leave the last one's results up to be picked.
       if (!preserveOffsets && this.query.trim()) {
         this.queryPending = true;
         this.render();
       }
-      await repost.done;
-      if (generation !== this.queryGeneration) return;
+      await repost;
+      if (generation !== this.queryGeneration || !this.active) return;
     }
     const query = this.query;
-    const sessionId = this.workerSession;
+    const engine = this.engine;
+    const sessionId = engine.session;
     if (!query.trim()) return;
-    const partial = this.partialIndex();
-    if (this.pendingIndex && !partial) {
+    // The repost's final query restores programs. Don't remove a focused row in the meantime.
+    const keepProgram = (): boolean => preserveOffsets && engine.repostingChannels
+      && Focus.owner() === this.focusScope && !!this.navKey()?.startsWith('p:');
+    if (keepProgram()) return;
+    const partial = engine.partialIndex();
+    // Kept results stand until the whole index is back, as the hint would.
+    if (engine.pendingIndex && (!partial || this.keptForResume)) {
       // The ready index runs this query; until then the hint stands in.
-      if (!this.indexStats.hintAt) this.indexStats.hintAt = Date.now();
+      engine.hintShown();
       this.render();
       this.applyPendingFocus();
       return;
@@ -1528,28 +945,26 @@ export class Search {
     let recoveryAttempted = false;
     // A rebuild failed recently: rank on the main thread, quietly, until the delay passes.
     let retryPending = false;
-    const lists = this.indexedLists();
+    const lists = engine.indexedLists();
     try {
-      if (this.workerIndexLost && !partial) {
+      if (engine.workerLost && !partial) {
+        if (engine.repostingChannels) return;
         recoveryAttempted = true;
-        retryPending = this.recoveryRetryPending(sessionId);
-        if (!retryPending) response = await this.recoverWorkerQuery(sessionId, query, 'lost');
+        retryPending = engine.recoveryRetryPending(sessionId);
+        if (!retryPending) response = await engine.recoverWorkerQuery(sessionId, query, 'lost');
       } else {
-        const pending = runAppWorkerTask('search.query', this.queryRequest({
-          sessionId,
-          query,
-          limit: this.resultLimit,
-          includeCatalog: !!this.account && !this.pendingIndex?.catalog && !this.lostSources?.catalog,
-          includeProgrammes: !this.pendingIndex?.programmes && !this.lostSources?.programmes,
-        }));
-        const worker = appWorkerGeneration();
+        const { pending, worker } = engine.queryWorker(sessionId, query);
         response = await pending;
-        this.keepDelivered(response, worker);
+        engine.keepDelivered(response, worker);
       }
     } catch (error) {
-      if (generation !== this.queryGeneration || sessionId !== this.workerSession || !this.active) return;
+      if (generation !== this.queryGeneration || sessionId !== engine.session || !this.active) return;
+      if (engine.repostingChannels) {
+        log.warn('Search worker query failed during channel refresh; retrying after refresh', error);
+        return;
+      }
       recoveryAttempted = true;
-      retryPending = this.recoveryRetryPending(sessionId);
+      retryPending = engine.recoveryRetryPending(sessionId);
       if (!retryPending) {
         log.error(
           'Search worker query failed; rebuilding its index',
@@ -1558,14 +973,16 @@ export class Search {
           `session=${String(sessionId)}`,
           error,
         );
-        response = await this.recoverWorkerQuery(sessionId, query, 'query_failed');
+        response = await engine.recoverWorkerQuery(sessionId, query, 'query_failed');
       }
     }
-    if (generation !== this.queryGeneration || sessionId !== this.workerSession || !this.active) {
+    if (generation !== this.queryGeneration || sessionId !== engine.session || !this.active) {
       return;
     }
+    // The refresh reruns the latest query; only that query should rebuild a lost worker.
+    if (keepProgram() || (!response && engine.repostingChannels)) return;
     if (!response && !recoveryAttempted) {
-      retryPending = this.recoveryRetryPending(sessionId);
+      retryPending = engine.recoveryRetryPending(sessionId);
     }
     if (!response && !recoveryAttempted && !retryPending) {
       log.warn(
@@ -1574,17 +991,20 @@ export class Search {
         'scope=unified',
         `session=${String(sessionId)}`,
       );
-      response = await this.recoverWorkerQuery(sessionId, query, 'missing');
-      if (generation !== this.queryGeneration || sessionId !== this.workerSession || !this.active) {
+      response = await engine.recoverWorkerQuery(sessionId, query, 'missing');
+      if (generation !== this.queryGeneration || sessionId !== engine.session || !this.active) {
         return;
       }
     }
-    if (response && !sameLists(lists, this.indexedLists())) {
+    // AI results stand until the query changes or the viewer leaves them.
+    if (this.askShownFor(query) && await this.refreshAsk(generation, sessionId, preserveOffsets)) return;
+    if (response && engine.listsMoved(lists)) {
       // The lists changed under the reply, so its indices may not map onto them.
       return this.runWorkerQuery(generation, preserveOffsets);
     }
     if (response) {
-      this.applyQueryResponse(response, this.indexedVod, this.indexedSeries);
+      const answer = response;
+      this.applyQueryResponse(answer, () => engine.workerResults(answer));
       this.catalogQuery = query;
     } else {
       if (!retryPending) {
@@ -1597,321 +1017,128 @@ export class Search {
       }
       const movies = this.visibleMovies;
       const series = this.visibleSeries;
-      this.applyQueryResponse(this.queryLocally(query), this.allVod, this.allSeries);
+      if (!await engine.ensureProgramIndex()) return;
+      if (generation !== this.queryGeneration || sessionId !== engine.session || !this.active) return;
+      const local = engine.queryLocally(query);
+      this.applyQueryResponse(local, () => engine.localResults(local));
       // A record cannot rank here, so the worker's last answer to this query stands.
       if (this.catalogQuery === query) {
-        if (isRecordList(this.allVod)) this.visibleMovies = movies;
-        if (isRecordList(this.allSeries)) this.visibleSeries = series;
+        const records = engine.catalogRecords();
+        if (records.movies) this.visibleMovies = movies;
+        if (records.series) this.visibleSeries = series;
       } else {
         this.catalogQuery = null;
       }
     }
     this.queryPending = false;
-    // The latest query's results are the fullest; no older partial one is pending.
-    if (generation === this.queryGeneration) this.completingPartial = null;
+    if (generation === this.queryGeneration) this.engine.clearCompletion();
     if (!preserveOffsets) this.resetVirtualOffsets();
-    this.render();
+    // Measured right before the render, so a key pressed while it ranked counts.
+    const anchor = generation === this.expansionGeneration ? this.focusAnchor() : null;
+    this.renderKeepingFocus(preserveOffsets, anchor);
     this.applyPendingFocus();
-  }
-
-  private queryLocally(query: string): SearchQueryResponse {
-    const channels = PlaylistService.searchLocalRanked(query, this.resultLimit);
-    const programmes = rankPreparedTopK(
-      prepareSearchItems(this.programIndex, programDocument),
-      query,
-      this.resultLimit,
-    );
-    const movies = this.account
-      ? rankPreparedNamesTopK(prepareNameSearchItems(this.allVod), query, this.resultLimit)
-      : { items: [], hasMore: false };
-    const series = this.account
-      ? rankPreparedNamesTopK(prepareNameSearchItems(this.allSeries), query, this.resultLimit)
-      : { items: [], hasMore: false };
-    return {
-      channels: {
-        indices: channels.items.map(channel => PlaylistService.indexOf(channel)),
-        hasMore: channels.hasMore,
-      },
-      programmes: {
-        indices: indicesOf(this.programIndex, programmes.items),
-        hasMore: programmes.hasMore,
-      },
-      movies: {
-        indices: indicesOf(this.allVod, movies.items),
-        hasMore: movies.hasMore,
-      },
-      series: {
-        indices: indicesOf(this.allSeries, series.items),
-        hasMore: series.hasMore,
-      },
-    };
-  }
-
-  private queryRequest(request: SearchQueryRequest): SearchQueryRequest {
-    // Every worker numbers its epochs from the start, so another worker's
-    // epoch could match the kept one by chance.
-    if (appWorkerGeneration() !== this.deliveredWorker) this.delivered = deliveredItems(-1);
-    const kept = this.delivered;
-    const { DELIVERED_KEEP_FACTOR, DELIVERED_KEEP_MIN, RESULT_CAP } = CONFIG.SEARCH;
-    const cap = Math.min(RESULT_CAP, Math.max(this.resultLimit * DELIVERED_KEEP_FACTOR, DELIVERED_KEEP_MIN));
-    // -1 past the cap: the worker starts a new epoch, so the page drops the
-    // items that earlier queries left behind.
-    request.delivered = {
-      epoch: kept.epoch,
-      movies: kept.movies.size > cap ? -1 : kept.movies.size,
-      series: kept.series.size > cap ? -1 : kept.series.size,
-    };
-    return request;
-  }
-
-  // Every answer's record items are kept, even one a newer query superseded:
-  // the worker counts them as sent.
-  private keepDelivered(response: SearchQueryResponse | null, worker: number | null): void {
-    const items = response?.items;
-    if (!items) return;
-    this.deliveredWorker = worker;
-    if (items.epoch !== this.delivered.epoch) this.delivered = deliveredItems(items.epoch);
-    const kept = this.delivered;
-    for (const [index, item] of items.movies) kept.movies.set(index, item);
-    for (const [index, item] of items.series) kept.series.set(index, item);
-  }
-
-  private indexedLists(): unknown[] {
-    return [PlaylistService.channels, this.programIndex, this.indexedVod, this.indexedSeries];
-  }
-
-  private async recoverWorkerQuery(
-    sessionId: number,
-    query: string,
-    reason: string,
-  ): Promise<SearchQueryResponse | null> {
-    const startedAt = Date.now();
-    try {
-      let recovery = this.recovery;
-      const owner = !recovery || recovery.sessionId !== sessionId;
-      if (!recovery || owner) {
-        const rebuilt = this.rebuildWorkerIndex(sessionId);
-        const current = { sessionId, done: rebuilt };
-        const clear = (): void => {
-          if (this.recovery === current) this.recovery = null;
-        };
-        // Recorded before any query waiting on the rebuild resumes.
-        const failed = (): void => this.recoveryFailed(sessionId);
-        rebuilt.then(done => { if (!done) failed(); }, failed);
-        current.done.then(clear, clear);
-        this.recovery = current;
-        recovery = current;
-      }
-      if (!await recovery.done) return null;
-      const pending = runAppWorkerTask('search.query', this.queryRequest({
-        sessionId,
-        query,
-        limit: this.resultLimit,
-        includeCatalog: !!this.account,
-      }));
-      const worker = appWorkerGeneration();
-      const response = await pending;
-      this.keepDelivered(response, worker);
-      if (response && owner) {
-        log.info(
-          'Search worker recovery completed',
-          'event=search.worker.recovery.completed',
-          'scope=unified',
-          `session=${String(sessionId)}`,
-          `reason=${reason}`,
-          `elapsedMs=${String(Date.now() - startedAt)}`,
-        );
-      }
-      return response;
-    } catch (error) {
-      const retry = this.recoveryRetry;
-      if (retry?.sessionId === sessionId) {
-        if (retry.logged) return null;
-        retry.logged = true;
-      }
-      log.error(
-        'Search worker recovery failed',
-        'event=search.worker.recovery.failed',
-        'scope=unified',
-        `session=${String(sessionId)}`,
-        `reason=${reason}`,
-        error,
-      );
-      return null;
+    // Typing settled while this unsettled ranking ran, so the settled one the
+    // pause asked for found no answer to check yet: run it now.
+    const settledKey = this.moreWhenSettled;
+    if (settledKey !== null && this.expansion.settledOn(query)) {
+      void Promise.resolve().then(() => this.applyExpansion(settledKey));
     }
   }
 
-  private recoveryRetryPending(sessionId: number): boolean {
-    const retry = this.recoveryRetry;
-    // A new worker replaced the one the rebuild failed on, so it may succeed now.
-    return !!retry
-      && retry.sessionId === sessionId
-      && retry.generation === appWorkerGeneration()
-      && performance.now() < retry.at;
-  }
-
-  private recoveryFailed(sessionId: number): void {
-    if (sessionId !== this.workerSession) return;
-    const retry = this.recoveryRetry;
-    this.recoveryRetry = {
-      sessionId,
-      at: performance.now() + CONFIG.SEARCH.INDEX_RETRY_DELAY_MS,
-      generation: appWorkerGeneration(),
-      logged: retry?.sessionId === sessionId && retry.logged,
-    };
-  }
-
-  private async rebuildWorkerIndex(sessionId: number): Promise<boolean> {
-    // Its reset would wipe the newer session's index.
-    if (sessionId !== this.workerSession) return false;
-    // Partial until every source below is in: no refresh may mark it ready
-    // or a reopen reuse it, and queries wait for this rebuild.
-    this.invalidateWorkerIndex();
-    this.workerIndexLost = true;
-    this.lostSources = null;
-    if (!await this.indexWorker({ sessionId, reset: true })) return false;
-    // Any list may be replaced meanwhile, and a newer post of a source may
-    // carry an older list: post until the worker holds the current lists,
-    // each from this rebuild's own post.
-    const posted: Partial<Record<SearchIndexSource, { list: unknown[]; post?: SourcePost }>> = {};
-    let channels: Channel[];
-    let channelsComplete = false;
-    let changed: boolean;
-    do {
-      changed = false;
-      const current = PlaylistService.channels;
-      const programs = this.programIndex;
-      const movies = this.allVod;
-      const series = this.allSeries;
-      channels = current;
-      channelsComplete = PlaylistService.complete;
-      const sources: Array<[SearchIndexSource, unknown[], (index: number) => string[] | string]> = [
-        ['channels', current, index => channelDocument(current[index])],
-        ['programmes', programs, index => programDocument(programs[index])],
-        ['movies', movies, index => movies[index].name],
-        ['series', series, index => series[index].name],
-      ];
-      for (const [source, list, documentAt] of sources) {
-        const last = posted[source];
-        if (last && last.list === list && last.post === this.sourcePosts[source]) continue;
-        changed = true;
-        if (isRecordList(list)) {
-          // The worker reads the record again, or a fallback posts the loaded
-          // list; either way the list it adopted is what it now holds.
-          if (!await this.indexCatalog(sessionId, source === 'movies', source === 'series')
-            || sessionId !== this.workerSession) return false;
-          posted[source] = {
-            list: source === 'movies' ? this.indexedVod : this.indexedSeries,
-            post: this.sourcePosts[source],
-          };
-          continue;
-        }
-        const result = this.postSource(sessionId, source, list.length, documentAt);
-        const post = this.sourcePosts[source];
-        if (!await result || sessionId !== this.workerSession) return false;
-        posted[source] = { list, post };
-        if (this.sourcePosts[source] !== post) continue;
-        if (source === 'movies') this.indexedVod = movies;
-        if (source === 'series') this.indexedSeries = series;
-      }
-    } while (changed);
-    // A post lost meanwhile left its source changed, so the loop reposted it.
-    this.workerIndexLost = false;
-    this.recoveryRetry = null;
-    this.workerChannels = channels;
-    this.workerChannelsComplete = channelsComplete;
-    this.markWorkerIndexReady(this.account);
-    return true;
-  }
-
-  private applyQueryResponse(
-    response: SearchQueryResponse,
-    vod: VodItem[],
-    series: SeriesItem[],
+  private renderKeepingFocus(
+    preserveOffsets: boolean,
+    anchor: { key: string; top: number } | null = null,
   ): void {
-    this.visibleChannels = itemsAt(PlaylistService.channels, response.channels.indices);
-    this.visiblePrograms = itemsAt(this.programIndex, response.programmes.indices);
-    // An answer from another epoch indexes items this page no longer keeps.
-    const kept = response.items?.epoch === this.delivered.epoch ? this.delivered : null;
-    this.visibleMovies = isRecordList(vod)
-      ? (kept ? keptAt(kept.movies, response.movies.indices) : [])
-      : itemsAt(vod, response.movies.indices);
-    this.visibleSeries = isRecordList(series)
-      ? (kept ? keptAt(kept.series, response.series.indices) : [])
-      : itemsAt(series, response.series.indices);
-    this.hasMoreResults = response.channels.hasMore || response.programmes.hasMore
-      || response.movies.hasMore || response.series.hasMore;
+    const focused = preserveOffsets
+      && Focus.owner() === this.focusScope
+      && this.nav.focused
+      && this.container.contains(this.nav.focused)
+      ? this.nav.focused
+      : null;
+    const focusedKey = focused?.dataset.key ?? null;
+    const activeRing = InputMode.current === 'keys' && !this.focusScope.concealed;
+    this.render();
+    if (anchor) this.keepFocusAnchor(anchor);
+    if (focused && (!this.nav.focused || !this.container.contains(this.nav.focused))) {
+      if (activeRing) {
+        const replacement = (focusedKey ? this.revealFocusedKey(focusedKey) : null) ?? this.firstResult();
+        if (replacement) this.nav.focus(replacement);
+        else this.handlers.onRevealTabBar();
+      } else {
+        const replacement = (focusedKey ? this.resolveKey(focusedKey) : null) ?? this.firstResult();
+        this.nav.focused = replacement;
+        this.focusScope.track(replacement?.dataset.key ?? null);
+      }
+    }
+  }
+
+  private revealFocusedKey(key: string): HTMLElement | null {
+    const found = this.resolveKey(key);
+    if (found) return found;
+    let section: 'channels-rail' | 'programmes' | 'movies' | 'series' | null = null;
+    let index = -1;
+    if (key.startsWith('ch:')) {
+      const chIdx = parseInt(key.slice(3), 10);
+      section = 'channels-rail';
+      index = this.visibleChannels.findIndex(ch => PlaylistService.indexOf(ch) === chIdx);
+    } else if (key.startsWith('v:')) {
+      const streamId = key.slice(2);
+      section = 'movies';
+      index = this.visibleMovies.findIndex(v => v.streamId === streamId);
+    } else if (key.startsWith('s:')) {
+      const seriesId = key.slice(2);
+      section = 'series';
+      index = this.visibleSeries.findIndex(s => s.seriesId === seriesId);
+    } else if (key.startsWith('p:')) {
+      const parts = key.slice(2).split(':');
+      const chIdx = parseInt(parts[0], 10);
+      const startMs = parseInt(parts[1], 10);
+      section = 'programmes';
+      index = this.visiblePrograms.findIndex(
+        r => r.channelIndex === chIdx && r.programme.start.getTime() === startMs,
+      );
+    }
+    if (!section || index < 0) return null;
+    const horizontal = section !== 'programmes';
+    const scroll = this.container.querySelector<HTMLElement>(`[data-search-virtual="${section}"]`);
+    this.virtualizers()[section].ensureVisible(
+      index,
+      horizontal
+        ? this.railContentWidth(scroll)
+        : scroll?.clientHeight || SEARCH_LIST_VIEWPORT,
+    );
+    this.render();
+    return this.resolveKey(key);
+  }
+
+
+  private applyQueryResponse(response: SearchQueryResponse, results: () => ResultLists): void {
+    this.expandedTerms = response.expanded ?? [];
+    this.moreWhenSettled = response.moreWhenSettled ? expansionQuery(this.query) : null;
+    this.showResults(results());
+  }
+
+  private showResults(results: ResultLists): void {
+    this.resultsQuery = this.query.trim();
+    this.visibleChannels = results.channels;
+    this.visiblePrograms = results.programs;
+    this.visibleMovies = results.movies;
+    this.visibleSeries = results.series;
   }
 
   private clearResults(): void {
+    this.resultsQuery = null;
+    this.keptForResume = false;
     this.catalogQuery = null;
+    this.moreWhenSettled = null;
+    this.expandedTerms = [];
+    this.sectionOrder = [];
     this.visibleChannels = [];
     this.visiblePrograms = [];
     this.visibleMovies = [];
     this.visibleSeries = [];
-    this.hasMoreResults = false;
     this.queryPending = false;
     this.resetVirtualOffsets();
-  }
-
-  private canReuseWorkerIndex(account: PlaylistEntry | null): boolean {
-    return this.workerIndexReady
-      && !this.workerIndexLost
-      && this.workerIndexedChannels === PlaylistService.channels
-      && this.workerIndexedChannelsComplete
-      && PlaylistService.complete
-      && this.workerIndexedGuideRevision === EpgService.guideRevision
-      && this.workerIndexedAccountId === (account?.id ?? null)
-      && (!account
-        || (this.loadedFor === account.id
-          && this.workerIndexedVod === this.allVod
-          && this.workerIndexedSeries === this.allSeries));
-  }
-
-  private markWorkerIndexReady(account: PlaylistEntry | null): void {
-    this.workerIndexReady = true;
-    // What the worker holds: the channels posted and the guide data the
-    // posted program index was built from, which can trail the services'.
-    this.workerIndexedChannels = this.workerChannels;
-    this.workerIndexedChannelsComplete = this.workerChannelsComplete;
-    this.workerIndexedGuideRevision = this.indexedChannels === this.workerChannels
-      ? this.indexedGuideRevision
-      : null;
-    this.workerIndexedAccountId = account?.id ?? null;
-    this.workerIndexedGeneration = this.workerResetGeneration;
-    // What the worker holds, which trails allVod/allSeries while a refresh posts.
-    this.workerIndexedVod = this.indexedVod;
-    this.workerIndexedSeries = this.indexedSeries;
-    log.info(
-      'Search worker index ready',
-      'event=search.worker.index.ready',
-      'scope=unified',
-      `session=${String(this.workerSession)}`,
-      `channels=${String(PlaylistService.channels.length)}`,
-      `programmes=${String(this.programIndex.length)}`,
-      `movies=${String(this.allVod.length)}`,
-      `series=${String(this.allSeries.length)}`,
-    );
-  }
-
-  private invalidateWorkerIndex(): void {
-    const wasReady = this.workerIndexReady;
-    this.workerIndexReady = false;
-    this.workerIndexedChannels = null;
-    this.workerIndexedChannelsComplete = false;
-    this.workerIndexedGuideRevision = null;
-    this.workerIndexedAccountId = null;
-    this.workerIndexedGeneration = null;
-    this.workerIndexedVod = null;
-    this.workerIndexedSeries = null;
-    if (wasReady) {
-      log.debug(
-        'Search worker index invalidated',
-        'event=search.worker.index.released',
-        'scope=unified',
-        `session=${String(this.workerSession)}`,
-      );
-    }
   }
 
   private programRow(result: ProgramResult, index: number): ReturnType<typeof html> {
@@ -1923,15 +1150,15 @@ export class Search {
       ? t('search.liveNow')
       : state === 'future'
         ? (ReminderService.has(channelKey(channel), programme.start.getTime()) ? t('search.reminderSet') : t('search.setReminder'))
-        : XtreamArchiveService.isAvailable(channel, programme.start.getTime()) ? t('search.catchUp') : t('search.openChannel');
+        : XtreamArchiveService.isAvailable(channel, programme.start.getTime(), Date.now(), programme.catchupId) ? t('search.catchUp') : t('search.openChannel');
     return html`
       <div class="search-program-row state-${state}" data-focusable
            data-key="p:${String(result.channelIndex)}:${String(programme.start.getTime())}"
-           data-program-index="${String(index)}">
+           data-focus-id="${programFocusId(result)}" data-program-index="${String(index)}">
         <div class="search-program-time">${day.weekday} ${day.date}<br>${formatTime(programme.start)}</div>
         <div class="search-program-body">
-          <div class="search-program-title">${programme.title}</div>
-          <div class="search-program-channel">${channel.name}${programme.category ? html` · ${programme.category}` : ''}</div>
+          <div class="search-program-title">${programTitle(programView(liveSource(channel), programme))}</div>
+          <div class="search-program-channel">${channel.name}${programGenreText(programme)}</div>
         </div>
         <div class="search-program-action">${action}</div>
       </div>
@@ -1965,9 +1192,11 @@ export class Search {
       return;
     }
 
-    if (programme.stop.getTime() <= now && channel.catchupAccountId && channel.catchupStreamId) {
+    // A stream id alone, kept for every Xtream channel, is no catch-up.
+    if (programme.stop.getTime() <= now && channel.catchupAccountId && channel.catchupStreamId
+      && hasCatchup(channel) && (!!programme.catchupId || !catchupNeedsId(channel))) {
       await XtreamArchiveService.load(channel);
-      if (!XtreamArchiveService.isAvailable(channel, programme.start.getTime())) {
+      if (!XtreamArchiveService.isAvailable(channel, programme.start.getTime(), Date.now(), programme.catchupId)) {
         showToast(t('epg.catchupUnavailable'));
         this.render();
         return;
@@ -1975,20 +1204,15 @@ export class Search {
     }
 
     if (programme.stop.getTime() <= now &&
-        XtreamArchiveService.isAvailable(channel, programme.start.getTime())) {
+        XtreamArchiveService.isAvailable(channel, programme.start.getTime(), Date.now(), programme.catchupId)) {
       const key = channelKey(channel);
-      const startMs = programme.start.getTime();
-      const progress = StorageService.getCatchupProgressList(
-        key,
-        undefined,
-        legacyChannelKey(channel),
-      )
-        .find(entry => entry.progStart === startMs && !entry.completed);
+      const found = findCatchupProgress(StorageService.getCatchupProgressList(key), catchupProgramme(programme));
+      const progress = found && !found.completed ? found : undefined;
       if (progress) {
         this.resumePrompt.show(programme.title, progress.position, {
           onResume: () => this.playProgram(result, query, progress.position),
           onStartOver: () => {
-            StorageService.clearCatchupProgress(key, startMs);
+            StorageService.clearCatchupProgress(key, catchupProgramme(programme));
             this.playProgram(result, query);
           },
           onCancel: () => { /* keep Search open */ },
@@ -2004,13 +1228,14 @@ export class Search {
     rememberQuery(query, liveParentalRequest(channel));
     let catchup: CatchupInfo | undefined;
     if (programme.stop.getTime() <= Date.now() &&
-        XtreamArchiveService.isAvailable(channel, programme.start.getTime())) {
+        XtreamArchiveService.isAvailable(channel, programme.start.getTime(), Date.now(), programme.catchupId)) {
       catchup = {
         start: Math.floor(programme.start.getTime() / 1000),
         end: Math.floor(programme.stop.getTime() / 1000),
         title: programme.title,
         description: programme.description,
         icon: programme.icon,
+        ...(programme.catchupId ? { catchupId: programme.catchupId } : {}),
         epgSourceUrl: EpgService.getSourceUrl(channel) ?? undefined,
         resumeSecs,
       };
@@ -2018,24 +1243,25 @@ export class Search {
     this.handlers.onPlayChannel(channelIndex, catchup);
   }
 
-  private render(): void {
-    const q = this.query.trim();
-    const isXtream = !!this.account;
+  // The program rows on screen translate once the results stop changing; a
+  // pending query shows none, so typing sends nothing.
+  private showTranslations(): void {
+    const scroller = this.container.querySelector<HTMLElement>('[data-search-virtual="programmes"]');
+    if (!scroller || !ProgramTranslation.active || !this.active || !inShownView(this.container)) {
+      this.releaseTranslation();
+      return;
+    }
+    const viewport = scroller.clientHeight || SEARCH_LIST_VIEWPORT;
+    const range = this.programVirtualizer.getVisibleRange(this.visiblePrograms.length, viewport);
+    ProgramTranslation.show(this, this.visiblePrograms.slice(range.start, range.end)
+      .map(result => ({ source: liveSource(result.channel), text: result.programme })));
+  }
 
+  private render(): void {
+    this.syncProgramStride();
+    const q = this.query.trim();
     const hasResults = this.visibleChannels.length > 0 || this.visiblePrograms.length > 0
       || this.visibleMovies.length > 0 || this.visibleSeries.length > 0;
-    const hasMixedLists = !isXtream
-      && this.visibleChannels.length > 0
-      && this.visiblePrograms.length > 0;
-    const channelSection = this.visibleChannels.length
-      ? this.virtualList(
-          t('common.channels'),
-          'channels-list',
-          this.visibleChannels,
-          this.channelListVirtualizer,
-          (ch) => this.channelRow(ch),
-        )
-      : '';
     const programSection = this.visiblePrograms.length
       ? this.virtualList(
           t('search.programs'),
@@ -2046,69 +1272,99 @@ export class Search {
         )
       : '';
 
-    // Xtream: horizontal poster rails for catalog results. M3U-only channels and
-    // EPG programs use compact rows so their metadata remains readable.
-    const partial = this.partialIndex();
-    const moreComing = partial || this.channelsArriving();
+    // Channels, movies, and series are horizontal tile rails; EPG programs use
+    // compact rows so their metadata remains readable.
+    const partial = this.engine.partialIndex();
+    const moreComing = partial || this.engine.channelsArriving();
+    const sectionsShown = (): Array<ReturnType<typeof html>> => {
+      const sections: Record<string, ReturnType<typeof html>> = {};
+      if (this.visibleChannels.length) {
+        sections['channels-rail'] = this.virtualRail(
+          t('common.channels'),
+          'channels-rail',
+          this.visibleChannels,
+          this.channelRailVirtualizer,
+          (ch) => this.channelTile(ch),
+        );
+      }
+      if (programSection) sections.programmes = programSection;
+      if (this.visibleMovies.length) {
+        sections.movies = this.virtualRail(
+          t('common.movies'),
+          'movies',
+          this.visibleMovies,
+          this.movieVirtualizer,
+          (v) => this.movieTile(v),
+        );
+      }
+      if (this.visibleSeries.length) {
+        sections.series = this.virtualRail(
+          t('common.series'),
+          'series',
+          this.visibleSeries,
+          this.seriesVirtualizer,
+          (s) => this.seriesTile(s),
+        );
+      }
+      this.placeSections(Object.keys(sections));
+      return this.sectionOrder.map(key => sections[key]);
+    };
+    const askShown = this.askShownFor(q);
+    const settled = !this.engine.pendingIndex && !this.queryPending && !this.engine.channelsArriving();
+    // Kept up while the results it replaced or restored load, so its focus holds.
+    const askHeld = this.ask.phase !== 'idle' || this.askUsedFor === q;
+    const askBar = q && (askShown || ((settled || askHeld) && this.askOffered(q)))
+      ? this.askBar(q)
+      : '';
     const resultsBody = !q
       ? html``
-      : this.pendingIndex && (!partial || (!hasResults && !this.queryPending))
+      : askShown
+        ? (hasResults ? html`${sectionsShown()}` : html`<p class="catalog-hint search-empty">${
+            this.engine.pendingIndex || this.queryPending ? t('search.preparing') : t('search.empty')
+          }</p>`)
+      : this.engine.pendingIndex && !this.keptForResume && (!partial || (!hasResults && !this.queryPending))
         ? html`<p class="catalog-hint search-empty">${t('search.preparing')}</p>`
       : this.queryPending
         ? html``
-        : !hasResults && this.channelsArriving()
+        : !hasResults && this.engine.channelsArriving()
         ? html`<p class="catalog-hint search-loading-more">${t('common.loading')}</p>`
         : !hasResults
         ? html`<p class="catalog-hint search-empty">${t('search.empty')}</p>`
-        : isXtream
-          ? html`
-                ${this.visibleChannels.length
-                  ? this.virtualRail(
-                      t('common.channels'),
-                      'channels-rail',
-                      this.visibleChannels,
-                      this.channelRailVirtualizer,
-                      (ch) => this.channelTile(ch),
-                    )
-                  : ''}
-                ${programSection}
-                ${this.visibleMovies.length
-                  ? this.virtualRail(
-                      t('common.movies'),
-                      'movies',
-                      this.visibleMovies,
-                      this.movieVirtualizer,
-                      (v) => this.movieTile(v),
-                    )
-                  : ''}
-                ${this.visibleSeries.length
-                  ? this.virtualRail(
-                      t('common.series'),
-                      'series',
-                      this.visibleSeries,
-                      this.seriesVirtualizer,
-                      (s) => this.seriesTile(s),
-                    )
-                  : ''}
-              `
-          : html`
-              ${channelSection}
-              ${programSection}
-            `;
+        : html`${sectionsShown()}`;
 
+    // AI results come from the AI's filter, not the expanded query, so its note stays hidden.
+    const hinted = !!q && hasResults && !askShown && !this.queryPending && this.expandedTerms.length > 0;
     // The query box lives in the tab bar; this view renders results only.
     morph(this.container, html`
-      <div class="search-view ${isXtream ? '' : 'search-lists'} ${
-        hasMixedLists ? 'search-lists-mixed' : ''
-      }" data-nav-container data-search-query="${q}"
+      <div class="search-view ${hinted ? 'search-view-hinted' : ''}" data-nav-container data-search-query="${q}"
            data-search-pending="${this.queryPending ? 'true' : 'false'}"
            data-search-partial="${moreComing ? 'true' : 'false'}">
-        <div class="search-results">${resultsBody}${moreComing && q && hasResults && !this.queryPending
+        <div class="search-results">${askBar}${resultsBody}${!askShown && moreComing && q && hasResults && !this.queryPending
           ? html`<p class="catalog-hint search-loading-more">${t('common.loading')}</p>`
           : ''}</div>
       </div>
+      ${hinted
+        ? html`<p class="catalog-hint search-expanded" data-key="search-expanded">${t('search.includingResults', {
+          terms: this.expandedTerms.join(t('common.listSeparator')),
+        })}</p>`
+        : ''}
     `);
     this.restoreVirtualOffsets();
+    this.showTranslations();
+  }
+
+  private static readonly SECTION_ORDER = ['channels-rail', 'programmes', 'movies', 'series'];
+
+  // Sections keep their place while an expansion reranks the query; one it
+  // adds comes after them, so nothing appears above focus.
+  private placeSections(present: string[]): void {
+    const fresh = Search.SECTION_ORDER.filter(key => present.indexOf(key) >= 0);
+    if (this.queryGeneration !== this.expansionGeneration) {
+      this.sectionOrder = fresh;
+      return;
+    }
+    const kept = this.sectionOrder.filter(key => present.indexOf(key) >= 0);
+    this.sectionOrder = kept.concat(fresh.filter(key => kept.indexOf(key) < 0));
   }
 
   private createVirtualizer(
@@ -2123,9 +1379,23 @@ export class Search {
     });
   }
 
+  // Program rows grow with the text size, so their stride follows it. Reading
+  // the computed style is costly; redo it only when the text size changes.
+  private syncProgramStride(): void {
+    const textSize = document.documentElement.dataset.textSize ?? '';
+    if (textSize === this.programTextSize) return;
+    this.programTextSize = textSize;
+    const stride = programRowStride(fontScale());
+    if (stride === this.programStride) return;
+    const offset = this.programVirtualizer.scrollOffset * stride / this.programStride;
+    this.programVirtualizer = this.createVirtualizer(stride, SEARCH_ROW_OVERSCAN, SEARCH_LIST_VIEWPORT);
+    this.programVirtualizer.setScrollOffset(offset);
+    this.programStride = stride;
+  }
+
   private virtualizers(): Record<string, VirtualList> {
+    this.syncProgramStride();
     return {
-      'channels-list': this.channelListVirtualizer,
       programmes: this.programVirtualizer,
       'channels-rail': this.channelRailVirtualizer,
       movies: this.movieVirtualizer,
@@ -2164,17 +1434,13 @@ export class Search {
       : 'vertical';
     const offset = this.scrollGuard.readUserOffset(target, axis);
     if (offset === null) return;
+    this.viewerMoved();
     virtualizer.setScrollOffset(offset);
     if (this.scrollFrame !== null) return;
     this.scrollFrame = requestAnimationFrame(() => {
       this.scrollFrame = null;
       const latest = this.scrollGuard.readUserOffset(target, axis);
       if (latest !== null) virtualizer.setScrollOffset(latest);
-      const viewport = axis === 'horizontal' ? target.clientWidth : target.clientHeight;
-      const total = virtualizer.getTotalSize(this.resultCount(key));
-      if (virtualizer.scrollOffset + viewport >= total - this.resultItemSize(key) * 2) {
-        this.expandResults();
-      }
       if (axis === 'horizontal' && this.railWindows.get(key) === this.railWindow(
         this.resultCount(key),
         virtualizer.getRange(this.resultCount(key), target.clientWidth || SEARCH_RAIL_VIEWPORT),
@@ -2198,26 +1464,8 @@ export class Search {
     const horizontal = key === 'channels-rail' || key === 'movies' || key === 'series';
     if ((horizontal && action !== 'left' && action !== 'right')
         || (!horizontal && action !== 'up' && action !== 'down')) return false;
-    let items = key === 'channels-list' || key === 'channels-rail'
-      ? this.visibleChannels
-      : key === 'programmes'
-        ? this.visiblePrograms
-        : key === 'movies'
-          ? this.visibleMovies
-          : this.visibleSeries;
-    const current = parseInt(rawIndex, 10);
-    let next = current + (action === 'left' || action === 'up' ? -1 : 1);
-    if (next >= items.length && this.expandResults()) {
-      items = key === 'channels-list' || key === 'channels-rail'
-        ? this.visibleChannels
-        : key === 'programmes'
-          ? this.visiblePrograms
-          : key === 'movies'
-            ? this.visibleMovies
-            : this.visibleSeries;
-      next = current + 1;
-    }
-    if (next < 0 || next >= items.length) return false;
+    const next = parseInt(rawIndex, 10) + (action === 'left' || action === 'up' ? -1 : 1);
+    if (next < 0 || next >= this.resultCount(key)) return false;
     const scroll = this.container.querySelector<HTMLElement>(`[data-search-virtual="${key}"]`);
     const virtualizer = this.virtualizers()[key];
     virtualizer.ensureVisible(
@@ -2244,34 +1492,240 @@ export class Search {
   }
 
   private resultCount(key: string): number {
-    if (key === 'channels-list' || key === 'channels-rail') return this.visibleChannels.length;
+    if (key === 'channels-rail') return this.visibleChannels.length;
     if (key === 'programmes') return this.visiblePrograms.length;
     if (key === 'movies') return this.visibleMovies.length;
     return this.visibleSeries.length;
   }
 
-  private resultItemSize(key: string): number {
-    if (key === 'channels-list') return 88;
-    if (key === 'programmes') return 109;
-    return 240;
+  private askShownFor(query: string): boolean {
+    return this.ask.phase === 'shown' && this.ask.query === query.trim();
   }
 
-  private expandResults(): boolean {
-    if (!this.hasMoreResults || this.resultLimit >= CONFIG.SEARCH.RESULT_CAP
-        // A scroll keeps asking each frame until the batch it asked for lands.
-        || this.expandingGeneration === this.queryGeneration) {
+  // Offered for every settled query, and kept for one the AI already searched.
+  private askOffered(query: string): boolean {
+    if (!LlmService.isReady(SEARCH_ASK_FEATURE)) return false;
+    // A query the AI already searched keeps its button while the index rebuilds.
+    if (this.ask.phase !== 'idle' || this.askUsedFor === query) return true;
+    return !this.engine.pendingIndex;
+  }
+
+  // A compact action at the right of the results' first line: beside the first
+  // section heading, or beside the AI summary or failure note when one shows.
+  private askBar(query: string): ReturnType<typeof html> {
+    const ask = this.ask;
+    const mine = ask.phase !== 'idle' && ask.query === query;
+    const shown = mine && ask.phase === 'shown';
+    const loading = mine && ask.phase === 'loading';
+    const line = mine && ask.phase === 'shown'
+      ? this.askSummary(ask.filter)
+      : mine && ask.phase === 'failed'
+        ? (ask.reason === 'cap' || ask.reason === 'quota' ? t('search.aiLimit') : t('search.aiFailed'))
+        : '';
+    return html`
+      <div class="search-ask" data-key="ask-bar" data-nav-container
+           data-nav-leave-left="" data-nav-leave-right="" data-search-ask-state="${ask.phase}">
+        ${line ? html`<p class="search-ask-line ${shown ? 'search-ask-summary' : 'search-ask-note'}">${
+          shown ? html`<span class="catalog-action-icon">${raw(AI_ICON)}</span>` : ''}${line}</p>` : ''}
+        <div class="search-ask-anchor">
+          <button class="btn catalog-collection-button search-ask-action" type="button"
+                  data-focusable data-key="ask"
+                  data-search-ask="${shown ? 'exit' : loading ? 'loading' : 'run'}">
+            ${shown ? '' : html`<span class="catalog-action-icon">${raw(AI_ICON)}</span>`}
+            <span class="search-ask-label">${
+              shown ? t('search.aiShowAll') : loading ? t('search.aiLoading') : t('search.aiAction', { query })
+            }</span>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  private askSummary(filter: AskFilter): string {
+    const typeLabels: Record<AskType, string> = {
+      channel: t('common.channels'),
+      program: t('search.programs'),
+      movie: t('common.movies'),
+      series: t('common.series'),
+    };
+    // The section headings already name the kinds of results, so the kinds
+    // show only when the AI understood nothing else.
+    const parts: string[] = [];
+    // A group and a genre of the same name (both "Sports") are named once; both still filter.
+    const named = new Set<string>();
+    for (const label of [...filter.groups, ...filter.categories, ...filter.genres]) {
+      const key = label.trim().toLowerCase();
+      if (named.has(key)) continue;
+      named.add(key);
+      parts.push(label);
+    }
+    const time = askTimeLabel(filter);
+    if (time) parts.push(time);
+    for (const keyword of filter.keywords) parts.push(t('search.aiQuoted', { text: keyword }));
+    if (!parts.length) for (const type of filter.types) parts.push(typeLabels[type]);
+    return [t('search.aiSearch'), ...parts].join(' · ');
+  }
+
+  private onAskAction(el: HTMLElement): void {
+    const action = el.dataset.searchAsk;
+    if (action === 'run') void this.runAsk();
+    else if (action === 'exit') this.exitAsk();
+  }
+
+  private cancelAsk(): void {
+    this.askSeq++;
+    this.askController?.abort();
+    this.askController = null;
+    this.ask = { phase: 'idle' };
+  }
+
+  // A new query leaves the AI search of the old one.
+  private leaveAskFor(query: string): void {
+    const trimmed = query.trim();
+    if (this.askUsedFor !== null && this.askUsedFor !== trimmed) this.askUsedFor = null;
+    if (this.ask.phase !== 'idle' && this.ask.query !== trimmed) this.cancelAsk();
+  }
+
+  private exitAsk(): void {
+    const shown = this.ask.phase === 'shown';
+    this.cancelAsk();
+    if (!shown) {
+      this.render();
+      return;
+    }
+    this.clearResults();
+    this.render();
+    // The focused result may not be among all results; the button stays.
+    const button = this.container.querySelector<HTMLElement>('[data-search-ask]');
+    if (button) this.nav.focus(button);
+    else this.handlers.onRevealTabBar();
+    void this.startQuery(++this.queryGeneration);
+  }
+
+  private async runAsk(): Promise<void> {
+    const query = this.query.trim();
+    if (!query) return;
+    this.cancelAsk();
+    const seq = this.askSeq;
+    const controller = new AbortController();
+    this.askController = controller;
+    this.askUsedFor = query;
+    const sessionId = this.engine.session;
+    const account = this.account;
+    const current = (): boolean => seq === this.askSeq && this.active
+      && sessionId === this.engine.session && this.query.trim() === query;
+    const stopped = (): void => {
+      log.info('AI search canceled', 'event=search.ask.outcome', 'outcome=cancelled');
+    };
+    this.ask = { phase: 'loading', query };
+    this.render();
+    const types: AskType[] = account ? ['channel', 'program', 'movie', 'series'] : ['channel', 'program'];
+    let filter: AskFilter | null = null;
+    try {
+      const catalog = account ? await askCatalogCategories(account, controller.signal) : null;
+      const names = current() ? await this.engine.askNames(current) : null;
+      if (!names || !current()) return stopped();
+      const reply = await askSearch(query, types, {
+        groups: names.groups,
+        categories: catalog ? catalog.names : [],
+        genres: names.genres,
+      }, controller.signal);
+      if (!current()) return stopped();
+      filter = reply.filter;
+      const results = await this.engine.askResults(filter, account, catalog, sessionId, controller.signal, current);
+      if (!results || !current()) return stopped();
+      this.ask = { phase: 'shown', query, filter, catalog };
+      this.askController = null;
+      this.showResults(results);
+      this.queryPending = false;
+      this.resetVirtualOffsets();
+      this.render();
+      this.rememberAsk(query, results);
+      const count = results.channels.length + results.programs.length
+        + results.movies.length + results.series.length;
+      log.info(
+        'AI search applied',
+        'event=search.ask.outcome',
+        `outcome=${count ? 'results' : 'empty'}`,
+        `types=${String(filter.types.length)}`,
+        `filters=${String(filter.groups.length + filter.categories.length + filter.genres.length)}`,
+        `time=${filter.time}`,
+        `keywords=${String(filter.keywords.length)}`,
+        `dropped=${String(reply.dropped)}`,
+        `cached=${reply.cached ? 1 : 0}`,
+        `results=${String(count)}`,
+      );
+    } catch (error) {
+      if (!current()) return stopped();
+      const reason = error instanceof LlmError ? error.reason : filter ? 'results' : 'error';
+      this.askController = null;
+      this.ask = { phase: 'failed', query, reason };
+      this.render();
+      log.warn('AI search failed', 'event=search.ask.outcome', 'outcome=failed', `reason=${reason}`);
+    }
+  }
+
+  // An AI search is a search the viewer ran, so it joins recent searches,
+  // unless it showed PIN-guarded content.
+  private rememberAsk(query: string, results: ResultLists): void {
+    if (ParentalControlService.enabled) {
+      const guarded = results.channels.some(channel => ParentalControlService.protects(liveParentalRequest(channel)))
+        || results.programs.some(result => ParentalControlService.protects(liveParentalRequest(result.channel)))
+        || results.movies.some(item => ParentalControlService.protects(
+          catalogParentalRequest('vod', { ...item, id: item.streamId })))
+        || results.series.some(item => ParentalControlService.protects(
+          catalogParentalRequest('series', { ...item, id: item.seriesId })));
+      if (guarded) return;
+    }
+    StorageService.addSearchHistory(query);
+  }
+
+  // The lists changed under shown AI results: the stored filter runs again on
+  // them, without asking the AI, so no result points at a moved channel.
+  private async refreshAsk(generation: number, sessionId: number, preserveOffsets: boolean): Promise<boolean> {
+    const ask = this.ask;
+    if (ask.phase !== 'shown') return false;
+    const current = (): boolean => this.ask === ask && generation === this.queryGeneration
+      && sessionId === this.engine.session && this.active;
+    this.askController?.abort();
+    const controller = new AbortController();
+    this.askController = controller;
+    let results: ResultLists | null = null;
+    try {
+      // A name locked or gone since the AI picked it leaves the filter.
+      const names = await this.engine.askNames(current);
+      if (names) {
+        const groups = new Set(names.groups);
+        const catalog = ask.catalog && this.account ? unlockedCategories(this.account, ask.catalog) : ask.catalog;
+        ask.catalog = catalog;
+        const before = ask.filter;
+        ask.filter = {
+          ...ask.filter,
+          groups: ask.filter.groups.filter(group => groups.has(group)),
+          genres: ask.filter.genres.filter(genre => names.genres.indexOf(genre) >= 0),
+          categories: ask.filter.categories.filter(name => !!catalog && catalog.names.indexOf(name) >= 0),
+        };
+        const named = (filter: AskFilter): number => filter.groups.length + filter.categories.length + filter.genres.length;
+        // A filter left with neither names nor keywords would show everything.
+        results = named(before) > 0 && !named(ask.filter) && !ask.filter.keywords.length
+          ? { channels: [], programs: [], movies: [], series: [] }
+          : await this.engine.askResults(ask.filter, this.account, catalog, sessionId, controller.signal, current);
+      }
+    } catch {
+      results = null;
+    }
+    if (this.askController === controller) this.askController = null;
+    if (!current()) return true;
+    if (!results) {
+      log.warn('AI search results could not be updated', 'event=search.ask.outcome', 'outcome=failed', 'reason=results');
+      this.ask = { phase: 'failed', query: ask.query, reason: 'results' };
       return false;
     }
-    this.resultLimit = Math.min(
-      CONFIG.SEARCH.RESULT_CAP,
-      this.resultLimit * CONFIG.SEARCH.EXPANSION_FACTOR,
-    );
-    const generation = ++this.queryGeneration;
-    this.expandingGeneration = generation;
-    const settle = (): void => {
-      if (this.expandingGeneration === generation) this.expandingGeneration = null;
-    };
-    this.startQuery(generation, true).then(settle, settle);
+    this.showResults(results);
+    this.queryPending = false;
+    if (!preserveOffsets) this.resetVirtualOffsets();
+    this.renderKeepingFocus(preserveOffsets);
+    this.applyPendingFocus();
     return true;
   }
 
@@ -2282,36 +1736,63 @@ export class Search {
   }
 }
 
-function sameLists(before: unknown[], after: unknown[]): boolean {
-  return before.every((list, index) => list === after[index]);
+// What each result is, apart from where it sits in a list: a channel by its
+// exact stream, so a copy on another account or with another token differs.
+function channelFocusId(channel: Channel): string {
+  return `ch|${channelExactStreamKey(channel)}`;
 }
 
-function itemsAt<T>(items: T[], indices: number[]): T[] {
-  const selected: T[] = [];
-  for (const index of indices) {
-    const item = items[index];
-    if (item !== undefined) selected.push(item);
-  }
-  return selected;
+function programFocusId(result: ProgramResult): string {
+  return `p|${channelExactStreamKey(result.channel)}|${String(result.programme.start.getTime())}`;
 }
 
-function keptAt<T>(items: Map<number, T>, indices: number[]): T[] {
-  const selected: T[] = [];
-  for (const index of indices) {
-    const item = items.get(index);
-    if (item !== undefined) selected.push(item);
-  }
-  return selected;
+function vodFocusId(vod: VodItem): string {
+  return `v|${vod.accountId}|${vod.streamId}`;
 }
 
-function indicesOf<T>(items: T[], selected: T[]): number[] {
-  const byItem = new Map<T, number>();
-  for (let index = 0; index < items.length; index++) byItem.set(items[index], index);
-  return selected.map(item => byItem.get(item) ?? -1);
+function seriesFocusId(series: SeriesItem): string {
+  return `s|${series.accountId}|${series.seriesId}`;
 }
 
 // A query that led to PIN-guarded content stays out of recent searches, which
 // anyone can see once the session is locked again (or the PIN was canceled).
 function rememberQuery(query: string, request: Parameters<typeof ParentalControlService.protects>[0]): void {
   if (!ParentalControlService.protects(request)) StorageService.addSearchHistory(query);
+}
+
+const WEEKDAY_LABELS = [
+  'weekday.0', 'weekday.1', 'weekday.2', 'weekday.3', 'weekday.4', 'weekday.5', 'weekday.6',
+] as const;
+
+function hourLabel(hour: number): string {
+  return `${hour < 10 ? '0' : ''}${String(hour)}:00`;
+}
+
+function askTimeLabel(filter: AskFilter): string {
+  let day = '';
+  switch (filter.time) {
+    case 'any': break;
+    case 'now': return t('search.liveNow');
+    case 'today': day = t('common.today'); break;
+    case 'tonight': day = t('search.timeTonight'); break;
+    case 'tomorrow': day = t('common.tomorrow'); break;
+    case 'yesterday': day = t('search.timeYesterday'); break;
+    case 'weekend': day = t('search.timeWeekend'); break;
+    case 'this_week': day = t('search.timeThisWeek'); break;
+    default: day = t(WEEKDAY_LABELS[askWeekday(filter.time)]);
+  }
+  // Tonight with no hours names its own; a range a clock change skips names none.
+  const now = Date.now();
+  const plan = filter.fromHour < 0 && filter.toHour < 0
+    ? null
+    : askPlan(filter.time, filter.fromHour, filter.toHour, now);
+  const windows = askWindows(filter.time, filter.fromHour, filter.toHour, now);
+  if (!plan || (windows && !windows.length)) return day;
+  const hours = plan.hours;
+  const single = filter.fromHour >= 0
+    && (filter.toHour === filter.fromHour || (filter.fromHour === 24 && filter.toHour < 0));
+  const label = single
+    ? hourLabel(hours[0] % 24)
+    : `${hourLabel(hours[0] % 24)}–${hourLabel(hours[1] > 24 ? hours[1] - 24 : hours[1])}`;
+  return day ? `${day} ${label}` : label;
 }

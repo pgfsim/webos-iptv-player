@@ -1,7 +1,8 @@
 import type { SubtitleProvider, SubtitleQuery, OnlineSubtitleResult, SubtitleText } from './types';
 import { formatFromName } from './types';
-import { fetchWithTimeout } from '../../utils/fetch-helper';
+import { FetchTextError, fetchWithTimeout } from '../../utils/fetch-helper';
 import { createLogger } from '../../utils/logger';
+import { openSubtitlesLanguages } from './languages';
 
 const log = createLogger('OpenSubs');
 const BASE = 'https://api.opensubtitles.com/api/v1';
@@ -38,9 +39,11 @@ export function createOpenSubtitlesProvider(cfg: OsProviderConfig): SubtitleProv
     async search(q: SubtitleQuery): Promise<OnlineSubtitleResult[]> {
       const p = new URLSearchParams();
       p.set('type', q.type);
+      // An episode's ids are its series', which OpenSubtitles takes as parent ids.
+      const prefix = q.type === 'episode' ? 'parent_' : '';
       if (q.manualQuery) p.set('query', q.manualQuery);
-      else if (q.imdbId) p.set('imdb_id', q.imdbId);
-      else if (q.tmdbId) p.set('tmdb_id', q.tmdbId);
+      else if (q.imdbId) p.set(`${prefix}imdb_id`, q.imdbId);
+      else if (q.tmdbId) p.set(`${prefix}tmdb_id`, q.tmdbId);
       else p.set('query', q.title);
       if (q.type === 'episode') {
         if (q.season != null) p.set('season_number', String(q.season));
@@ -59,7 +62,7 @@ export function createOpenSubtitlesProvider(cfg: OsProviderConfig): SubtitleProv
           out.push({
             providerId: 'opensubtitles',
             id: String(f.file_id),
-            language: String(a.language ?? ''),
+            ...openSubtitlesLanguages(String(a.language ?? '')),
             releaseName: String(a.release ?? fileName),
             fileName,
             format: formatFromName(fileName),
@@ -86,7 +89,10 @@ export function createOpenSubtitlesProvider(cfg: OsProviderConfig): SubtitleProv
       let res: Response;
       try {
         res = await request(token);
-      } catch {
+      } catch (e) {
+        // Only an expired token is worth a fresh login; anything else would just
+        // repeat the wait on a server that is down.
+        if (!(e instanceof FetchTextError) || e.status !== 401) throw e;
         token = await login();
         res = await request(token);
       }

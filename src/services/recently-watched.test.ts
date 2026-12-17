@@ -10,7 +10,7 @@ const { data, archiveMock, storageMock, epgMock, playlistMock } = vi.hoisted(() 
     data,
     archiveMock: {
       load: vi.fn(async () => null),
-      isAvailable: vi.fn(() => data.available),
+      isAvailable: vi.fn((..._args: unknown[]) => data.available),
     },
     storageMock: {
       getRecentlyWatchedLive: vi.fn(() => data.live),
@@ -27,10 +27,11 @@ const { data, archiveMock, storageMock, epgMock, playlistMock } = vi.hoisted(() 
         icon: string;
       }>>,
       findChannelId: vi.fn((): string | null => null),
+      catchupIdsKnown: vi.fn(() => true),
       getProgrammeAtStart: vi.fn(function (this: {
         programmes: Record<string, Array<{ start: Date }>>;
-      }, id: string, timestamp: number) {
-        return this.programmes[id]?.find(item => item.start.getTime() === timestamp) ?? null;
+      }, id: string, timestamp: number, ordinal = 0) {
+        return this.programmes[id]?.filter(item => item.start.getTime() === timestamp)[ordinal] ?? null;
       }),
     },
     playlistMock: {
@@ -38,11 +39,7 @@ const { data, archiveMock, storageMock, epgMock, playlistMock } = vi.hoisted(() 
       resolveChannelKey: vi.fn((key: string, _stream?: string, prefer?: (ch: Channel) => boolean) => {
         const shared = data.channels.filter(ch => channelKey(ch) === key);
         const exact = (prefer && shared.find(prefer)) || shared[0];
-        if (exact) return { channel: exact, channelIndex: data.channels.indexOf(exact) };
-        const legacy = data.channels.filter(ch => legacyChannelKey(ch) === key);
-        return legacy.length === 1
-          ? { channel: legacy[0], channelIndex: data.channels.indexOf(legacy[0]) }
-          : null;
+        return exact ? { channel: exact, channelIndex: data.channels.indexOf(exact) } : null;
       }),
     },
   };
@@ -54,7 +51,7 @@ vi.mock('./epg-service', () => ({ EpgService: epgMock }));
 vi.mock('./xtream-archive', () => ({ XtreamArchiveService: archiveMock }));
 
 import { RecentlyWatchedService } from './recently-watched';
-import { channelKey, legacyChannelKey } from '../utils/channel';
+import { channelKey } from '../utils/channel';
 
 const channel = (over: Partial<Channel> = {}): Channel => ({
   id: 'ch1',
@@ -91,8 +88,9 @@ beforeEach(() => {
   data.available = true;
   epgMock.programmes = {};
   epgMock.findChannelId.mockReset().mockReturnValue(null);
+  epgMock.catchupIdsKnown.mockReset().mockReturnValue(true);
   archiveMock.load.mockClear();
-  archiveMock.isAvailable.mockClear();
+  archiveMock.isAvailable.mockClear().mockImplementation(() => data.available);
   playlistMock.resolveChannelKey.mockClear();
   storageMock.clearCatchupProgress.mockClear();
 });
@@ -112,14 +110,6 @@ describe('RecentlyWatchedService.getItems', () => {
     expect(playlistMock.resolveChannelKey).toHaveBeenCalledTimes(2);
   });
 
-  it('resolves an unambiguous legacy channel key', () => {
-    const ch = channel({ url: 'http://host/a?id=1' });
-    data.channels.push(ch);
-    data.live.push({ channelKey: legacyChannelKey(ch), updatedAt: 3000 });
-
-    expect(RecentlyWatchedService.getItems()[0]?.channel).toBe(ch);
-  });
-
   it('shows the entry in the filtered playlist among channels sharing a key', () => {
     const first = channel();
     const second = channel({ id: 'ch2', playlistIds: ['p2'], httpHeaders: { Referer: 'http://host/r' } });
@@ -128,29 +118,6 @@ describe('RecentlyWatchedService.getItems', () => {
 
     expect(RecentlyWatchedService.getItems('p2').map(item => item.channel)).toEqual([second]);
     expect(RecentlyWatchedService.getItems().map(item => item.channel)).toEqual([first]);
-  });
-
-  it('does not guess an ambiguous legacy channel key', () => {
-    const first = channel({ url: 'http://host/a?id=1' });
-    const second = channel({ id: 'ch2', url: 'http://host/a?id=2' });
-    data.channels.push(first, second);
-    data.live.push({ channelKey: legacyChannelKey(first), updatedAt: 3000 });
-
-    expect(RecentlyWatchedService.getItems()).toEqual([]);
-  });
-
-  it('deduplicates legacy and current live entries after the channel is watched again', () => {
-    const ch = channel({ url: 'http://host/a?id=1' });
-    data.channels.push(ch);
-    data.live.push(
-      { channelKey: legacyChannelKey(ch), updatedAt: 2000 },
-      { channelKey: channelKey(ch), updatedAt: 3000 },
-    );
-
-    const items = RecentlyWatchedService.getItems();
-
-    expect(items).toHaveLength(1);
-    expect(items[0].updatedAt).toBe(3000);
   });
 
   it('filters both item types by playlist membership without changing order', () => {
@@ -181,37 +148,7 @@ describe('RecentlyWatchedService.getItems', () => {
     data.available = false;
 
     expect(RecentlyWatchedService.getItems()).toEqual([]);
-    expect(storageMock.clearCatchupProgress).toHaveBeenCalledWith(channelKey(ch), 4);
-  });
-
-  it('resolves a legacy Catch-up title from the current EPG', () => {
-    const ch = channel();
-    data.channels.push(ch);
-    data.catchup.push(progress(ch, {
-      title: undefined,
-      description: undefined,
-      icon: undefined,
-    }));
-    epgMock.findChannelId.mockReturnValue('epg1');
-    epgMock.programmes.epg1 = [{
-      start: new Date(1_000_000),
-      stop: new Date(4_600_000),
-      title: 'Program Bravo',
-      description: 'Legacy summary',
-      category: '',
-      icon: 'http://host/icon',
-    }];
-
-    const item = RecentlyWatchedService.getItems()[0];
-
-    expect(item.kind).toBe('catchup');
-    if (item.kind === 'catchup') {
-      expect(item.progress).toMatchObject({
-        title: 'Program Bravo',
-        description: 'Legacy summary',
-        icon: 'http://host/icon',
-      });
-    }
+    expect(storageMock.clearCatchupProgress).toHaveBeenCalledWith(channelKey(ch), expect.objectContaining({ start: 4 }));
   });
 
   it('limits the visible merged list', () => {
@@ -248,6 +185,114 @@ describe('RecentlyWatchedService.catchupInfo', () => {
     expect(archiveMock.load).toHaveBeenCalledWith(ch);
   });
 
+  it('restores the saved program catch-up id, or the guide one for older entries', async () => {
+    const ch = channel({ catchup: 'vod', catchupSource: '' });
+    const item = (over: Partial<CatchupProgressEntry>) => ({
+      kind: 'catchup' as const, channel: ch, channelIndex: 0, progress: progress(ch, over), updatedAt: 2000,
+    });
+
+    await expect(RecentlyWatchedService.catchupInfo(item({ catchupId: 'p1' })))
+      .resolves.toMatchObject({ catchupId: 'p1', resumeSecs: 600 });
+    expect(archiveMock.isAvailable).toHaveBeenLastCalledWith(ch, 1_000_000, expect.any(Number), 'p1');
+
+    epgMock.findChannelId.mockReturnValue('ch1');
+    epgMock.programmes = { ch1: [{
+      start: new Date(1_000_000), stop: new Date(4_600_000), title: 'Program Alpha',
+      description: '', category: '', icon: '', catchupId: 'p2',
+    } as never] };
+    await expect(RecentlyWatchedService.catchupInfo(item({})))
+      .resolves.toMatchObject({ catchupId: 'p2' });
+  });
+
+  it('takes the id of the guide program the entry was saved from among those sharing its start', async () => {
+    const ch = channel({ catchup: 'default', catchupSource: 'http://host/v/{catchup-id}' });
+    data.channels.push(ch);
+    archiveMock.isAvailable.mockImplementation((...args: unknown[]) => !!args[3]);
+    epgMock.findChannelId.mockReturnValue('ch1');
+    const guideProgram = (title: string, catchupId: string) => ({
+      start: new Date(1_000_000), stop: new Date(4_600_000), title,
+      description: '', category: '', icon: '', catchupId,
+    } as never);
+    const item = { kind: 'catchup' as const, channel: ch, channelIndex: 0, progress: progress(ch), updatedAt: 2000 };
+
+    epgMock.programmes = { ch1: [guideProgram('Program Bravo', 'p2'), guideProgram('Program Alpha', 'p1')] };
+    await expect(RecentlyWatchedService.catchupInfo(item)).resolves.toMatchObject({ catchupId: 'p1' });
+
+    epgMock.programmes = { ch1: [guideProgram('Program Bravo', 'p2')] };
+    data.catchup.push(progress(ch));
+    expect(RecentlyWatchedService.getItems()).toEqual([]);
+    await expect(RecentlyWatchedService.catchupInfo(item)).resolves.toBeNull();
+    expect(storageMock.clearCatchupProgress).not.toHaveBeenCalled();
+  });
+
+  it('takes the id from a later row of the same program when an earlier one has none', () => {
+    const ch = channel({ catchup: 'default', catchupSource: 'http://host/v/{catchup-id}' });
+    data.channels.push(ch);
+    data.catchup.push(progress(ch));
+    archiveMock.isAvailable.mockImplementation((...args: unknown[]) => !!args[3]);
+    epgMock.findChannelId.mockReturnValue('ch1');
+    const guideProgram = (title: string, catchupId?: string) => ({
+      start: new Date(1_000_000), stop: new Date(4_600_000), title,
+      description: '', category: '', icon: '', ...(catchupId ? { catchupId } : {}),
+    } as never);
+    epgMock.programmes = { ch1: [
+      guideProgram('Program Bravo', 'b'), guideProgram('Program Alpha'), guideProgram('Program Alpha', 'a'),
+    ] };
+
+    expect(RecentlyWatchedService.getItems()).toEqual([expect.objectContaining({ kind: 'catchup' })]);
+    expect(archiveMock.isAvailable).toHaveBeenLastCalledWith(ch, 1_000_000, expect.any(Number), 'a');
+    expect(storageMock.clearCatchupProgress).not.toHaveBeenCalled();
+  });
+
+  it('skips the guide lookup for a channel whose URL needs no catch-up id', async () => {
+    epgMock.getProgrammeAtStart.mockClear();
+    const ch = channel();
+    data.channels.push(ch);
+    data.catchup.push(progress(ch));
+    RecentlyWatchedService.getItems();
+    await RecentlyWatchedService.catchupInfo({
+      kind: 'catchup', channel: ch, channelIndex: 0, progress: progress(ch), updatedAt: 2000,
+    });
+    expect(epgMock.findChannelId).not.toHaveBeenCalled();
+    expect(epgMock.getProgrammeAtStart).not.toHaveBeenCalled();
+  });
+
+  it('keeps an entry without an id until the guide can tell whether the program has one', () => {
+    const ch = channel({ catchup: 'default', catchupSource: 'http://host/v/{catchup-id}' });
+    data.channels.push(ch);
+    data.catchup.push(progress(ch));
+    archiveMock.isAvailable.mockImplementation((...args: unknown[]) => !!args[3]);
+    const start = new Date(1_000_000);
+    const guideProgram = { start, stop: new Date(4_600_000), title: 'Program Alpha',
+      description: '', category: '', icon: '' };
+
+    expect(RecentlyWatchedService.getItems()).toEqual([]);
+    epgMock.findChannelId.mockReturnValue('ch1');
+    epgMock.programmes = { ch1: [guideProgram] };
+    epgMock.catchupIdsKnown.mockReturnValue(false);
+    expect(RecentlyWatchedService.getItems()).toEqual([]);
+    expect(storageMock.clearCatchupProgress).not.toHaveBeenCalled();
+
+    epgMock.catchupIdsKnown.mockReturnValue(true);
+    expect(RecentlyWatchedService.getItems()).toEqual([]);
+    expect(storageMock.clearCatchupProgress).toHaveBeenCalledWith(channelKey(ch), expect.objectContaining({ start: 1_000_000 }));
+  });
+
+  it('resumes a vod entry by its saved id after the guide dropped the program', async () => {
+    const ch = channel({ catchup: 'vod', catchupSource: '' });
+    data.channels.push(ch);
+    data.catchup.push(progress(ch, { catchupId: 'p1' }));
+    archiveMock.isAvailable.mockImplementation((...args: unknown[]) => !!args[3]);
+    epgMock.findChannelId.mockReturnValue('ch1');
+    epgMock.programmes = {};
+
+    const [item] = RecentlyWatchedService.getItems();
+    expect(item).toMatchObject({ kind: 'catchup' });
+    await expect(RecentlyWatchedService.catchupInfo(item as Extract<typeof item, { kind: 'catchup' }>))
+      .resolves.toMatchObject({ catchupId: 'p1', resumeSecs: 600 });
+    expect(storageMock.clearCatchupProgress).not.toHaveBeenCalled();
+  });
+
   it('removes an entry when archive metadata explicitly makes it unavailable', async () => {
     const ch = channel();
     const item = {
@@ -264,6 +309,6 @@ describe('RecentlyWatchedService.catchupInfo', () => {
 
     await expect(RecentlyWatchedService.catchupInfo(item)).resolves.toBeNull();
     expect(storageMock.clearCatchupProgress)
-      .toHaveBeenCalledWith(item.progress.channelKey, item.progress.progStart);
+      .toHaveBeenCalledWith(item.progress.channelKey, expect.objectContaining({ start: item.progress.progStart }));
   });
 });

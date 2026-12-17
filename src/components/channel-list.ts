@@ -8,11 +8,13 @@ import type {
   ChannelScope,
   NumberEvent,
 } from '../types';
+import { UNCATEGORIZED_GROUP } from '../types';
 import { SpatialNav, isFocusMove } from '../navigation/spatial-nav';
 import { KeyHandler } from '../navigation/key-handler';
 import { InputMode } from '../navigation/input-mode';
+import { positionRowRing, rowFocusLayer } from '../navigation/row-focus-band';
 import { Focus, type FocusScope, type Via } from '../navigation/focus-scope';
-import { html, raw, type Safe } from '../utils/dom';
+import { html, inShownView, raw, type Safe } from '../utils/dom';
 import { morph } from '../utils/morph';
 import { channelKey, groupDisplayLabel } from '../utils/channel';
 import { formatPosition } from '../utils/time';
@@ -22,13 +24,15 @@ import { StorageService } from '../services/storage-service';
 import { RecentlyWatchedService, type RecentlyWatchedItem } from '../services/recently-watched';
 import { ChannelHealthService } from '../services/channel-health';
 import { groupIcon } from './group-icon';
-import { NAV_HORIZONTAL_ICON, PLAYING_ICON, favoriteIcon } from './icons';
+import { playlistLanguage } from '../utils/group-genre';
+import { AI_ICON, NAV_HORIZONTAL_ICON, PLAYING_ICON, favoriteIcon } from './icons';
 import { backKey, okHint } from './key-hints';
 import { channelLockBadge, liveGroupLockBadge } from './parental-badge';
 import { showToast } from './toast';
 import { getLocale, t, tp, type SupportedLocale } from '../i18n';
 import { ChannelListEditor } from './channel-list-editor';
 import { VirtualList } from '../utils/virtual-list';
+import { liveSource, ProgramTranslation, programTitle, programView, type TranslationItem } from './program-translation';
 import { VirtualScrollGuard } from '../utils/virtual-scroll';
 import { CONFIG } from '../config';
 
@@ -36,9 +40,17 @@ import { CONFIG } from '../config';
 // .channel-item is 88px, .group-item is 60px plus its 8px vertical margin.
 const CHANNEL_ROW_STRIDE = 88;
 const GROUP_ROW_STRIDE = 68;
+// .group-list's top padding, above the first row.
+const GROUP_LIST_PADDING = 8;
 const CHANNEL_OVERSCAN = 12;
 const CHANNEL_VIEWPORT_FALLBACK = 900;
+function withLeading(list: VirtualList, size: number): VirtualList {
+  list.setLeadingSize(size);
+  return list;
+}
 const PLAYING_INDICATOR = `<div class="playing-indicator">${PLAYING_ICON}</div>`;
+const CHANNEL_FOCUS_LAYER = rowFocusLayer('channel-focus-band');
+const GROUP_FOCUS_LAYER = rowFocusLayer('group-focus-band');
 
 type PreviewHintState = 'off' | 'ready' | 'active';
 type RowList = 'group' | 'channel';
@@ -90,18 +102,27 @@ export class ChannelList {
   private recentItems: RecentlyWatchedItem[] = [];
   private footerReturnRow: string | null = null;
   private failedLogos = new Set<string>();
+  // What the visible rows and the preview show, sent as one surface so one
+  // request translates both.
+  private rowTranslations: TranslationItem[] = [];
+  private previewTranslations: TranslationItem[] = [];
+  // Something Live shows could be translated, so its legend offers to.
+  private translatableShown = false;
+  private recentTranslationFrame: number | null = null;
+  private readonly stopTranslationUpdates: () => void;
   private readonly channelVirtualizer = new VirtualList({
     itemSize: CHANNEL_ROW_STRIDE,
     overscan: CHANNEL_OVERSCAN,
     fallbackViewportSize: CHANNEL_VIEWPORT_FALLBACK,
   });
-  private readonly groupVirtualizer = new VirtualList({
+  private readonly groupVirtualizer = withLeading(new VirtualList({
     itemSize: GROUP_ROW_STRIDE,
     overscan: CHANNEL_OVERSCAN,
     fallbackViewportSize: CHANNEL_VIEWPORT_FALLBACK,
-  });
+  }), GROUP_LIST_PADDING);
   private scrollFrame: number | null = null;
-  private groupScrollFrame: number | null = null;
+  private readonly scrolledLists = new Set<RowList>();
+  private pendingRow: { list: RowList; position: number; key: string } | null = null;
   // A channel tuned from outside the list since it was last entered.
   private playingMoved = false;
   // The list's own key while a live-preview control holds the scope's.
@@ -123,6 +144,7 @@ export class ChannelList {
   private groupEntriesPlaylist = '';
   private groupEntriesRevision = -1;
   private groupEntriesLocale: SupportedLocale | null = null;
+  private groupLanguage: SupportedLocale | null = null;
 
   private authorizeEdit: (proceed: () => void) => void;
   constructor(
@@ -150,18 +172,27 @@ export class ChannelList {
     // One list per app; a new instance takes the id over.
     liveList?.dispose();
     liveList = this;
+    this.stopTranslationUpdates = ProgramTranslation.subscribe(() => {
+      if (inShownView(this.container)) this.render(false);
+    });
     this.focusScope = Focus.register({
       id: 'live.channels',
+      mode: () => this.editor.mode,
       root: () => this.container.closest<HTMLElement>('.view') ?? this.container,
       leaveFor: { up: 'tabbar' },
       defaultKey: () => this.defaultKey(),
+      positionRing: row => positionRowRing(row,
+        row.classList.contains('group-item') ? GROUP_ROW_STRIDE : 2 * CHANNEL_ROW_STRIDE),
       has: (key) => this.rowPosition(key) !== null,
       reveal: (key) => this.reveal(key),
       enterTo: (via) => {
         this.prepareEntry(via);
         return 'last';
       },
-      onRelease: () => this.editor.blurTextInput(),
+      onRelease: () => {
+        this.pendingRow = null;
+        this.editor.blurTextInput();
+      },
       onAcquire: () => {
         this.editor.focusTextInput();
         // A hover that landed while another scope held the keys lights now.
@@ -179,6 +210,7 @@ export class ChannelList {
       this.syncScope(via);
     }, {
       onRequest: (_el, via) => {
+        this.pendingRow = null;
         this.ringHidden = false;
         this.navVia = via;
       },
@@ -195,6 +227,15 @@ export class ChannelList {
       this.syncScope('pointer');
     });
     this.container.addEventListener('click', () => this.onListFocus(), true);
+    // The rename field keeps every key, so a key typed into it brings back
+    // its row if the wheel scrolled it away meanwhile.
+    this.container.addEventListener('keydown', (e: KeyboardEvent) => {
+      const target = e.target;
+      if (!(target instanceof HTMLInputElement) || !target.classList.contains('edit-text-input')) return;
+      const key = target.closest<HTMLElement>('[data-focusable]')?.dataset.key;
+      const row = key ? this.rowPosition(key) : null;
+      if (row) this.focusRow(row.list, row.position);
+    });
     this.editor = new ChannelListEditor(container, this.nav, {
       render: () => this.render(),
       stepChannelList: (action) => this.stepChannelList(action),
@@ -205,6 +246,7 @@ export class ChannelList {
       getCurrentGroup: () => this.currentGroup,
       getCurrentPlaylist: () => this.currentPlaylist,
       requestEditMode: group => this.enterEditMode(group),
+      ownsKeys: () => Focus.owner() === this.focusScope,
       rowPosition: key => this.rowPosition(key)?.position ?? -1,
       setLocation: (group, playlist) => {
         this.selectGroup(group);
@@ -220,6 +262,10 @@ export class ChannelList {
     this.container.setAttribute('data-self-activate', '');
     this.container.addEventListener('click', (e: MouseEvent) => {
       if (e.target instanceof HTMLInputElement) return;
+      if (e.target instanceof Element && e.target.closest('[data-live-translate]')) {
+        ProgramTranslation.toggle();
+        return;
+      }
       if (this.editor.consumePointerClick()) return;
       this.onPointerRelease(e.clientX, e.clientY);
     });
@@ -239,28 +285,35 @@ export class ChannelList {
         const offset = this.scrollGuard.readUserOffset(target, 'vertical');
         if (offset === null) return;
         this.groupVirtualizer.setScrollOffset(offset);
-        if (this.groupScrollFrame !== null) return;
-        this.groupScrollFrame = requestAnimationFrame(() => {
-          this.groupScrollFrame = null;
-          // A smooth scroll keeps moving after the event; render at where it is now.
-          this.groupVirtualizer.setScrollOffset(target.scrollTop);
-          this.render(false);
-        });
+        this.scheduleScrollRender('group');
         return;
       }
       if (!target.classList.contains('channel-main')) return;
       this.showChannelScrollbar(target);
-      if (this.currentGroup === 'builtin:recently-watched') return;
+      if (this.currentGroup === 'builtin:recently-watched') {
+        // Recently Watched renders every row, so only what it shows changes.
+        if (this.recentTranslationFrame !== null) return;
+        this.recentTranslationFrame = requestAnimationFrame(() => {
+          this.recentTranslationFrame = null;
+          this.gatherRowTranslations(true, []);
+        });
+        return;
+      }
       const offset = this.scrollGuard.readUserOffset(target, 'vertical');
       if (offset === null) return;
       this.channelVirtualizer.setScrollOffset(offset);
-      if (this.scrollFrame !== null) return;
-      this.scrollFrame = requestAnimationFrame(() => {
-        this.scrollFrame = null;
-        this.channelVirtualizer.setScrollOffset(target.scrollTop);
-        this.render(false);
-      });
+      this.scheduleScrollRender('channel');
     }, true);
+  }
+
+  private scheduleScrollRender(scrolled?: RowList): void {
+    if (scrolled) this.scrolledLists.add(scrolled);
+    if (this.scrollFrame !== null) return;
+    this.scrollFrame = requestAnimationFrame(() => {
+      this.scrollFrame = null;
+      if (this.pendingRow && Focus.owner() !== this.focusScope) this.pendingRow = null;
+      if (this.pendingRow || this.scrolledLists.size) this.render(false);
+    });
   }
 
   private onPointerRelease(x: number, y: number): void {
@@ -283,16 +336,31 @@ export class ChannelList {
   }
 
   private selectGroup(group: ChannelGroupId): void {
+    this.pendingRow = null;
     this.currentGroup = group;
     this.awaitedGroup = null;
   }
 
-  render(ensureFocus = true): void {
+  renderAfterReload(previous: readonly Channel[]): void {
+    // Read the row at commit time: the user can keep browsing during the load.
+    const row = this.nav.focused;
+    const old = row && this.container.contains(row) && row.dataset.key?.startsWith('ch:')
+      ? previous[Number(row.dataset.channelIndex)] : undefined;
+    const index = old ? PlaylistService.indexAfterReload(old) : -1;
+    this.render(true, index >= 0 ? `ch:${index}` : undefined);
+  }
+
+  render(ensureFocus = true, reloadKey?: string): void {
+    if (this.scrollFrame !== null) cancelAnimationFrame(this.scrollFrame);
+    this.scrollFrame = null;
+    const pending = this.pendingRow;
+    this.pendingRow = null;
     const tabs = PlaylistService.playlistTabs;
     // The selected playlist may have just been deleted in settings — fall back to All.
     if (this.currentPlaylist && !tabs.some(t => t.id === this.currentPlaylist)) this.currentPlaylist = '';
     const showTabs = tabs.length > 1;
     const groups = this.getGroupEntries();
+    const groupLang = this.groupLanguage;
     if (this.awaitedGroup && groups.some(group => group.id === this.awaitedGroup)) {
       this.currentGroup = this.awaitedGroup;
       this.awaitedGroup = null;
@@ -321,7 +389,7 @@ export class ChannelList {
     const attached = this.nav.focused && this.container.contains(this.nav.focused)
       ? this.nav.focused : null;
     const prevFocusedKey = attached?.getAttribute('data-key') ?? null;
-    const wantedKey = this.editor.takeRefocusKey(prevFocusedKey);
+    const wantedKey = this.editor.takeRefocusKey(pending?.key ?? reloadKey ?? prevFocusedKey);
     const previousMain = this.container.querySelector<HTMLElement>('.channel-main');
     const previousGroupList = this.container.querySelector<HTMLElement>('.group-list');
     const wasShowingRecent = previousMain
@@ -329,17 +397,18 @@ export class ChannelList {
       ?.classList.contains('recent-list') ?? false;
     if (showingRecent && !wasShowingRecent && previousMain) {
       previousMain.scrollTop = 0;
-    } else if (!showingRecent && ensureFocus && previousMain) {
+    } else if (!showingRecent && (ensureFocus || this.scrolledLists.has('channel')) && previousMain) {
       this.channelVirtualizer.setScrollOffset(previousMain.scrollTop);
     }
+    this.scrolledLists.clear();
     if (previousGroupList) this.groupVirtualizer.setScrollOffset(previousGroupList.scrollTop);
     const viewportHeight = previousMain?.clientHeight || CHANNEL_VIEWPORT_FALLBACK;
     const wantedIndex = wantedKey && wantedKey.startsWith('ch:')
       ? Number(wantedKey.slice(3)) : NaN;
     let wantedPosition = `ch:${String(wantedIndex)}` === wantedKey
       ? positionOfGlobal(filteredChannels, wantedIndex) : -1;
-    if (!showingRecent && ensureFocus && wantedPosition >= 0) {
-      this.channelVirtualizer.ensureVisible(wantedPosition, viewportHeight);
+    if (!showingRecent && (ensureFocus || pending) && wantedPosition >= 0) {
+      this.channelVirtualizer.ensureVisible(wantedPosition, this.channelViewportHeight(previousMain));
     } else if (!showingRecent && ensureFocus && !wantedKey && !this.detachedKey()
         && this.playingIndex >= 0) {
       wantedPosition = positionOfGlobal(filteredChannels, this.playingIndex);
@@ -354,7 +423,7 @@ export class ChannelList {
       attached?.dataset.groupPosition ?? '-1',
       10,
     );
-    if (ensureFocus && focusedGroupPosition >= 0) {
+    if ((ensureFocus || pending?.list === 'group') && focusedGroupPosition >= 0) {
       this.groupVirtualizer.ensureVisible(focusedGroupPosition, groupViewportHeight);
     }
     const groupRange = this.groupVirtualizer.getRange(groups.length, groupViewportHeight);
@@ -366,7 +435,7 @@ export class ChannelList {
           && (managingFavorites || filteredChannels.length)
           ? 'has-channel-hints'
           : ''}">
-        <div class="sidebar" data-nav-container>
+        <div class="sidebar" data-nav-container data-nav-straight data-nav-leave-down="">
           <div class="sidebar-header">
             <div class="channel-count">${
               this.loadingChannels && !totalChannels ? '' : tp('channel.count', totalChannels)}</div>
@@ -400,16 +469,19 @@ export class ChannelList {
                   g,
                   groupRange.start + offset,
                   this.groupVirtualizer.getItemOffset(groupRange.start + offset),
+                  groupLang,
                 ))}
+              ${GROUP_FOCUS_LAYER}
             </div>
           </div>
         </div>
-        <div class="channel-main" data-nav-container data-nav-enter="last-focused">
+        <div class="channel-main" data-nav-container data-nav-enter="last-focused"
+             data-nav-leave-right="">
           <div class="channel-list-scroll ${showingRecent ? 'recent-list' : ''}">
             ${showingRecent
               ? (this.recentItems.length
-                  ? this.recentItems.map((item, index) =>
-                    this.renderRecentItem(item, index, favs))
+                  ? html`${this.recentItems.map((item, index) =>
+                    this.renderRecentItem(item, index, favs))}${CHANNEL_FOCUS_LAYER}`
                   : html`<div class="empty-state">${
                     t(this.loadingChannels ? 'app.loadingChannels' : 'channel.recentEmpty')}</div>`)
               : (filteredChannels.length
@@ -423,6 +495,7 @@ export class ChannelList {
                           range.start + offset,
                           this.channelVirtualizer.getItemOffset(range.start + offset),
                         ))}
+                      ${CHANNEL_FOCUS_LAYER}
                     </div>
                   `
                   : html`<div class="empty-state">${
@@ -442,11 +515,17 @@ export class ChannelList {
         ${this.editor.renderGroupPicker()}
       </div>
     `);
+    // Before paint, so an overflowing toolbar never shows.
+    if (this.editor.fitToolbar(wantedKey)) {
+      this.pendingRow = pending;
+      this.render(ensureFocus);
+      return;
+    }
     this.editor.syncEpgPickerScroll();
 
     // Restore focus on the reused node (or fall back to a sensible default).
     let target: HTMLElement | null = null;
-    target = this.editor.focusGroupPicker();
+    target = this.editor.focusGroupPicker(prevFocusedKey);
     if (!target && wantedKey) {
       target = this.container.querySelector<HTMLElement>(
         `[data-key="${attrSelectorEscape(wantedKey)}"]`,
@@ -479,7 +558,8 @@ export class ChannelList {
     if (Focus.owner() === this.focusScope) this.editor.focusTextInput();
     if (this.previewFocused) this.ringHidden = true;
     if (ensureFocus && showingRecent) this.recentToReveal = this.nav.focused?.dataset.key ?? null;
-    this.syncScope(ensureFocus ? 'key' : 'render');
+    this.syncScope(ensureFocus || pending ? 'key' : 'render');
+    this.gatherRowTranslations(showingRecent, filteredChannels);
   }
 
   private showChannelScrollbar(main: HTMLElement): void {
@@ -514,6 +594,7 @@ export class ChannelList {
 
   // `key` names the preview control that takes the ring.
   setPreviewFocused(focused: boolean, key?: string): void {
+    if (focused) this.pendingRow = null;
     this.previewFocused = focused;
     if (focused) this.ringHidden = true;
     if (focused && key) this.setScopeKey(key, 'pointer');
@@ -574,13 +655,29 @@ export class ChannelList {
 
   // Release the scope id and the listeners kept outside the container.
   dispose(): void {
+    if (this.scrollFrame !== null) cancelAnimationFrame(this.scrollFrame);
     if (liveList === this) liveList = null;
+    this.stopTranslationUpdates();
+    ProgramTranslation.release(this);
     this.focusScope.dispose();
     this.editor.dispose();
   }
 
   get isEditing(): boolean {
     return this.editor.isEditing;
+  }
+
+  // A pointer's way to turn translation over here; the keys turn it over in
+  // the Guide or the player's info, as every color key has a meaning in Live.
+  // It takes no focus, so the D-pad never stops on it.
+  private translateHint(): Safe | '' {
+    if (!ProgramTranslation.active && !this.translatableShown) return '';
+    return html`
+      <button type="button" class="edit-hint edit-action preview-list-translate" data-key="live-translate"
+              tabindex="-1" data-self-activate data-live-translate>
+        <span class="ai-icon">${raw(AI_ICON)}</span>
+        <span>${t(ProgramTranslation.active ? 'ai.showOriginal' : 'ai.translateProgramInfo')}</span>
+      </button>`;
   }
 
   private renderPreviewHints(): Safe | string {
@@ -595,12 +692,13 @@ export class ChannelList {
               ${raw(NAV_HORIZONTAL_ICON)}
               <span>${t('preview.controls')}</span>
             </span>` : ''}
+          ${this.translateHint()}
+          ${state === 'active' ? html`
+            <span class="edit-hint preview-list-close" data-preview-list-close>
+              ${backKey()}
+              <span>${t('common.close')}</span>
+            </span>` : ''}
         </div>
-        ${state === 'active' ? html`
-          <span class="edit-hint preview-list-close" data-preview-list-close>
-            ${backKey()}
-            <span>${t('common.close')}</span>
-          </span>` : ''}
       </div>
     `;
   }
@@ -634,6 +732,14 @@ export class ChannelList {
   }
 
   private dispatchAction(action: Action, event?: NumberEvent): boolean {
+    if (this.pendingRow) {
+      if (action === 'up' || action === 'down' || action === 'channel_up' || action === 'channel_down') {
+        const delta = action === 'up' || action === 'channel_up' ? -1 : 1;
+        if (this.moveToVirtualRow(this.pendingRow.list, this.pendingRow.position + delta)) return true;
+      }
+      // Activation and region handoffs need the actual final row.
+      this.render(false);
+    }
     // Before the editor too: it applies these to whichever row holds focus.
     // Up also precedes the row-0 hand-off to the tab bar; Down would move a grabbed row.
     const resumeFirst = action === 'select' || action === 'left' || action === 'right'
@@ -768,7 +874,7 @@ export class ChannelList {
     }
 
     if (action === 'down' && focused.dataset.editChannels !== undefined) {
-      return this.focusActivePlaylist() || this.focusFirstChannel();
+      return this.focusActivePlaylist() || this.focusActiveGroup();
     }
 
     if (action === 'left' && focused.closest('.channel-main')) {
@@ -776,7 +882,13 @@ export class ChannelList {
     }
 
     if (action === 'right' && focused.dataset.group !== undefined) {
-      return this.nav.focusContainerEntry('.channel-main');
+      if (!this.nav.focusContainerEntry('.channel-main')) return false;
+      // The remembered row may sit under the footer that covers the list.
+      const position = this.nav.focused?.dataset.listPosition;
+      if (position !== undefined && this.currentGroup !== 'builtin:recently-watched') {
+        this.focusRow('channel', parseInt(position, 10));
+      }
+      return true;
     }
 
     if (action !== 'up' || !this.hasPlaylistTabs()) return false;
@@ -820,19 +932,11 @@ export class ChannelList {
     return true;
   }
 
-  private focusFirstChannel(): boolean {
-    const first = this.container.querySelector<HTMLElement>(
-      '.channel-main [data-list-position="0"]',
-    );
-    if (!first) return false;
-    this.nav.focus(first);
-    return true;
-  }
-
   private renderGroup(
     g: { id: ChannelGroupId; label: string; builtin?: BuiltinChannelGroup },
     position: number,
     top: number,
+    groupLang: SupportedLocale | null,
   ): Safe {
     const isSource = g.id.indexOf('source:') === 0;
     const key = isSource
@@ -850,7 +954,7 @@ export class ChannelList {
            data-key="g:${g.id}"
            data-focusable data-group="${g.id}" data-group-position="${position}"
            style="top:${top}px">
-        <span class="group-icon">${raw(groupIcon(g.label, g.builtin))}</span>
+        <span class="group-icon">${raw(groupIcon(g.label, g.builtin, groupLang))}</span>
         ${renaming
           ? html`<input class="edit-text-input" type="text" value="${this.editor.renameValue(g.label)}">`
           : html`<span class="group-name">${
@@ -932,6 +1036,11 @@ export class ChannelList {
     const key = this.focusScope.focusKey;
     if (resume && key !== null && this.revealKey(key)) return;
     if (playing >= 0 && this.revealChannel(playing)) return;
+    // The top row, in view: a render while hidden may have scrolled the list
+    // for a row focus no longer holds.
+    if (this.currentGroup !== 'builtin:recently-watched'
+        && this.container.querySelector('.channel-main [data-list-position]')
+        && this.focusRow('channel', 0)) return;
     const entry = this.container.querySelector<HTMLElement>('.channel-main [data-channel-index]');
     if (entry) this.nav.focus(entry);
     else this.nav.focusFirst();
@@ -952,13 +1061,18 @@ export class ChannelList {
     const selector = list === 'group'
       ? `[data-group-position="${String(position)}"]`
       : `[data-list-position="${String(position)}"]`;
+    const scroller = this.container.querySelector<HTMLElement>(
+      list === 'group' ? '.group-list' : '.channel-main',
+    );
+    const virtualizer = list === 'group' ? this.groupVirtualizer : this.channelVirtualizer;
+    // A render while the list was hidden leaves an offset only the next frame
+    // applies; judge the row where the list is about to scroll.
+    if (scroller) this.scrollGuard.flush(scroller);
     let row = this.container.querySelector<HTMLElement>(selector);
     if (!row || this.rowVisibility(row, list) !== 'full') {
-      const scroller = this.container.querySelector<HTMLElement>(
-        list === 'group' ? '.group-list' : '.channel-main',
-      );
-      const virtualizer = list === 'group' ? this.groupVirtualizer : this.channelVirtualizer;
-      virtualizer.ensureVisible(position, scroller?.clientHeight || CHANNEL_VIEWPORT_FALLBACK);
+      virtualizer.ensureVisible(position, list === 'group'
+        ? scroller?.clientHeight || CHANNEL_VIEWPORT_FALLBACK
+        : this.channelViewportHeight(scroller));
       // render() reads the group offset back from the DOM.
       if (scroller) this.scrollGuard.syncOffset(scroller, 'vertical', virtualizer.scrollOffset);
       this.render(false);
@@ -1004,12 +1118,74 @@ export class ChannelList {
     return row?.dataset.key ?? null;
   }
 
+  /** Live no longer shows: what its rows showed is not sent. */
+  releaseTranslation(): void {
+    ProgramTranslation.release(this);
+  }
+
+  /** What the live preview shows now and next, sent with the rows' programs. */
+  showPreviewTranslations(items: TranslationItem[]): void {
+    this.previewTranslations = items;
+    this.publishTranslations();
+  }
+
+  // The rows on screen show what airs now on each channel, which translation translates.
+  private gatherRowTranslations(showingRecent: boolean, channels: Channel[]): void {
+    const main = this.container.querySelector<HTMLElement>('.channel-main');
+    let shown: Channel[];
+    if (showingRecent) {
+      shown = this.visibleRecentChannels(main);
+    } else {
+      const visible = this.channelVirtualizer.getVisibleRange(
+        channels.length,
+        main?.clientHeight || CHANNEL_VIEWPORT_FALLBACK,
+      );
+      shown = channels.slice(visible.start, visible.end);
+    }
+    const items: TranslationItem[] = [];
+    for (const channel of shown) {
+      const epgId = EpgService.findChannelId(channel);
+      const now = epgId ? EpgService.getNowPlaying(epgId) : null;
+      // A row shows only the title, so a program without one has nothing to translate.
+      if (now && now.title.trim()) items.push({ source: liveSource(channel), text: now });
+    }
+    this.rowTranslations = items;
+    this.publishTranslations();
+  }
+
+  // Recently Watched renders every row, so it asks the layout which show.
+  private visibleRecentChannels(main: HTMLElement | null): Channel[] {
+    if (!main) return [];
+    const bounds = main.getBoundingClientRect();
+    const laidOut = bounds.height > 0;
+    const shown: Channel[] = [];
+    main.querySelectorAll<HTMLElement>('.recent-live[data-recent-index]').forEach(row => {
+      const item = this.recentItems[Number(row.dataset.recentIndex)];
+      if (!item || item.kind !== 'live') return;
+      const rect = row.getBoundingClientRect();
+      if (!laidOut || (rect.bottom > bounds.top && rect.top < bounds.bottom)) shown.push(item.channel);
+    });
+    return shown;
+  }
+
+  private publishTranslations(): void {
+    const showing = inShownView(this.container) && !this.editor.isEditing;
+    const items = showing ? this.rowTranslations.concat(this.previewTranslations) : [];
+    ProgramTranslation.show(this, items);
+    const translatable = items.some(item => ProgramTranslation.translatable(item.source, item.text));
+    if (translatable === this.translatableShown) return;
+    this.translatableShown = translatable;
+    // The legend's offer comes or goes with what is shown.
+    if (showing && !ProgramTranslation.active && this.getPreviewHintState() !== 'off') this.render(false);
+  }
+
   private renderChannel(ch: Channel, favs: string[], position: number, top: number): Safe {
     const globalIdx = PlaylistService.indexOf(ch);
     const epgId = EpgService.findChannelId(ch);
     const nowPlaying = epgId ? EpgService.getNowPlaying(epgId) : null;
     const isPlaying = globalIdx === this.playingIndex && this.playingCatchupStart === null;
-    const isFav = favs.includes(channelKey(ch));
+    const key = channelKey(ch);
+    const isFav = favs.includes(key);
     const showFavoriteStar = isFav && this.currentGroup !== 'builtin:favorites';
     const selectedFavorite = this.editor.isFavoriteSelected(ch);
     const hidden = this.editor.isChannelHidden(ch);
@@ -1020,7 +1196,7 @@ export class ChannelList {
       <div class="channel-item ${isPlaying ? 'playing' : ''} ${hidden ? 'hidden-entry' : ''} ${
         grabbed ? 'grabbed' : ''} ${selectedFavorite ? 'favorite-selected' : ''}"
            data-key="ch:${String(globalIdx)}"
-           data-focusable data-channel-index="${globalIdx}"
+           data-focusable data-channel-index="${globalIdx}" data-channel-key="${key}"
            data-list-position="${position}" style="top:${top}px">
         <div class="channel-number">${globalIdx + 1}</div>
         ${this.renderLogo(ch)}
@@ -1033,7 +1209,7 @@ export class ChannelList {
           ${this.editor.isChannelEditing && ch.sourceName
             ? html`<div class="channel-now channel-source-name">${ch.sourceName}</div>`
             : (nowPlaying
-                ? html`<div class="channel-now">${nowPlaying.title}</div>`
+                ? html`<div class="channel-now">${programTitle(programView(liveSource(ch), nowPlaying))}</div>`
                 : '')}
         </div>
         ${this.editor.renderChannelEditStatus(ch)}
@@ -1064,7 +1240,7 @@ export class ChannelList {
             <div class="channel-name">${raw(channelLockBadge(item.channel))}${
               isFav ? raw(favoriteIcon(true)) : ''
             }${item.channel.name}</div>
-            ${nowPlaying ? html`<div class="channel-now">${nowPlaying.title}</div>` : ''}
+            ${nowPlaying ? html`<div class="channel-now">${programTitle(programView(liveSource(item.channel), nowPlaying))}</div>` : ''}
           </div>
           ${this.renderHealth(item.channel)}
           <div class="recent-kind-badge live">${t('common.live')}</div>
@@ -1227,6 +1403,18 @@ export class ChannelList {
     return { top: rect.top, bottom };
   }
 
+  // The channel list's height the footer leaves uncovered, in the
+  // virtualizer's terms (the list's top padding sits above its rows).
+  private channelViewportHeight(main: HTMLElement | null): number {
+    const height = main?.clientHeight;
+    if (!main || !height) return CHANNEL_VIEWPORT_FALLBACK;
+    const view = this.listViewport(main, 'channel');
+    const covered = Math.max(0, main.getBoundingClientRect().bottom - view.bottom);
+    if (!covered) return height;
+    const paddingTop = parseFloat(getComputedStyle(main).paddingTop) || 0;
+    return Math.max(CHANNEL_ROW_STRIDE, height - covered - paddingTop);
+  }
+
   // A channel row that couldn't step further sits at a list end; the
   // geometric fallback would leave the list for the group sidebar.
   // Up from the footer returns to the row Down left, else the lowest row it
@@ -1287,24 +1475,7 @@ export class ChannelList {
     const focused = this.nav.focused;
     const rawGroupPosition = focused?.dataset.groupPosition;
     if (rawGroupPosition !== undefined) {
-      const next = parseInt(rawGroupPosition, 10) + delta;
-      const groups = this.getGroupEntries();
-      if (next < 0 || next >= groups.length) return false;
-      const selector = `[data-group-position="${String(next)}"]`;
-      const renderedTarget = this.container.querySelector<HTMLElement>(selector);
-      if (renderedTarget && this.groupScrollFrame === null) {
-        this.nav.focus(renderedTarget);
-        return true;
-      }
-      const list = this.container.querySelector<HTMLElement>('.group-list');
-      this.groupVirtualizer.ensureVisible(
-        next,
-        list?.clientHeight || CHANNEL_VIEWPORT_FALLBACK,
-      );
-      this.render(false);
-      const target = this.container.querySelector<HTMLElement>(selector);
-      if (target) this.nav.focus(target);
-      return true;
+      return this.moveToVirtualRow('group', parseInt(rawGroupPosition, 10) + delta);
     }
     const rawPosition = focused?.dataset.listPosition;
     if (rawPosition === undefined) return false;
@@ -1317,23 +1488,34 @@ export class ChannelList {
       this.nav.focus(target);
       return true;
     }
-    const count = PlaylistService.getGroupCount(
-      this.currentGroup,
-      this.currentPlaylist || undefined,
-    );
-    const next = position + delta;
-    if (next < 0 || next >= count) return false;
-    const selector = `[data-list-position="${String(next)}"]`;
-    const renderedTarget = this.container.querySelector<HTMLElement>(selector);
-    if (renderedTarget && this.scrollFrame === null) {
-      this.nav.focus(renderedTarget);
-      return true;
-    }
-    const main = this.container.querySelector<HTMLElement>('.channel-main');
-    this.channelVirtualizer.ensureVisible(next, main?.clientHeight || CHANNEL_VIEWPORT_FALLBACK);
-    this.render(false);
+    return this.moveToVirtualRow('channel', position + delta);
+  }
+
+  private moveToVirtualRow(list: RowList, position: number): boolean {
+    const selector = list === 'group' ? `[data-group-position="${position}"]` : `[data-list-position="${position}"]`;
     const target = this.container.querySelector<HTMLElement>(selector);
+    const needsRender = !target || this.scrollFrame !== null || this.rowVisibility(target, list) !== 'full';
+    let key = target?.dataset.key;
+    if (!key) {
+      if (list === 'group') {
+        const group = this.getGroupEntries()[position];
+        if (!group) return false;
+        key = `g:${group.id}`;
+      } else {
+        const channel = PlaylistService.getByGroup(this.currentGroup, this.currentPlaylist || undefined)[position];
+        if (!channel) return false;
+        key = `ch:${PlaylistService.indexOf(channel)}`;
+      }
+    }
+    if (target && list === 'group') {
+      const scroller = target.closest<HTMLElement>('.group-list');
+      if (scroller) this.scrollGuard.release(scroller);
+    }
     if (target) this.nav.focus(target);
+    if (needsRender) {
+      this.pendingRow = { list, position, key };
+      this.scheduleScrollRender();
+    }
     return true;
   }
 
@@ -1362,6 +1544,9 @@ export class ChannelList {
           label: groupDisplayLabel(name),
         })),
     ];
+    this.groupLanguage = playlistLanguage(this.groupEntries
+      .filter(g => !g.builtin && g.id !== `source:${UNCATEGORIZED_GROUP}`)
+      .map(g => g.label));
     return this.groupEntries;
   }
 

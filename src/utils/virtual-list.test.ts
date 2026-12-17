@@ -20,6 +20,20 @@ describe('VirtualList', () => {
     expect(list.getRange(20)).toEqual({ start: 4, end: 11 });
   });
 
+  it('names the items on screen without the overscan, for fixed and measured sizes', () => {
+    const list = createList();
+    list.setScrollOffset(650);
+    expect(list.getVisibleRange(20)).toEqual({ start: 6, end: 10 });
+
+    const measured = new VirtualList({ overscan: 3, fallbackViewportSize: 100 });
+    measured.setItemSizes([40, 40, 80, 40, 40, 40]);
+    measured.setLeadingSize(20);
+    expect(measured.getVisibleRange(6)).toEqual({ start: 0, end: 2 });
+    measured.setScrollOffset(120);
+    expect(measured.getVisibleRange(6)).toEqual({ start: 2, end: 4 });
+    expect(measured.getVisibleRange(0)).toEqual({ start: 0, end: 0 });
+  });
+
   it('keeps the rendered window bounded for 50,000 items', () => {
     const list = createList();
     list.setScrollOffset(2_500_000);
@@ -45,6 +59,39 @@ describe('VirtualList', () => {
     expect(list.scrollOffset).toBe(100);
     expect(list.ensureVisible(0)).toBe(true);
     expect(list.scrollOffset).toBe(0);
+  });
+
+  it('brings the leading content back with the first item', () => {
+    const list = createList();
+    list.setLeadingSize(150);
+    list.setScrollOffset(400);
+    expect(list.ensureVisible(0)).toBe(true);
+    expect(list.scrollOffset).toBe(0);
+
+    // Even when the item itself is already in view.
+    list.setScrollOffset(100);
+    expect(list.ensureVisible(0)).toBe(true);
+    expect(list.scrollOffset).toBe(0);
+  });
+
+  it('keeps the first item in view when it and the leading content do not fit together', () => {
+    const list = createList();
+    list.setLeadingSize(250);
+    list.setScrollOffset(400);
+
+    expect(list.ensureVisible(0)).toBe(true);
+    expect(list.scrollOffset).toBe(250);
+    expect(list.ensureVisible(0)).toBe(false);
+  });
+
+  it('keeps a margin past the item it reveals', () => {
+    const list = createList();
+
+    expect(list.ensureVisible(3, undefined, 6)).toBe(true);
+    expect(list.scrollOffset).toBe(106);
+    list.setScrollOffset(200);
+    expect(list.ensureVisible(2, undefined, 6)).toBe(true);
+    expect(list.scrollOffset).toBe(194);
   });
 
   it('centers an item and clamps offsets at the start', () => {

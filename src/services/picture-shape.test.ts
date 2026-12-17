@@ -160,4 +160,30 @@ describe('PictureShapeFix', () => {
     fix.setEnabled(false);
     expect(windowCalls()[1].payload).toMatchObject({ displayOutput: { x: 0, y: 0, width: 1920, height: 1080 } });
   });
+
+  it('leaves the picture to a fixed ratio picked in the player menu', () => {
+    let mode = 'auto';
+    const fix = new PictureShapeFix(() => video(), true, () => mode === 'auto');
+    fix.start();
+    sendStatus(stretchedFilm());
+    expect(windowCalls()).toHaveLength(1);
+    mode = '16:9';
+    fix.aspectChanged();
+    expect(windowCalls()[1].payload).toMatchObject({ displayOutput: { x: 0, y: 0, width: 1920, height: 1080 } });
+    sendStatus(stretchedFilm());
+    expect(windowCalls()).toHaveLength(2);
+    mode = 'auto';
+    fix.aspectChanged();
+    expect(windowCalls()).toHaveLength(3);
+    expect(windowCalls()[2].payload).toMatchObject({ displayOutput: { x: 0, y: 140, width: 1920, height: 800 } });
+  });
+
+  it('does not correct a film that starts on a fixed ratio', () => {
+    const fix = new PictureShapeFix(() => video(), true, () => false);
+    fix.start();
+    sendStatus(stretchedFilm());
+    fix.setEnabled(false);
+    fix.setEnabled(true);
+    expect(windowCalls()).toHaveLength(0);
+  });
 });

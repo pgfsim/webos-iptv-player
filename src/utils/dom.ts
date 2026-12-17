@@ -37,14 +37,23 @@ export function inShownView(el: Element): boolean {
 // --- Transition end ------------------------------------------------------
 // `addEventListener(…, { once: true })` is Chrome 55+; Chromium 53 ignores
 // `once` and keeps the listener, so remove it by hand.
-// Returns a function that stops waiting.
+// Both player panels slide for 250ms. A close before the first painted
+// frame can cancel the opening transition without starting a closing one.
+const PANEL_TRANSITION_TIMEOUT_MS = 350;
+
 export function onceTransitionEnd(el: HTMLElement, callback: () => void): () => void {
-  const onEnd = (): void => {
+  const cancel = (): void => {
+    clearTimeout(timer);
     el.removeEventListener('transitionend', onEnd);
+  };
+  const onEnd = (event?: Event): void => {
+    if (event && event.target !== el) return;
+    cancel();
     callback();
   };
+  const timer = setTimeout(onEnd, PANEL_TRANSITION_TIMEOUT_MS);
   el.addEventListener('transitionend', onEnd);
-  return () => el.removeEventListener('transitionend', onEnd);
+  return cancel;
 }
 
 // --- Focus without scrolling ---------------------------------------------
@@ -125,6 +134,28 @@ export function afterNextPaint(fallbackMs = 500): Promise<void> {
     const fallback = setTimeout(settle, fallbackMs);
     requestAnimationFrame(() => setTimeout(settle, 0));
   });
+}
+
+// The Settings text size as a factor, for sizes JS keeps in step with CSS
+// boxes that grow by `var(--font-scale)`.
+export function fontScale(): number {
+  const scale = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--font-scale'));
+  return scale > 0 ? scale : 1;
+}
+
+// A URL as the URL parser reads it for an <img>: outer whitespace and any
+// tab or newline dropped. Kept, CSS would encode them and break the URL.
+export function cleanUrl(url: string): string {
+  return url.trim().replace(/[\t\n\r]/g, '');
+}
+
+// A URL for a CSS url('…') string. In an html`` style attribute the escaper's
+// entities are decoded before CSS parses the value, so percent-encode every
+// character that could end the string or the url() token; encodeURIComponent
+// leaves ', ( and ) alone.
+export function cssUrl(url: string): string {
+  return cleanUrl(url).replace(/["'()\\\s]/g, (c) => (
+    /['()]/.test(c) ? `%${c.charCodeAt(0).toString(16).toUpperCase()}` : encodeURIComponent(c)));
 }
 
 /** A string that is already trusted HTML and must not be re-escaped. */

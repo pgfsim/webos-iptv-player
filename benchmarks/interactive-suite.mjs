@@ -23,6 +23,7 @@ export const INTERACTIVE_FLOWS = [
   'xtreamMoviesWarm',
   'searchCold',
   'searchSteady',
+  'searchSteadyWarm',
 ];
 
 export function interactiveBaseFlow(flow) {
@@ -125,6 +126,12 @@ export async function startInteractiveBenchmarkServer(options) {
     origin,
     stats,
     fixture: generated.summary,
+    changeGuideTitle() {
+      // Change one title in place without regenerating time-dependent slots.
+      const offset = generated.epg.indexOf('<title>Program 0-0</title>');
+      if (offset < 0) throw new Error('Missing benchmark guide title');
+      generated.epg.write('<title>Updated 0-0</title>', offset);
+    },
     // Every response shares one link, as a household connection would.
     setNetwork(network) {
       link.bytesPerSecond = network.bytesPerSecond;
@@ -226,6 +233,28 @@ async function sendThrottled(response, data, link) {
   response.end();
 }
 
+// Avoid retaining millions of string fragments alongside the assembled fixture.
+function textBlocks() {
+  const parts = [];
+  const blocks = [];
+  function flush() {
+    if (parts.length) blocks.push(Buffer.from(parts.join('')));
+    parts.length = 0;
+  }
+  return {
+    push(text) {
+      parts.push(text);
+      if (parts.length === 4096) flush();
+    },
+    finish() {
+      flush();
+      const data = Buffer.concat(blocks);
+      blocks.length = 0;
+      return data;
+    },
+  };
+}
+
 // Builds every response once; the runs then only pay for serving bytes.
 export function generateInteractiveFixture(origin, options) {
   const {
@@ -255,11 +284,11 @@ export function generateInteractiveFixture(origin, options) {
   const liveParts = [];
   for (let index = 0; index < liveEntries; index++) {
     liveParts.push(JSON.stringify({
-      num: index + 1,
+      num: options.compactLive ? undefined : index + 1,
       name: named('Channel', index, liveEntries),
-      stream_type: 'live',
+      stream_type: options.compactLive ? undefined : 'live',
       stream_id: liveId(index),
-      stream_icon: `${origin}/img/l${liveId(index)}.png`,
+      stream_icon: options.compactLive ? undefined : `${origin}/img/l${liveId(index)}.png`,
       epg_channel_id: `ch${String(index)}`,
       category_id: String(category(index)),
       // A quarter of the channels keep a week of catch-up, as panels often do.
@@ -269,9 +298,11 @@ export function generateInteractiveFixture(origin, options) {
   }
 
   const buckets = (count, build) => {
-    const parts = Array.from({ length: categories }, () => []);
-    for (let index = 0; index < count; index++) parts[category(index)].push(build(index));
-    return parts.map(items => Buffer.from(`[${items.join(',')}]`));
+    return Array.from({ length: categories }, (_, id) => {
+      const items = [];
+      for (let index = id; index < count; index += categories) items.push(build(index));
+      return Buffer.from(`[${items.join(',')}]`);
+    });
   };
   const added = String(Math.floor(now / 1000) - 86_400);
   const vodByCategory = buckets(movies, index => JSON.stringify({
@@ -297,7 +328,8 @@ export function generateInteractiveFixture(origin, options) {
 
   // get.php lists Live, movies, and series like a provider's full export.
   // The panel's url-tvg is the same feed the app derives from the account.
-  const xtreamLines = [`#EXTM3U url-tvg="${origin}/xmltv.php?username=u&password=p"\n`];
+  const xtreamLines = textBlocks();
+  xtreamLines.push(`#EXTM3U url-tvg="${origin}/xmltv.php?username=u&password=p"\n`);
   for (let index = 0; index < liveEntries; index++) {
     xtreamLines.push(
       `#EXTINF:-1 tvg-id="ch${String(index)}" tvg-name="${named('Channel', index, liveEntries)}" `
@@ -306,24 +338,28 @@ export function generateInteractiveFixture(origin, options) {
         + `${origin}/live/u/p/${liveId(index)}.ts\n`,
     );
   }
-  for (let index = 0; index < movies; index++) {
+  const exportMovies = options.exportMovies ?? movies;
+  const exportSeries = options.exportSeries ?? series;
+  for (let index = 0; index < exportMovies; index++) {
     xtreamLines.push(
-      `#EXTINF:-1 tvg-name="${named('Movie', index, movies)}" `
+      `#EXTINF:-1 tvg-name="${named('Movie', index, exportMovies)}" `
         + `tvg-logo="${origin}/img/m${movieId(index)}.png" `
-        + `group-title="${categoryName('Movies', category(index))}",${named('Movie', index, movies)}\n`
+        + `group-title="${categoryName('Movies', category(index))}",${named('Movie', index, exportMovies)}\n`
         + `${origin}/movie/u/p/${movieId(index)}.mp4\n`,
     );
   }
-  for (let index = 0; index < series; index++) {
+  for (let index = 0; index < exportSeries; index++) {
     xtreamLines.push(
-      `#EXTINF:-1 tvg-name="${named('Series', index, series)} S01 E01" `
+      `#EXTINF:-1 tvg-name="${named('Series', index, exportSeries)} S01 E01" `
         + `tvg-logo="${origin}/img/s${seriesId(index)}.png" `
-        + `group-title="${categoryName('Series', category(index))}",${named('Series', index, series)} S01 E01\n`
+        + `group-title="${categoryName('Series', category(index))}",${named('Series', index, exportSeries)} S01 E01\n`
         + `${origin}/series/u/p/${seriesId(index)}.mkv\n`,
     );
   }
 
-  const m3uLines = [`#EXTM3U url-tvg="${origin}/epg.xml"\n`];
+  const xtreamPlaylist = xtreamLines.finish();
+  const m3uHeader = options.m3uHeader ? ` ${options.m3uHeader}` : '';
+  const m3uLines = [`#EXTM3U url-tvg="${origin}/epg.xml"${m3uHeader}\n`];
   for (let index = 0; index < m3uChannels; index++) {
     m3uLines.push(
       `#EXTINF:-1 tvg-id="ch${String(index)}" tvg-logo="${origin}/img/l${String(index)}.png" `
@@ -343,7 +379,8 @@ export function generateInteractiveFixture(origin, options) {
   };
   const slotTimes = Array.from({ length: epgProgrammes + 1 }, (_, slot) =>
     xmltvTime(firstSlot + slot * slotMs));
-  const epgParts = ['<?xml version="1.0" encoding="UTF-8"?>\n<tv>\n'];
+  const epgParts = textBlocks();
+  epgParts.push('<?xml version="1.0" encoding="UTF-8"?>\n<tv>\n');
   for (let index = 0; index < liveEntries; index++) {
     epgParts.push(
       `<channel id="ch${String(index)}"><display-name>${named('Channel', index, liveEntries)}`
@@ -352,6 +389,7 @@ export function generateInteractiveFixture(origin, options) {
   }
   for (let index = 0; index < liveEntries; index++) {
     for (let slot = 0; slot < epgProgrammes; slot++) {
+      if (options.programmeTotal !== undefined && slot * liveEntries + index >= options.programmeTotal) break;
       epgParts.push(
         `<programme start="${slotTimes[slot]}" stop="${slotTimes[slot + 1]}" channel="ch${String(index)}">`
           + `<title>Program ${String(index)}-${String(slot)}</title>`
@@ -380,9 +418,9 @@ export function generateInteractiveFixture(origin, options) {
     seriesCategories: categoryList('Series'),
     vodByCategory,
     seriesByCategory,
-    xtreamPlaylist: Buffer.from(xtreamLines.join('')),
+    xtreamPlaylist,
     m3u: Buffer.from(m3uLines.join('')),
-    epg: Buffer.from(epgParts.join('')),
+    epg: epgParts.finish(),
   };
   const sum = (buffers) => buffers.reduce((total, buffer) => total + buffer.byteLength, 0);
   result.summary = {
@@ -438,6 +476,7 @@ export function installInteractiveProbe(config) {
     longTasks: [],
     longTaskSupported: false,
     workerTasks: [],
+    pendingTasks: new Set(),
     workers: 0,
     loadedChannels: null,
     done: false,
@@ -456,6 +495,12 @@ export function installInteractiveProbe(config) {
       if (name === 'playlist.load.completed') {
         const field = args.find(value => typeof value === 'string' && value.indexOf('channels=') === 0);
         if (field) probe.loadedChannels = Number(field.slice(9));
+      }
+      if (name === 'epg.xmltv.load.completed') {
+        for (const arg of args) {
+          if (typeof arg === 'string' && arg.startsWith('programmes=')) probe.programmes = Number(arg.slice(11));
+          if (typeof arg === 'string' && arg.startsWith('dropped=')) probe.dropped = Number(arg.slice(8));
+        }
       }
       if (name === 'worker.lifecycle.created') probe.workers++;
       if (name === 'worker.lifecycle.terminated' || name === 'worker.lifecycle.failed') {
@@ -487,16 +532,21 @@ export function installInteractiveProbe(config) {
       const request = byId && byId.get(id);
       if (!request) return;
       byId.delete(id);
+      probe.pendingTasks.delete(request);
       probe.workerTasks.push([request[0], request[1], now(), ok]);
     };
     const post = NativeWorker.prototype.postMessage;
     NativeWorker.prototype.postMessage = function (message, ...rest) {
-      if (message && message.kind === 'request' && typeof message.task === 'string') {
-        let byId = open.get(this);
-        if (!byId) open.set(this, byId = new Map());
-        byId.set(message.id, [message.task, now()]);
+      if (!message || message.kind !== 'request' || typeof message.task !== 'string') {
+        return post.call(this, message, ...rest);
       }
-      return post.call(this, message, ...rest);
+      const request = [message.task, now()];
+      const result = post.call(this, message, ...rest);
+      let byId = open.get(this);
+      if (!byId) open.set(this, byId = new Map());
+      byId.set(message.id, request);
+      probe.pendingTasks.add(request);
+      return result;
     };
     const terminate = NativeWorker.prototype.terminate;
     NativeWorker.prototype.terminate = function () {
@@ -602,7 +652,7 @@ export function installInteractiveProbe(config) {
       && view.getAttribute('data-search-query') === query
       && view.getAttribute('data-search-pending') === 'false';
   };
-  const SEARCH_RESULTS = '.catalog-tile, .search-channel-row, .search-channel-tile, .search-program-row';
+  const SEARCH_RESULTS = '.catalog-tile, .search-channel-tile, .search-program-row';
   const typeQuery = async (name, query, ready) => {
     await nextTask();
     const input = document.querySelector('.tab-bar-search-input');
@@ -612,6 +662,18 @@ export function installInteractiveProbe(config) {
     const echoed = watch(`${name}Echo`, () => input.value === query);
     await Promise.all([echoed, watch(name, ready)]);
   };
+  const openSearch = async () => {
+    await nextTask();
+    probe.marks.searchClickAt = now();
+    click('[data-section="search"]');
+    await watch('searchInputReady', () => {
+      const input = document.querySelector('.tab-bar-search-input');
+      return !!document.querySelector('.tab-bar-search.expanded')
+        && document.activeElement === input;
+    });
+  };
+  const searchComplete = () => searchSettled(config.needle)
+    && searchView().getAttribute('data-search-partial') === 'false';
   const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
   // Background work after launch (EPG, cache writes, Search prewarm) has gone
   // quiet: true, false on timeout, or null while it is still running.
@@ -670,6 +732,15 @@ export function installInteractiveProbe(config) {
       click('[data-section="movies"]');
       await watch('moviesVisible', moviesReady);
     }
+    // Search caches the whole catalogs and stores every source's index.
+    if (baseFlow === 'searchSteady') {
+      await openSearch();
+      await typeQuery('seedSearch', config.needle, searchComplete);
+      // An open Search holds the Worker, which the quiet check waits out.
+      await nextTask();
+      click('[data-section="live"]');
+      await watch('seedLive', liveReady);
+    }
     probe.seeded = await waitForQuiet()
       && !!probe.events['playlist.cache.write.completed'];
   };
@@ -715,25 +786,17 @@ export function installInteractiveProbe(config) {
       await pressKeysUntilQuiet();
       return;
     }
-    if (config.flow === 'searchSteady') {
+    if (baseFlow === 'searchSteady') {
       probe.marks.settled = await waitForQuiet() ? 1 : 0;
     }
-    await nextTask();
-    probe.marks.searchClickAt = now();
-    click('[data-section="search"]');
-    await watch('searchInputReady', () => {
-      const input = document.querySelector('.tab-bar-search-input');
-      return !!document.querySelector('.tab-bar-search.expanded')
-        && document.activeElement === input;
-    });
+    await openSearch();
     await typeQuery('firstCandidate', config.needle, () =>
       searchSettled(config.needle) && !!searchView().querySelector(SEARCH_RESULTS));
     // Channels and programs answer first; movies and series join once indexed.
-    await watch('allResults', () => searchSettled(config.needle)
-      && searchView().getAttribute('data-search-partial') === 'false');
+    await watch('allResults', searchComplete);
     probe.hits = {
       channels: document.querySelectorAll(
-        '#view-search .search-channel-row, #view-search .search-channel-tile',
+        '#view-search .search-channel-tile',
       ).length,
       movies: document.querySelectorAll('#view-search [data-search-virtual="movies"] .catalog-tile').length,
       series: document.querySelectorAll('#view-search [data-search-virtual="series"] .catalog-tile').length,
@@ -760,6 +823,7 @@ export function installIdbLatency(config) {
   if (typeof IDBRequest === 'undefined') return;
   const counts = { reads: 0, commits: 0 };
   window.__idbLatency = counts;
+  const readTransactions = new WeakSet();
   // Only a transaction that wrote something reaches the disk on commit.
   const dirty = new WeakSet();
   const store = IDBObjectStore.prototype;
@@ -786,8 +850,15 @@ export function installIdbLatency(config) {
       if (typeof IDBCursor !== 'undefined' && target.result instanceof IDBCursor) return 0;
       if (target.transaction && target.transaction.mode !== 'readonly') return 0;
       counts.reads++;
+      // A success callback can enqueue more requests only in this task.
+      // When the caller waits for the transaction, delay completion instead.
+      if (target.transaction?.oncomplete) {
+        readTransactions.add(target.transaction);
+        return 0;
+      }
       return config.idbReadMs;
     }
+    if (type === 'complete' && readTransactions.has(target)) return config.idbReadMs;
     if (type === 'complete' && target instanceof IDBTransaction && dirty.has(target)) {
       dirty.delete(target);
       counts.commits++;
@@ -840,7 +911,12 @@ export function installIdbLatency(config) {
 // throttled page thread.
 export function readInteractiveProbeStatus() {
   const probe = window.__interactiveProbe;
-  return probe ? { done: probe.done === true, error: probe.error } : null;
+  return probe ? {
+    done: probe.done === true,
+    error: probe.error,
+    atMs: performance.now(),
+    pending: [...new Set(Array.from(probe.pendingTasks, request => request[0]))],
+  } : null;
 }
 
 export function readInteractiveProbe() {
@@ -864,6 +940,8 @@ export function readInteractiveProbe() {
     longTaskSupported: probe.longTaskSupported,
     workerTasks: probe.workerTasks,
     hits: probe.hits || null,
+    programmes: probe.programmes ?? null,
+    dropped: probe.dropped ?? null,
     idb: window.__idbLatency || null,
     channels: live && !live.classList.contains('hidden')
       ? Math.round(Number.parseFloat(
@@ -945,7 +1023,7 @@ export function summarizeInteractiveRun(raw, appRaw) {
     const indexReady = raw.events['search.index.ready'];
     const partial = raw.events['xtream.catalog.partial'];
     run.search = {
-      settled: raw.flow === 'searchSteady' ? m.settled === 1 : undefined,
+      settled: flow === 'searchSteady' ? m.settled === 1 : undefined,
       inputReadyMs: round(m.searchInputReady - m.searchClickAt),
       inputEchoMs: round(m.firstCandidateEcho - m.firstCandidateTypedAt),
       firstCandidateMs: round(m.firstCandidate - m.firstCandidateTypedAt),

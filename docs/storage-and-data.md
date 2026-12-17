@@ -9,7 +9,7 @@ downloaded data that can be recreated.
 | Data | Examples | Where it is kept | Removed by Clear Cache? |
 | --- | --- | --- | --- |
 | Setup and preferences | Playlist and EPG sources, Xtream account details, theme, language, text size, time zone, active account and channel | Small app-private browser storage | No |
-| Personal data | Favorites, reminders, channel order and names, hidden channels, Watchlist, Recently Watched, playback progress, audio and subtitle choices | App-private database on the TV | No |
+| Personal data | Favorites, reminders, channel order and names, hidden channels, Watchlist, Recently Watched, playback progress, watched and hidden titles, audio and subtitle choices | App-private database on the TV | No |
 | Downloaded cache | Parsed playlists, program guides, movie and series catalogs, media metadata, downloaded subtitles, channel health results | App-private database on the TV | Yes |
 | LAN-uploaded playlists | Original M3U files uploaded from another device | Private storage owned by the bundled upload service | No |
 
@@ -84,7 +84,7 @@ This is the complete active key inventory:
 | Key | Type | Stored content | Classification |
 | --- | --- | --- | --- |
 | `iptv_playlists` | `PlaylistEntry[]` | Stable id, display name, source URL/type, uploaded channel count, and Xtream username, password, and live-output preference | Configuration |
-| `iptv_epg_url` | `string` | Manually configured XMLTV URL | Configuration |
+| `iptv_manual_epg_sources` | `ManualEpgSource[]` | Manually configured XMLTV URLs in order, each with the playlist ids it applies to (empty for all) | Configuration |
 | `iptv_last_channel` | `{ index, key?, stream?, exact? }` | Last played channel: its array index, stable channel key, stream hash (URL with rotating tokens dropped, plus headers and DRM options), and exact hash (URL as written). Autoplay resolves exact, then stream, then key, then index | Navigation state |
 | `iptv_selectedXtream` | `string \| null` | Account id used by Movies, Series, and Search | Navigation state |
 | `iptv_show_hidden_channels` | `boolean` | Whether normal lists reveal hidden channels in a dimmed state | Preference |
@@ -99,6 +99,8 @@ This is the complete active key inventory:
 | `iptv_animation_mode` | `essential \| reduced \| full` | Animation profile; defaults to immediate navigation scrolling, while Essential disables costly motion for older TVs | Preference |
 | `iptv_overlay_style` | `dark \| frosted` | Player OSD/sidebar/menu glass style | Preference |
 | `iptv_tz_mode` | `device \| feed` | Which time zone displays EPG times | Preference |
+| `iptv_video_quality` | `auto \| highest \| max2160 \| max1080 \| max720 \| lowest` | Video quality every stream starts with unless it has its own pick; default `auto` | Preference |
+| `iptv_aspect_dirty` | `true` (absent when clear) | The app left a non-`original` TV aspect ratio for itself that it has not restored; set before the write goes out, removed once an `original` write succeeds; Reset App keeps it | Playback state |
 | `iptv_epg_tz_offset` | `number \| null` | Last known feed offset in minutes east of UTC | Small derived state |
 | `iptv_epg_offsets` | `Record<string, number>` | User time correction in minutes, keyed by EPG source URL | Preference |
 | `iptv_online_subtitles` | `OnlineSubtitleConfig` | Preferred language; SubDL and Assrt API keys; OpenSubtitles API key, username, password, access token, and token timestamp | Configuration and credentials |
@@ -131,9 +133,13 @@ origin, so object-store names do not repeat the `iptv_` prefix.
 | `channel-state` | `audio:<channel-key>` | None | Preferred audio rendition name and language |
 | `channel-state` | `subtitle:<channel-key>` | None | Explicit off state or preferred subtitle name/language/CC mode |
 | `channel-state` | `offset:<channel-key>` | None | Subtitle timing adjustment in seconds |
+| `channel-state` | `aspect:<channel-key>` | None | Aspect ratio other than Auto: `16x9`, `4x3`, or `zoom`; a movie uses `vod:<account-id>:vod:<item-id>` and a series' episodes share `vod:<account-id>:series:<series-id>`, but an episode without a series owner (such as some Continue Watching entries) uses its own `vod:<account-id>:episode:<item-id>` |
+| `channel-state` | `quality:<channel-key>` | None | A stream's own Video quality pick: `auto`, or `tier:<height>:<bandwidth>` for a pinned variant; absent follows the setting. Keyed like `aspect:` |
 | `watchlist` | `watch:<account-id>\|<vod-or-series>\|<item-id>` | `scope` | Name, poster, rating, category, extension, and added time; scope is account and content kind |
 | `playback-progress` | `resume:<account-id>\|<vod-or-episode>\|<item-id>` | `expiresAt`, `updatedAt` | Position, duration, title/poster/extension snapshot, optional autoplay queue and Watchlist owner |
+| `playback-progress` | `mark:<account-id>\|<vod-series-or-episode>\|<item-id>` | `updatedAt` | A movie, series, or episode the viewer watched, or a movie or series they hid; a series is watched while every episode it lists is, derived again whenever its detail opens or an episode mark changes rather than kept as the source of truth; a title with neither mark has no record |
 | `playback-progress` | `catchup:<channel-key>\|<program-start>` | `expiresAt`, `updatedAt` | EPG source URL, program start/stop, title/description/icon snapshot, position, completion, update time, and computed expiry |
+| `playback-progress` | `channel-resume:<channel-key>` | `updatedAt` | Position, duration, and update time for a playlist channel that plays a movie file; capped to the newest 50 |
 | `recently-watched` | `live:<channel-key>` | `updatedAt` | Channel key and last-confirmed watch time; capped to 30 live entries |
 | `online-sub-picks` | `pick:<account-id>\|<vod-or-episode>\|<item-id>` | None | Provider id, provider result id, display name, language, and subtitle format |
 
@@ -156,13 +162,13 @@ eviction algorithm.
 
 | Object store | Key path | Indexes | Contents |
 | --- | --- | --- | --- |
-| `playlist-cache` | `key` | `expiresAt`, `lastAccessedAt` | Key `combined`: payload version, playlist-source signature, derived EPG sources, timestamp, and chunk and channel counts. The parsed `Channel[]` (playback URLs/headers/catch-up metadata included) sits in chunk records `<key>#000000`, … with the same timestamp, a small first chunk and larger ones after, so a launch shows the first channels while the rest are read; eviction and clearing remove the chunks with the head, which alone holds the entry's accounting. |
-| `epg-cache` | `url` | `expiresAt`, `lastAccessedAt` | Parsed XMLTV channels, aliases/icons, program start/stop/title/description/category/icon, feed offset, optional channel filter, and timestamp |
+| `playlist-cache` | `key` | `expiresAt`, `lastAccessedAt` | Key `combined-v5`: playlist-source signature, derived EPG sources, timestamp, and chunk and channel counts. The parsed `Channel[]` (playback URLs/headers/catch-up metadata included) sits in chunk records `<key>#000000`, … with the same timestamp, a small first chunk and larger ones after, so a launch shows the first channels while the rest are read; eviction and clearing remove the chunks with the head, which alone holds the entry's accounting. Entries under any older key, with their chunks, are removed once per launch. |
+| `epg-cache` | `url` | `expiresAt`, `lastAccessedAt` | Parsed XMLTV channels, aliases/icons, program start/stop/title/description/category/icon, feed offset, optional channel filter (including the channels whose catch-up needs program ids), and timestamp. The guide is stored packed with the format marker `epg-packed-v2`, plus a sparse `catchupIds` block holding XMLTV `catchup-id`s only for channels whose catch-up URL needs them; a record in any other format is a miss and is removed when read |
 | `catalog-cache` | `key` | `expiresAt`, `lastAccessedAt` | Xtream categories, VOD/series lists and details, and media-container probes |
 | `stream-mime-cache` | `key` | `expiresAt`, `lastAccessedAt` | Normalized provider route mapped to detected MIME and probe time; accounted and evicted in the `catalog` category |
 | `subtitle-cache` | `key` | `expiresAt`, `lastAccessedAt` | Provider/result key and downloaded SRT, WebVTT, ASS, or SSA text |
 | `channel-health-cache` | `key` | `expiresAt`, `lastAccessedAt` | Per-channel healthy, suspect, or unavailable status from the latest stream check |
-| `search-index-cache` | `key` | `expiresAt`, `lastAccessedAt` | Folded Search text of one playlist, guide, or catalog cache record, keyed by source store, source key, source timestamp, and index format; one string plus `Uint32Array` offsets. Written by the app worker after the page reserves room; clearing a source store removes its indexes |
+| `search-index-cache` | `key` | `expiresAt`, `lastAccessedAt` | Folded Search text of one playlist, guide, or catalog cache record, keyed by source store, source key, source timestamp, and index format; one string plus `Uint32Array` offsets. A playlist index also holds each channel's tvg id, name, playlist ids, and channel key, and a guide index its channel names and aliases, so the worker matches channels to the guide without the page. Clearing a source store removes its indexes |
 | `cache-meta` | `category` | None | `{bytes, entries, updatedAt}` for `playlist`, `epg`, `catalog`, `subtitle`, `health`, `search`, and `total` |
 
 Known `catalog-cache` key families are:
@@ -208,16 +214,25 @@ concurrent updates cannot apply byte deltas to stale metadata. If metadata is
 missing or predates this envelope, the app scans all cache stores and rebuilds
 it.
 
-The combined playlist uses the fixed key `combined`, payload version 2, and an
+When the worker holds a new source, it can save the Search index in the
+source transaction. Movies and series each include their categories when
+available. This normally takes four cache transactions for one playlist,
+one guide, movies, and series. Category-only requests, missing indexes,
+quota recovery, and user data are independent. A matching catalog and its
+categories renew together without rewriting their contents.
+
+The combined playlist uses the key `combined-v5` and an
 FNV-1a signature of the configured playlist JSON. A source edit therefore
-invalidates a structurally valid but now unrelated parsed playlist.
+invalidates a structurally valid but now unrelated parsed playlist. Changing
+the key when the parsed `Channel` shape changes discards older caches; they
+are parsed again from the source once.
 
 ### Cache freshness
 
 | Category | Refresh setting | Read behavior |
 | --- | --- | --- |
-| Playlist | Off, 1, 3, 6, 12, or 24 hours; default 6 | Requires matching payload version, source signature, and non-empty channels. Startup uses a matching cache at any age; the current setting is compared with the stored timestamp to schedule the next refresh, which runs at once in the background when the cache is overdue. Off keeps a matching cache until its source configuration changes or the user refreshes all data |
-| Program guide | Off, 1, 3, 6, 12, or 24 hours; default 6 | Each source retains its own timestamp. Off stops periodic refresh and ignores age, but a missing or structurally invalid source is still downloaded once so a cold cache can populate |
+| Playlist | Off, 1, 3, 6, 12, or 24 hours; default 6 | Requires the current cache key, a matching source signature, and non-empty channels. Startup uses a matching cache at any age; the current setting is compared with the last refresh time to schedule the next refresh, which runs at once in the background when the cache is overdue. If sources, guides, and channels match the stored chunks exactly and in order, only the refresh, access, and expiry times change. The chunks, their timestamp, and the Search index stay. A missing or mismatched chunk rewrites the whole list. Off keeps a matching cache until its source configuration changes or the user refreshes all data |
+| Program guide | Off, 1, 3, 6, 12, or 24 hours; default 6 | Each source retains its own timestamp and last refresh time. A refresh that repeats the guide held in memory from that record, filter included, compares it with the stored blocks. An exact match updates only the refresh, access, and expiry times, keeping the record, its timestamp, and its Search index. Off stops periodic refresh and ignores age, but a missing or structurally invalid source is still downloaded once so a cold cache can populate |
 | Xtream catalog | 1, 3, 6, 12, or 24 hours; default 6 | Callers compare each entry's timestamp with the current setting. An expired list (categories, category items, or the whole Search catalog) is returned at once and re-fetched in the background for the next open; an expired detail is re-fetched before it is shown. There is no Off option, so Movies, Series, and Search cannot remain permanently stale |
 | Media probe | No expiry | Stored in the catalog category and still subject to LRU/budget cleanup |
 | Stream MIME probe | 7 days | Expired reads become misses; records participate in catalog LRU and accounting |
@@ -225,8 +240,9 @@ invalidates a structurally valid but now unrelated parsed playlist.
 | Channel health result | 30 days | Expired results are discarded; a new health check replaces results for checked channels |
 | Search index | 7 days | Used only while its source record's key, timestamp, and the index format still match; otherwise rebuilt from the source record. Built ahead of Search while the UI is idle after startup and after each playlist, guide, catalog, or account change |
 
-Reads update `lastAccessedAt` in a best-effort follow-up transaction. Failure to
-write this bookkeeping does not turn a valid cache hit into a miss.
+Reads update eviction order in memory for the current record version only.
+They do not write to storage. A new session starts from the access times
+recorded when the entries were written or renewed.
 
 ### Refresh scheduling
 
@@ -257,6 +273,32 @@ Xtream credentials and source URLs are stored in the app's private webOS
 storage. They are isolated from other normal TV apps, but the app does not add
 its own encryption layer.
 
+### Program guide size limit
+
+One guide parse keeps at most `CONFIG.EPG.MAX_RETAINED_PROGRAMMES` programs
+(120,000), so a five-figure channel count cannot exhaust a TV's memory. Past
+the limit the guide keeps the programs nearest the present: one airing now
+first, then the others by how far they start ahead or ended ago, an ended one
+counting `CONFIG.EPG.RETAINED_PAST_WEIGHT` (2) times as far. A full guide
+therefore holds about twice as many hours ahead as behind, whether the feed
+lists its programs by time or by channel, and the channels late in the feed
+still show what is on. The parse reads the feed once; a program it gives back
+is freed as it goes.
+
+A guide that hit the limit logs `event=epg.budget.exhausted` and is shown but
+not cached. It is fetched again on its refresh schedule, when the channel
+selection changes, since hiding channels lets the same limit cover more of the
+rest, and before the hours it kept run out: an hour
+(`CONFIG.EPG.TRUNCATED_REFRESH_LEAD_MS`) before the latest start it could have
+kept, which for a feed that has gone stale lies past its real end, so the
+schedule comes first. That fetch waits at least
+`CONFIG.EPG.TRUNCATED_REFRESH_MIN_MS` (2 hours) after the previous one, since
+a very large feed keeps only an hour or two and reloading it more often would
+stall playback; its now and next may stay blank for a while until then. A
+refresh that fails is retried no sooner than `CONFIG.EPG.INCOMPLETE_RETRY_MS`.
+With the refresh schedule off, the refetch waits for the next time the Guide
+opens or the app starts, as it does for a guide whose feed ended early.
+
 ## Why the app uses a cache
 
 Program guides and catalogs can be much larger than settings or favorites.
@@ -283,8 +325,8 @@ breakdown:
 - Search index
 
 The second number is a **soft cache budget**, not reserved or currently used
-space. For example, `1.8 MiB / 75 MiB` means the managed cache currently uses
-about 1.8 MiB and may grow toward a 75 MiB target.
+space. For example, `1.8 MiB / 105 MiB` means the managed cache currently uses
+about 1.8 MiB and may grow toward a 105 MiB target.
 
 The budget follows the per-app quota webOS grants, which depends on the free
 space left on the TV, so it differs between TV models and over time. How the
@@ -292,7 +334,7 @@ app reads that quota depends on the engine:
 
 | Engine | Quota source | `share` |
 | --- | --- | --- |
-| Chromium 61+ (webOS 5 and later) | `navigator.storage.estimate()` | 0.5 |
+| Chromium 61+ (webOS 5 and later) | `navigator.storage.estimate()` | 0.7 |
 | Chromium 53 (webOS 4) | `navigator.webkitTemporaryStorage.queryUsageAndQuota()` | 0.25 |
 
 ```text
@@ -300,7 +342,7 @@ budget = min(floor(reportedQuota * share), 1 GiB)
 ```
 
 For example, on webOS 5 and later a quota of about 150 MiB gives a budget of
-75 MiB.
+105 MiB.
 
 On webOS 4 the quota is only a few MiB, and writes start failing well before
 it is reached. The API also reports no usage, so the app cannot tell how full
@@ -337,7 +379,9 @@ Cleanup removes data in this order:
 
 A Search index never causes other data to be removed: it replaces older
 indexes of the same source and is skipped when it would take more than 10% of
-the room left in the budget. A failed index write is dropped without a retry.
+the room left in the budget. If the combined write exceeds quota, the
+worker retries the source alone. Search can rebuild a missing index later
+and reserve space for it separately.
 
 This order favors quick startup and live TV while discarding content that is
 usually cheap to download again. Cleanup ahead of a write stops before the
@@ -470,9 +514,11 @@ If recovery succeeds, the flush emits a recovered event. If it still fails, an
 explicit exit is canceled, the app remains open, and a save-failure toast is
 shown instead of silently losing the latest changes.
 
-When IndexedDB cannot open, initialization logs the failure. Destructive
-operations such as Clear Cache and Reset App do not report success when
-IndexedDB is unavailable.
+When IndexedDB cannot open, initialization logs the failure and user records
+fall back to their localStorage keys. The next launch that opens IndexedDB adds
+or updates those records, never deleting one (the fallback holds no complete
+baseline), then removes the keys. Destructive operations such as Clear Cache
+and Reset App do not report success when IndexedDB is unavailable.
 
 ### Reset transaction order
 
@@ -481,7 +527,8 @@ database failure can be reported:
 
 1. Clear all derived cache stores and `cache-meta`.
 2. Clear all user-data stores and internal metadata.
-3. Clear localStorage.
+3. Clear localStorage, except `iptv_aspect_dirty`: the TV keeps the
+   aspect ratio the app set, so the app must still restore `original`.
 4. Emit the completion event.
 5. Reload the app.
 

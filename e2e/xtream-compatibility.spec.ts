@@ -1,12 +1,11 @@
-import { test, expect, type Page, liveLoaded } from './helpers';
+import { test, expect, type Page, liveLoaded, pinClock, CONFIG } from './helpers';
+import { xtreamPlayerApi } from '../src/utils/xtream-url';
+import type { AppWorkerTasks } from '../src/workers/tasks';
 import {
   XtreamReferenceServer,
   type XtreamReferenceProfile,
 } from './fixtures/xtream-reference-server';
 
-test.use({ timezoneId: 'UTC' });
-
-const NOW = new Date('2024-03-09T12:00:00Z');
 const servers: XtreamReferenceServer[] = [];
 
 async function startServer(profile: XtreamReferenceProfile): Promise<XtreamReferenceServer> {
@@ -35,9 +34,9 @@ async function seedAccount(
 
 function key(page: Page, keyCode: number): Promise<void> {
   return page.evaluate(
-    code => document.dispatchEvent(
-      new KeyboardEvent('keydown', { keyCode: code, bubbles: true }),
-    ),
+    (code) => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: code, bubbles: true }));
+    },
     keyCode,
   );
 }
@@ -53,6 +52,42 @@ async function openEarlierProgramme(page: Page): Promise<void> {
 
 test.afterEach(async () => {
   await Promise.all(servers.splice(0).map(server => server.stop()));
+});
+
+test('the app worker parses the live catalog without a page fallback', async ({ page }) => {
+  const server = await startServer('player-api-only');
+  const payload: AppWorkerTasks['xtream.live-streams']['request'] = {
+    url: xtreamPlayerApi({ baseUrl: server.origin, username: 'u1', password: 'p1' }, 'get_live_streams'),
+    timeout: CONFIG.XTREAM.CATALOG_LOAD_BUDGET_MS,
+    maxBytes: CONFIG.XTREAM.CATALOG_MAX_BYTES,
+  };
+  await page.goto('/');
+  const reply = await page.evaluate(async request => {
+    const worker = new Worker('/js/app-worker.js');
+    try {
+      return await new Promise<unknown>((resolve, reject) => {
+        worker.onmessage = event => resolve(event.data);
+        worker.onerror = event => reject(new Error(event.message));
+        worker.onmessageerror = () => reject(new Error('Unreadable worker reply'));
+        worker.postMessage({ kind: 'request', id: 1, task: 'xtream.live-streams', payload: request });
+      });
+    } finally {
+      worker.terminate();
+    }
+  }, payload);
+  expect(reply).toMatchObject({
+    kind: 'success', id: 1,
+    result: {
+      available: true,
+      streams: [
+        {
+          streamId: '201', name: 'Alpha', epgChannelId: 'ch1', categoryIds: ['1'],
+          directSource: `${server.origin}/direct/201.m3u8`,
+        },
+        { streamId: '202', name: 'Bravo', epgChannelId: 'ch2', categoryIds: ['9'], directSource: '' },
+      ],
+    },
+  });
 });
 
 test('loads live channels from Player API when get.php is unavailable', async ({ page }) => {
@@ -96,7 +131,7 @@ test('constructs an HLS live URL when categories are unsupported', async ({ page
 test('supports XC M3U catch-up and the legacy action spelling', async ({ page }) => {
   const server = await startServer('legacy-xc');
   await seedAccount(page, server, 'm3u8');
-  await page.clock.setFixedTime(NOW);
+  await pinClock(page);
 
   await page.goto('/');
   await liveLoaded(page);
@@ -121,7 +156,7 @@ test('supports XC M3U catch-up and the legacy action spelling', async ({ page })
 test('falls through failed timeshift path variants in order', async ({ page }) => {
   const server = await startServer('catchup-variants');
   await seedAccount(page, server);
-  await page.clock.setFixedTime(NOW);
+  await pinClock(page);
 
   await page.goto('/');
   await liveLoaded(page);

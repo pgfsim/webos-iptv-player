@@ -22,7 +22,7 @@ vi.mock('../workers/app-worker-client', () => ({
 
 import { FetchTextError } from '../utils/fetch-helper';
 import { CONFIG } from '../config';
-import { createXtreamClient, loadLiveStreamsCatalog } from './xtream-client';
+import { cancelLiveStreamsCatalog, createXtreamClient, loadLiveStreamsCatalog } from './xtream-client';
 import { heldRecord, releaseHeldRecord } from './held-records';
 
 const creds = { baseUrl: 'http://host:8080', username: 'u1', password: 'p1' };
@@ -275,6 +275,36 @@ describe('Xtream Live catalog in the app worker', () => {
       .toEqual({ available: false, streams: [] });
     expect(fetchTextMock).not.toHaveBeenCalled();
     warn.mockRestore();
+  });
+
+  // Regression: an account switch waited out the old account's whole catalog.
+  it('stops the worker download when the caller cancels', async () => {
+    vi.stubGlobal('Worker', class {});
+    runWorkerTaskMock
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockImplementationOnce(() => Promise.resolve());
+    const abort = new AbortController();
+    const result = createXtreamClient(creds).getLiveStreamsResult(abort.signal);
+    abort.abort();
+
+    await expect(result).rejects.toMatchObject({ code: 'cancelled' });
+    const [, request] = runWorkerTaskMock.mock.calls[0] as [string, { token: string }];
+    expect(runWorkerTaskMock).toHaveBeenLastCalledWith('xtream.live-streams.cancel', { token: request.token });
+    expect(fetchTextMock).not.toHaveBeenCalled();
+  });
+
+  it('aborts the worker side of a cancelled load', async () => {
+    let signal: AbortSignal | undefined;
+    fetchTextMock.mockImplementationOnce((_url: string, _max: number, _timeout: number, given?: AbortSignal) => {
+      signal = given;
+      return new Promise((_, reject) => given?.addEventListener('abort', () => reject(new Error('aborted'))));
+    });
+    const loading = loadLiveStreamsCatalog({ url: 'http://host/a', timeout: 1000, maxBytes: 1000, token: 't1' });
+    await vi.waitFor(() => expect(signal).toBeDefined());
+    cancelLiveStreamsCatalog('t1');
+
+    expect((await loading).available).toBe(false);
+    expect(signal?.aborted).toBe(true);
   });
 
   it('returns a failure code instead of throwing in the worker', async () => {
@@ -589,6 +619,27 @@ describe('XtreamClient VOD', () => {
     });
   });
 
+  // Fork: a series list drops its backdrop and genre to fit the TV's quota.
+  it('keeps a listed backdrop on movies, not on a series list', async () => {
+    fetchTextMock.mockResolvedValue(JSON.stringify([
+      { stream_id: 1, series_id: 1, name: 'a', category_id: '1', backdrop_path: ['', ' http://host/b.jpg '] },
+      { stream_id: 2, series_id: 2, name: 'b', category_id: '1', backdrop_path: [] },
+    ]));
+    const client = createXtreamClient(creds);
+    expect((await client.getVodStreams('1')).map(item => item.backdrop)).toEqual(['http://host/b.jpg', undefined]);
+    expect((await client.getSeries('1')).map(item => item.backdrop)).toEqual([undefined, undefined]);
+  });
+
+  it('keeps a listed genre on movies, not on a series list', async () => {
+    fetchTextMock.mockResolvedValue(JSON.stringify([
+      { stream_id: 1, series_id: 1, name: 'a', category_id: '1', genre: ' g1, g2 ' },
+      { stream_id: 2, series_id: 2, name: 'b', category_id: '1', genre: '' },
+    ]));
+    const client = createXtreamClient(creds);
+    expect((await client.getVodStreams('1')).map(item => item.genre)).toEqual(['g1, g2', undefined]);
+    expect((await client.getSeries('1')).map(item => item.genre)).toEqual([undefined, undefined]);
+  });
+
   it('getVodStreams with no category omits the category_id param', async () => {
     fetchTextMock.mockResolvedValue('[]');
     await createXtreamClient(creds).getVodStreams();
@@ -612,9 +663,32 @@ describe('XtreamClient VOD', () => {
     );
     expect(info).toEqual({
       plot: 'A plot', cast: 'Actor', director: 'Dir', genre: 'Drama',
-      releaseDate: '2020-01-01', durationSecs: 5400, poster: 'http://host/p.png', subtitles: [],
-      imdbId: '', tmdbId: '', year: 2020,
+      releaseDate: '2020-01-01', durationSecs: 5400, poster: 'http://host/p.png', backdrop: '', subtitles: [],
+      imdbId: '', tmdbId: '', year: 2020, trailer: '',
     });
+  });
+
+  it.each([
+    [{ youtube_trailer: 'abcDEF12_-z' }],
+    [{ youtube_trailer: '', trailer: 'https://www.youtube.com/watch?v=abcDEF12_-z' }],
+    [{ youtube_trailer: 'n/a', trailer_url: 'https://youtu.be/abcDEF12_-z' }],
+  ])('reads the YouTube trailer from %j', async (fields) => {
+    fetchTextMock.mockResolvedValue(JSON.stringify({ info: fields }));
+    expect((await createXtreamClient(creds).getVodInfo('10'))!.trailer).toBe('abcDEF12_-z');
+    fetchTextMock.mockResolvedValue(JSON.stringify({ info: fields, episodes: {} }));
+    expect((await createXtreamClient(creds).getSeriesInfo('7'))!.trailer).toBe('abcDEF12_-z');
+  });
+
+  it('takes the first non-empty series backdrop', async () => {
+    fetchTextMock.mockResolvedValueOnce(JSON.stringify({ info: { backdrop_path: ['', 'http://host/b.jpg'] } }));
+    expect((await createXtreamClient(creds).getSeriesInfo('1'))!.backdrop).toBe('http://host/b.jpg');
+  });
+
+  it('takes the first non-empty VOD backdrop from an array or a string', async () => {
+    fetchTextMock.mockResolvedValueOnce(JSON.stringify({ info: { backdrop_path: ['', 'http://host/b.jpg'] } }));
+    expect((await createXtreamClient(creds).getVodInfo('10'))!.backdrop).toBe('http://host/b.jpg');
+    fetchTextMock.mockResolvedValueOnce(JSON.stringify({ info: { backdrop_path: 'http://host/c.jpg' } }));
+    expect((await createXtreamClient(creds).getVodInfo('10'))!.backdrop).toBe('http://host/c.jpg');
   });
 
   it('classifies malformed catalog JSON instead of returning an empty catalog', async () => {
@@ -895,10 +969,12 @@ describe('XtreamClient Series', () => {
       releaseDate: '',
       episodeRunTimeMins: 0,
       poster: '',
+      backdrop: '',
       rating: '',
       imdbId: '',
       tmdbId: '',
       year: 0,
+      trailer: '',
       seasons: [],
       episodesBySeason: {},
     });

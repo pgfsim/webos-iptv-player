@@ -9,6 +9,7 @@ import type {
   Channel,
   ChannelScope,
   LivePlaybackSnapshot,
+  PlaylistEntry,
   Programme,
 } from '../types';
 import { channelExactStreamIdentity, channelKey } from '../utils/channel';
@@ -24,6 +25,7 @@ import {
   VOLUME_MUTED_ICON,
 } from './icons';
 import { liveBadge } from './live-badge';
+import { liveSource, ProgramTranslation, programTitle, programView } from './program-translation';
 import type { Player } from './player';
 import { PlayerPresentation } from './player-presentation';
 import { showToast } from './toast';
@@ -58,6 +60,9 @@ export class LivePreview {
   private channelSet: Channel[] | null = null;
   private channelKey = '';
   private channelAvailable = true;
+  private retainedUpload: Channel | null = null;
+  // What airs now, then next, as the last render showed them.
+  private shownPrograms: Array<Programme | null> = [];
 
   constructor(
     private readonly container: HTMLElement,
@@ -67,7 +72,12 @@ export class LivePreview {
       () => options.player.getVideoElement(),
       () => this.slot,
       rect => options.player.setVideoDisplay(rect),
+      () => options.player.getAspectRatio(),
     );
+    options.player.onAspectRatioChange(() => this.presentation.refresh());
+    ProgramTranslation.subscribe(() => {
+      if (this.state) this.render();
+    });
     container.setAttribute('data-self-activate', '');
     container.addEventListener('nav:hover', event => {
       const target = event.target;
@@ -197,6 +207,22 @@ export class LivePreview {
     return true;
   }
 
+  onSourcesChanged(previous: PlaylistEntry[], next: PlaylistEntry[]): void {
+    const channel = this.options.player.getLivePlaybackSnapshot()?.channel;
+    if (!channel) return;
+    for (const source of previous) {
+      if (source.source !== 'upload' || !channel.playlistIds.includes(source.id)) continue;
+      const replacement = next.find(entry => entry.id === source.id);
+      if (replacement && !isSourceEnabled(replacement)) {
+        this.retainedUpload = null;
+      } else if (!replacement || replacement.revision !== source.revision) {
+        // The file changed, not the active stream. Keep only this session.
+        this.retainedUpload = channel;
+        this.channelSet = null;
+      }
+    }
+  }
+
   canResumePlayback(): boolean {
     const { player } = this.options;
     if (!player.isInLivePreview()) return true;
@@ -213,6 +239,7 @@ export class LivePreview {
     const { channelView, player } = this.options;
     const currentView = this.options.getCurrentView();
     const state = player.getLivePlaybackSnapshot();
+    if (state?.channel !== this.retainedUpload) this.retainedUpload = null;
     if (state && player.isInLivePreview() && !StorageService.getLivePreview()) {
       player.stop();
       return;
@@ -231,13 +258,18 @@ export class LivePreview {
 
   refreshLayout(): void {
     this.presentation.refresh();
-    if (this.state) this.fitPrograms();
+    if (this.state) {
+      this.fitPrograms();
+      this.gatherTranslations();
+    }
   }
 
   private applyState(state: LivePlaybackSnapshot | null): void {
     this.state = state;
     if (!state) {
       this.control = null;
+      this.shownPrograms = [];
+      this.options.channelList.showPreviewTranslations([]);
       hide(this.container);
       this.stopRefreshTimer();
       return;
@@ -320,6 +352,7 @@ export class LivePreview {
   }
 
   private isChannelAvailable(channel: Channel): boolean {
+    if (channel === this.retainedUpload) return true;
     const enabledSources = StorageService.getPlaylists()
       .filter(isSourceEnabled).map(source => source.id);
     if (!channel.playlistIds.some(id => enabledSources.includes(id))) return false;
@@ -366,7 +399,7 @@ export class LivePreview {
     return `${formatTime(program.start)}\u2013${formatTime(program.stop)}`;
   }
 
-  private renderUpcoming(upcoming: Programme[], now: Date): Safe {
+  private renderUpcoming(upcoming: Programme[], now: Date, channel: Channel): Safe {
     let previousDay = displayDayKey(now);
     const tomorrow = displayDayKey(addDisplayDays(now, 1));
     return html`${upcoming.map(item => {
@@ -381,7 +414,7 @@ export class LivePreview {
           </div>` : ''}
         <div class="live-preview-program"
              data-key="program:${item.start.getTime()}:${item.stop.getTime()}">
-          <time>${this.programTimeRange(item)}</time><span>${item.title}</span>
+          <time>${this.programTimeRange(item)}</time><span>${programTitle(programView(liveSource(channel), item))}</span>
         </div>`;
     })}`;
   }
@@ -403,9 +436,12 @@ export class LivePreview {
       ? Math.max(0, Math.ceil((program.stop.getTime() - now.getTime()) / 60000)) : 0;
     const favorite = this.options.isFavorite(state.channel);
     const muteLabel = t(state.muted ? 'preview.unmute' : 'preview.mute');
+    const source = liveSource(state.channel);
+    this.shownPrograms = [program, ...upcoming];
+    const title = program ? programTitle(programView(source, program)) : '';
     const message = state.status === 'loading' ? t('common.loading')
       : state.status === 'buffering' ? t('preview.connecting')
-      : state.status === 'error' ? t('player.streamError') : '';
+      : state.status === 'error' ? state.failure ?? t('player.streamError') : '';
     morph(this.container, html`
       <div class="live-preview-heading" data-key="preview-heading">
         <span class="live-preview-channel">${state.channel.name}</span>
@@ -417,7 +453,7 @@ export class LivePreview {
         <time class="live-preview-clock" datetime="${formatTime(now)}">${formatTime(now)}</time>
       </div>
       <div class="live-preview-slot" data-key="preview-slot" aria-label="${t('preview.fullScreen')}">
-        ${liveBadge('live-preview-badge')}
+        ${message ? '' : liveBadge('live-preview-badge', 'preview-badge')}
         ${message ? html`
           <div class="live-preview-message"
                data-key="preview-message">${message}</div>` : ''}
@@ -442,7 +478,7 @@ export class LivePreview {
           </div>` : ''}
       </div>
       <div class="live-preview-details" data-key="preview-details">
-        ${program ? html`<h2 class="live-preview-title">${program.title}</h2>` : ''}
+        ${program ? html`<h2 class="live-preview-title">${title}</h2>` : ''}
         ${program && length > 0 ? html`
           <div class="live-preview-schedule">
             <time class="live-preview-time-range">${this.programTimeRange(program)}</time>
@@ -455,11 +491,26 @@ export class LivePreview {
         ${upcoming.length ? html`
           <div class="live-preview-upcoming">
             <h3>${t('player.upNext')}</h3>
-            ${this.renderUpcoming(upcoming, now)}
+            ${this.renderUpcoming(upcoming, now, state.channel)}
           </div>` : program ? html`<p class="live-preview-empty">${t('preview.noUpcoming')}</p>` : ''}
       </div>
     `);
     this.fitPrograms();
+    this.gatherTranslations();
+  }
+
+  // What airs now and the next programs that fit show translated while
+  // translation is on; Live sends them with its rows.
+  private gatherTranslations(): void {
+    const state = this.state;
+    if (!state) return;
+    const source = liveSource(state.channel);
+    const [program, ...upcoming] = this.shownPrograms;
+    const rows = this.container.querySelectorAll<HTMLElement>('.live-preview-upcoming .live-preview-program');
+    const shown = [program, ...upcoming.filter((_, i) => rows[i] && rows[i].style.display !== 'none')];
+    this.options.channelList.showPreviewTranslations(shown
+      .filter((text): text is Programme => !!text && !!text.title.trim())
+      .map(text => ({ source, text })));
   }
 
   private fitPrograms(): void {

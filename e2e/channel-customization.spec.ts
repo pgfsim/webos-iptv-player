@@ -8,6 +8,10 @@ import {
   SEARCH_M3U,
   enterTab,
   type Page,
+  fakeAiConfig,
+  NOW,
+  startClock,
+  xmltvTime,
 } from './helpers';
 
 // Channel customization: the in-place edit mode on the Live channel list —
@@ -19,22 +23,17 @@ const GREEN = 404;
 const YELLOW = 405;
 const BLUE = 406;
 const ENTER = 13;
+const LEFT = 37;
 const UP = 38;
+const RIGHT = 39;
 const DOWN = 40;
 const BACK = 461;
 
 function key(page: Page, keyCode: number): Promise<void> {
   return page.evaluate(
-    (k) => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: k, bubbles: true })),
+    (k) => { document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: k, bubbles: true })); },
     keyCode,
   );
-}
-
-function xmltvDate(date: Date): string {
-  const part = (value: number): string => String(value).padStart(2, '0');
-  return `${String(date.getUTCFullYear())}${part(date.getUTCMonth() + 1)}${
-    part(date.getUTCDate())
-  }${part(date.getUTCHours())}${part(date.getUTCMinutes())}${part(date.getUTCSeconds())} +0000`;
 }
 
 function names(page: Page): Promise<string[]> {
@@ -69,31 +68,213 @@ test('yellow enters edit mode and shows the color-key hints; yellow again leaves
   await expect(page.locator('.edit-hints')).toHaveCount(0);
 });
 
-test('the edit toolbar fits every locale with both EPG actions', async ({ page }) => {
+test('the edit toolbar buttons use the app font, like the hints beside them', async ({ page }) => {
   await boot(page);
-  const locales = ['en', 'de', 'es', 'fr', 'it', 'pt-BR', 'ru', 'uk', 'zh-CN'];
+  await key(page, YELLOW);
+  const fonts = await page.locator('.edit-hints').evaluate(toolbar => ({
+    label: getComputedStyle(toolbar.querySelector('span.edit-hint')!).fontFamily,
+    buttons: Array.from(toolbar.querySelectorAll('button.edit-action'), b => getComputedStyle(b).fontFamily),
+  }));
+  expect(fonts.buttons.length).toBeGreaterThan(0);
+  for (const font of fonts.buttons) expect(font).toBe(fonts.label);
+});
 
-  for (const locale of locales) {
-    await page.evaluate(value => {
+test('the edit toolbar fits one row in every locale at text sizes 100 and 150', async ({ page }) => {
+  await boot(page);
+  const locales = ['en', 'de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'uk', 'zh-CN'];
+
+  for (const size of ['100', '150']) {
+    for (const locale of locales) {
+      await page.evaluate(([value, textSize]) => {
+        localStorage.setItem('iptv_locale', JSON.stringify(value));
+        localStorage.setItem('iptv_text_size', JSON.stringify(textSize));
+      }, [locale, size]);
+      await page.reload();
+      await liveLoaded(page);
+      await key(page, YELLOW);
+
+      const at = `${locale} at ${size}`;
+      const layout = await page.locator('.edit-hints').evaluate((toolbar) => {
+        const children = Array.from(toolbar.children)
+          .filter(child => getComputedStyle(child).position !== 'absolute');
+        const last = children[children.length - 1]?.getBoundingClientRect();
+        const bounds = toolbar.getBoundingClientRect();
+        const middles = children.map((child) => {
+          const box = child.getBoundingClientRect();
+          return (box.top + box.bottom) / 2;
+        });
+        return {
+          overflow: toolbar.scrollWidth - toolbar.clientWidth,
+          contentRight: last?.right ?? 0,
+          availableRight: bounds.right - parseFloat(getComputedStyle(toolbar).paddingRight),
+          rowSpread: Math.max(...middles) - Math.min(...middles),
+          expanded: !!toolbar.querySelector('[data-epg-action]')
+            && !!toolbar.querySelector('[data-epg-offset-action]'),
+          folded: !!toolbar.querySelector('[data-epg-menu]'),
+        };
+      });
+      expect(layout.overflow, at).toBeLessThanOrEqual(0);
+      expect(layout.contentRight, at).toBeLessThanOrEqual(layout.availableRight + 1);
+      expect(layout.rowSpread, `${at} keeps one row`).toBeLessThanOrEqual(1);
+      // Both EPG actions stay on the bar, or fold into its EPG menu.
+      expect(layout.expanded !== layout.folded, at).toBe(true);
+      if (size === '100' && locale === 'en') expect(layout.expanded, at).toBe(true);
+    }
+  }
+});
+
+test('the edit toolbar keeps both EPG actions on the bar where they fit', async ({ page }) => {
+  await boot(page);
+  // German at 120 cuts the Tidy up label by a few pixels, so it folds.
+  for (const [locale, size] of [['en', '100'], ['en', '120'], ['de', '100']]) {
+    await page.evaluate(([value, textSize]) => {
       localStorage.setItem('iptv_locale', JSON.stringify(value));
-    }, locale);
+      localStorage.setItem('iptv_text_size', JSON.stringify(textSize));
+    }, [locale, size]);
     await page.reload();
     await liveLoaded(page);
     await key(page, YELLOW);
-
-    const layout = await page.locator('.edit-hints').evaluate((toolbar) => {
-      const children = Array.from(toolbar.children);
-      const last = children[children.length - 1]?.getBoundingClientRect();
-      const bounds = toolbar.getBoundingClientRect();
-      return {
-        overflow: toolbar.scrollWidth - toolbar.clientWidth,
-        contentRight: last?.right ?? 0,
-        availableRight: bounds.right - parseFloat(getComputedStyle(toolbar).paddingRight),
-      };
-    });
-    expect(layout.overflow, locale).toBeLessThanOrEqual(0);
-    expect(layout.contentRight, locale).toBeLessThanOrEqual(layout.availableRight + 1);
+    const at = `${locale} at ${size}`;
+    await expect(page.locator('.edit-hints [data-epg-action]'), at).toBeVisible();
+    await expect(page.locator('.edit-hints [data-epg-offset-action]'), at).toBeVisible();
+    await expect(page.locator('.edit-hints [data-epg-menu]'), at).toHaveCount(0);
   }
+});
+
+test('a folded toolbar reaches both EPG actions through its EPG menu by keys', async ({ page }) => {
+  await startClock(page);
+  const now = NOW.getTime();
+  await page.addInitScript(() => {
+    localStorage.setItem('iptv_locale', JSON.stringify('ru'));
+    localStorage.setItem('iptv_text_size', JSON.stringify('150'));
+  });
+  await routePlaylist(page, SEARCH_M3U.replace('#EXTM3U', '#EXTM3U url-tvg="http://host/guide.xml"'));
+  await page.route('**/guide.xml', route => route.fulfill({
+    status: 200,
+    contentType: 'application/xml',
+    body: `<?xml version="1.0" encoding="UTF-8"?><tv>
+<channel id="guide-alpha"><display-name>Alpha News</display-name></channel>
+<programme channel="guide-alpha" start="${xmltvTime(new Date(now - 3_600_000))}"
+           stop="${xmltvTime(new Date(now + 3_600_000))}">
+  <title>Alpha Programme</title>
+</programme>
+</tv>`,
+  }));
+  await seedPlaylist(page);
+  const guideResponse = page.waitForResponse('**/guide.xml');
+  await page.goto('/');
+  await guideResponse;
+  await liveLoaded(page);
+  await page.mouse.move(1, 1);
+
+  await key(page, YELLOW);
+  const button = page.locator('.edit-hints [data-epg-menu]');
+  await expect(button).toBeVisible();
+  await expect(page.locator('.edit-hints [data-epg-action]')).toHaveCount(0);
+  await focusChannel(page, 0);
+  await key(page, ENTER);
+  await expect(page.locator('.channel-main .channel-item').first()).toHaveClass(/grabbed/);
+
+  // OK opens the menu on its first action; Up and Down stay inside it.
+  const menu = page.locator('.edit-epg-menu');
+  const mapping = menu.locator('[data-epg-action]');
+  const offset = menu.locator('[data-epg-offset-action]');
+  await button.hover();
+  await expect(button).toHaveClass(/focused/);
+  await page.mouse.move(1, 1);
+  await key(page, ENTER);
+  await expect(menu).toBeVisible();
+  await expect(mapping).toHaveClass(/focused/);
+  await expect(page.locator('[data-focus-scope="live.channels:epg-menu"]')).toHaveCount(1);
+  // Above its button, on the button's left edge, in every engine.
+  const place = await page.evaluate(() => {
+    const opener = document.querySelector('.edit-hints [data-epg-menu]')!.getBoundingClientRect();
+    const box = document.querySelector('.edit-epg-menu')!.getBoundingClientRect();
+    const bar = document.querySelector('.edit-hints')!.getBoundingClientRect();
+    return { left: box.left - opener.left, bottom: box.bottom, barTop: bar.top };
+  });
+  expect(Math.abs(place.left)).toBeLessThanOrEqual(1);
+  expect(place.bottom).toBeLessThanOrEqual(place.barTop);
+  await key(page, UP);
+  await expect(mapping).toHaveClass(/focused/);
+  await key(page, DOWN);
+  await expect(offset).toHaveClass(/focused/);
+  await key(page, DOWN);
+  await expect(offset).toHaveClass(/focused/);
+  await key(page, LEFT);
+  await key(page, RED);
+  await expect(offset).toHaveClass(/focused/);
+  await expect(page.locator('.group-picker')).toHaveCount(0);
+
+  // Back closes it onto its button.
+  await key(page, BACK);
+  await expect(menu).toHaveCount(0);
+  await expect(button).toHaveClass(/focused/);
+  await expect(page.locator('.channel-view.editing')).toHaveCount(1);
+
+  await key(page, ENTER);
+  await expect(mapping).toHaveClass(/focused/);
+  await key(page, ENTER);
+  await expect(menu).toHaveCount(0);
+  await expect(page.locator('.epg-mapping-search')).toBeFocused();
+  await key(page, BACK);
+  await expect(page.locator('.epg-mapping-picker')).toHaveCount(0);
+
+  await button.hover();
+  await page.mouse.move(1, 1);
+  await key(page, ENTER);
+  await key(page, DOWN);
+  await key(page, ENTER);
+  await expect(menu).toHaveCount(0);
+  await expect(page.locator('.epg-offset-current')).toBeVisible();
+  await key(page, RIGHT);
+  await expect(page.locator('.channel-main .channel-item').first()
+    .locator('.epg-offset-badge')).toBeVisible();
+  await key(page, BACK);
+  await expect(page.locator('.epg-offset-picker')).toHaveCount(0);
+
+  // A click outside the menu only closes it.
+  await button.click();
+  await expect(menu).toBeVisible();
+  await page.locator('.channel-main .channel-item').nth(2).click();
+  await expect(menu).toHaveCount(0);
+  await expect(page.locator('.channel-main .channel-item').first()).toHaveClass(/grabbed/);
+});
+
+test('the EPG menu closes on Yellow, on a click outside the list, and on a section switch', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('iptv_locale', JSON.stringify('ru'));
+    localStorage.setItem('iptv_text_size', JSON.stringify('150'));
+  });
+  await boot(page);
+  const button = page.locator('.edit-hints [data-epg-menu]');
+  const menu = page.locator('.edit-epg-menu');
+
+  // Yellow ends edit mode, as Done does.
+  await key(page, YELLOW);
+  await button.click();
+  await expect(menu).toBeVisible();
+  await key(page, YELLOW);
+  await expect(menu).toHaveCount(0);
+  await expect(page.locator('.channel-view.editing')).toHaveCount(0);
+
+  // A click outside the channel list closes it.
+  await key(page, YELLOW);
+  await button.click();
+  await expect(menu).toBeVisible();
+  await page.locator('.tab-bar').click({ position: { x: 4, y: 4 } });
+  await expect(menu).toHaveCount(0);
+  await expect(page.locator('.channel-view.editing')).toHaveCount(1);
+
+  // Leaving the section closes it with edit mode.
+  await button.click();
+  await expect(menu).toBeVisible();
+  await page.locator('.tab-bar-item[data-section="epg"]').click();
+  await expect(menu).toHaveCount(0);
+  await page.locator('.tab-bar-item[data-section="live"]').click();
+  await liveLoaded(page);
+  await expect(menu).toHaveCount(0);
+  await expect(page.locator('.channel-view.editing')).toHaveCount(0);
 });
 
 test('back leaves edit mode instead of leaving the channel list', async ({ page }) => {
@@ -275,7 +456,7 @@ test('leaving edit mode through the tab bar keeps hidden channels out of Search'
   await enterTab(page, 'search');
   await page.locator('.tab-bar-search-input').fill('Beta News');
 
-  await expect(page.locator('.search-channel-row')).toHaveCount(0);
+  await expect(page.locator('.search-channel-tile')).toHaveCount(0);
   await expect(page.locator('.edit-hints')).toHaveCount(0);
 });
 
@@ -342,7 +523,8 @@ test('back cancels an open rename without changing the name', async ({ page }) =
 });
 
 test('maps a channel to an XMLTV entry and keeps the override after reload', async ({ page }) => {
-  const now = Date.now();
+  await startClock(page);
+  const now = NOW.getTime();
   const playlist = SEARCH_M3U.replace('#EXTM3U', '#EXTM3U url-tvg="http://host/guide.xml"');
   const guideChannels = Array.from({ length: 120 }, (_, index) => {
     const number = String(index + 1).padStart(3, '0');
@@ -355,8 +537,8 @@ test('maps a channel to an XMLTV entry and keeps the override after reload', asy
     body: `<?xml version="1.0" encoding="UTF-8"?><tv>
 <channel id="guide-beta"><display-name>Guide Beta</display-name></channel>
 ${guideChannels}
-<programme channel="guide-beta" start="${xmltvDate(new Date(now - 86_400_000))}"
-           stop="${xmltvDate(new Date(now + 86_400_000))}">
+<programme channel="guide-beta" start="${xmltvTime(new Date(now - 86_400_000))}"
+           stop="${xmltvTime(new Date(now + 86_400_000))}">
   <title>Beta Programme</title>
 </programme>
 </tv>`,
@@ -503,6 +685,63 @@ ${guideChannels}
     expect(localizedLayout.buttonsCenter, locale)
       .toBeCloseTo(localizedLayout.controlsCenter, 0);
   }
+});
+
+test('the EPG picker lists similar names and an AI suggestion when no name contains the search', async ({ page }) => {
+  const playlist = SEARCH_M3U.replace('#EXTM3U', '#EXTM3U url-tvg="http://host/guide.xml"');
+  await routePlaylist(page, playlist);
+  await page.route('**/guide.xml', route => route.fulfill({
+    status: 200,
+    contentType: 'application/xml',
+    body: `<?xml version="1.0" encoding="UTF-8"?><tv>
+<channel id="alpha.news.uk"><display-name>Alpha-News UK HD</display-name></channel>
+<channel id="alpha.newsroom"><display-name>Alpha-Newsroom</display-name></channel>
+<channel id="delta.sports"><display-name>Delta Sports</display-name></channel>
+</tv>`,
+  }));
+  const sent: string[] = [];
+  await page.route('http://ai.test/v1/chat/completions', (route) => {
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
+    if (route.request().method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+    const body = JSON.parse(route.request().postData() || '{}') as { messages: Array<{ role: string; content: string }> };
+    sent.push(body.messages.find(m => m.role === 'user')?.content || '');
+    return route.fulfill({ status: 200, headers: cors, contentType: 'application/json',
+      body: JSON.stringify({ choices: [{ message: { content: '{"matches":[{"number":1,"confidence":"high"}]}' } }] }) });
+  });
+  await seedPlaylist(page);
+  await page.addInitScript((config) => {
+    localStorage.setItem('iptv_llm', config);
+  }, fakeAiConfig());
+  const guideResponse = page.waitForResponse('**/guide.xml');
+  await page.goto('/');
+  await guideResponse;
+  await liveLoaded(page);
+  await page.mouse.move(1, 1);
+
+  await key(page, YELLOW);
+  await focusChannel(page, 0);
+  await key(page, ENTER);
+  await page.locator('[data-epg-action]').click();
+  await expect(page.locator('.epg-mapping-caption')).toHaveText('Similar names');
+  const first = page.locator('[data-epg-position="1"]');
+  await expect(first.locator('.epg-mapping-ai')).toHaveText('AI suggestion');
+  await expect(first.locator('.epg-mapping-name')).toHaveText('Alpha-News UK HD');
+  await expect(page.locator('[data-epg-position="2"] .epg-mapping-name')).toHaveText('Alpha-Newsroom');
+  await expect(page.locator('.epg-mapping-ai')).toHaveCount(1);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain('Channel: Alpha News');
+  expect(sent[0]).toContain('1. Alpha-News UK HD (alpha.news.uk)');
+  expect(sent[0]).not.toContain('Delta Sports');
+
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await expect(first).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.epg-mapping-picker')).toHaveCount(0);
+  await expect.poll(async () => {
+    const records = await readUserDataStore<{ epgChannelId?: string }>(page, 'channel-state');
+    return records.some(record => record.value.epgChannelId?.endsWith('::alpha.news.uk'));
+  }).toBe(true);
 });
 
 test('red moves a channel into another group', async ({ page }) => {

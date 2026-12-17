@@ -49,6 +49,34 @@
   background: var(--bg-tertiary);
 }
 
+/* The EPG actions folded out of an overflowing edit toolbar, in a menu
+   drawn above the bar like the group picker's panel. */
+.edit-epg-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  z-index: 20;
+  min-width: 320px;
+  padding: 8px;
+  background: var(--bg-secondary);
+  border: 2px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+
+.edit-epg-menu .group-picker-option {
+  display: flex;
+  align-items: center;
+  white-space: nowrap;
+}
+
+/* Grows with the option's text, which is larger than the bar's. */
+.edit-epg-menu .edit-action-icon {
+  flex-shrink: 0;
+  width: calc(22px * var(--font-scale));
+  height: calc(22px * var(--font-scale));
+  margin-right: 12px;
+}
+
 .channel-edit-btn img {
   display: block;
   width: 100%;
@@ -88,11 +116,12 @@
 .playlist-tab.focused {
   color: var(--accent);
   border-color: transparent !important;
-  border-bottom-color: var(--accent) !important;
+  border-bottom-color: var(--focus-ring) !important;
   background: rgb(var(--accent-rgb) / 0.16);
-  box-shadow: inset 0 0 0 2px var(--accent) !important;
+  box-shadow: inset 0 0 0 2px var(--focus-ring) !important;
 }
 
+/* GROUP_LIST_PADDING in channel-list.ts must stay this top padding. */
 .group-list {
   flex: 1;
   overflow-y: auto;
@@ -101,28 +130,32 @@
 
 .group-list-spacer {
   position: relative;
+  z-index: 0;
 }
 
 /* Fixed height: the group list is virtualized, so GROUP_ROW_STRIDE in
    channel-list.ts must stay this height plus the 8px vertical margin. */
+.group-item,
+.group-focus-band {
+  height: 60px;
+  margin: 4px 0;
+}
+
 .group-item {
   position: absolute;
   left: 0;
   right: 0;
-  height: 60px;
   display: flex;
   align-items: center;
   padding: 14px 16px;
-  margin: 4px 0;
   border-radius: var(--radius);
   border: 2px solid transparent;
   cursor: pointer;
-  transition: var(--transition);
   gap: 12px;
 }
 
 .group-item.active {
-  background: var(--bg-tertiary);
+  --row-selection-fill: var(--bg-tertiary);
   border-color: var(--accent-dim);
 }
 
@@ -167,6 +200,8 @@
 
 /* Channel main area */
 .channel-main {
+  --channel-row-height: 84px;
+  --catchup-row-height: 96px;
   flex: 1;
   overflow-y: auto;
   overflow-anchor: none;
@@ -217,17 +252,15 @@
 
 .channel-list-scroll {
   position: relative;
+  z-index: 0;
 }
 
-.channel-list-scroll.recent-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+.recent-item + .recent-item {
+  margin-top: 4px;
 }
 
 .channel-list-scroll.recent-list .channel-item {
   position: relative;
-  flex-shrink: 0;
 }
 
 .channel-list-spacer {
@@ -249,18 +282,47 @@
   border-radius: var(--radius);
   border: 2px solid transparent;
   cursor: pointer;
-  transition: var(--transition);
   gap: 16px;
-  height: 84px;
+  height: var(--channel-row-height);
+}
+
+.channel-item[data-focusable],
+.group-item[data-focusable] {
+  transition: none;
+}
+
+.group-focus-band,
+.channel-focus-band {
+  background: var(--bg-tertiary);
+}
+
+.channel-focus-band {
+  height: var(--channel-row-height);
+}
+
+.group-item.hidden-entry.focused ~ .row-focus-layer .group-focus-band,
+.channel-item.hidden-entry.focused ~ .row-focus-layer .channel-focus-band {
+  opacity: 0.45;
+}
+
+.recent-catchup.focused ~ .row-focus-layer .channel-focus-band {
+  height: var(--catchup-row-height);
+}
+
+.channel-item[data-focusable].focused,
+.group-item[data-focusable].focused {
+  background: transparent;
+  border-color: transparent !important;
+  box-shadow: none;
 }
 
 .channel-item.playing {
-  background: rgb(var(--accent-rgb) / 0.08);
+  --row-selection-fill: rgb(var(--accent-rgb) / 0.08);
   border-color: var(--accent-dim);
 }
 
 .channel-item.recent-catchup {
-  height: 96px;
+  height: var(--catchup-row-height);
 }
 
 .channel-number {
@@ -283,14 +345,14 @@
 .channel-logo {
   max-width: 48px;
   max-height: 48px;
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
   object-fit: contain;
 }
 
 .channel-logo-placeholder {
   width: 48px;
   height: 48px;
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
   background: var(--bg-tertiary);
   display: flex;
   align-items: center;
@@ -396,13 +458,13 @@
 
 .channel-item.grabbed,
 .group-item.grabbed {
-  background: rgb(var(--accent-rgb) / 0.16);
+  --row-selection-fill: rgb(var(--accent-rgb) / 0.16);
   border-color: var(--accent);
   cursor: grabbing;
 }
 
 .channel-item.favorite-selected {
-  background: rgb(var(--accent-rgb) / 0.16);
+  --row-selection-fill: rgb(var(--accent-rgb) / 0.16);
   border-color: var(--accent);
 }
 
@@ -415,7 +477,7 @@
   height: 28px;
   flex-shrink: 0;
   border: 2px solid var(--text-muted);
-  border-radius: 6px;
+  border-radius: calc(var(--radius) * 0.75);
   color: var(--bg-primary);
 }
 
@@ -497,14 +559,17 @@
 }
 
 .preview-list-hints {
-  height: 62px;
+  /* Grows with the text, and hints that no longer fit one line wrap. */
+  min-height: calc(62px * var(--font-scale));
 }
 
 .preview-list-context {
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 24px;
+  gap: 6px 24px;
 }
 
 .preview-list-hints svg {
@@ -519,6 +584,7 @@
 
 .edit-action {
   padding: 6px 8px;
+  font-family: inherit;
   background: transparent;
   border: 2px solid transparent;
   border-radius: var(--radius);
@@ -530,8 +596,44 @@
   background: var(--bg-tertiary);
 }
 
+/* The AI mark stands where a color key's cap would. */
+.preview-list-hints .ai-icon {
+  width: 22px;
+  height: 22px;
+  margin-right: 0;
+}
+
+.preview-list-hints .ai-icon svg {
+  fill: currentColor;
+  stroke: none;
+}
+
+/* Hovers like the Guide's clickable hint (epg.css); its box overhangs so its
+   label sits where a plain hint's would. */
+.preview-list-hints .preview-list-translate {
+  margin-right: -10px;
+  margin-left: -10px;
+}
+
 .edit-action[data-edit-action="yellow"] {
   gap: 0;
+}
+
+/* A long AI check label is cut short rather than push Done off the bar. */
+.edit-action[data-tidy-action] {
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.edit-action[data-tidy-action] > * {
+  flex-shrink: 0;
+}
+
+.edit-action[data-tidy-action] > .edit-tidy-label {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .edit-key-separator {
@@ -548,7 +650,7 @@
 .edit-key {
   width: 14px;
   height: 14px;
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
 }
 
 .edit-key.key-red { background: var(--remote-key-red); }
@@ -593,7 +695,7 @@
   background: var(--bg-secondary);
   border: 2px solid var(--border);
   border-radius: var(--radius);
-  box-shadow: 0 12px 40px rgb(0 0 0 / 0.5);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
 }
 
 .group-picker-title {
@@ -651,15 +753,15 @@
   color: var(--text-muted);
   background: var(--bg-tertiary);
   border: 2px solid transparent;
-  border-radius: 10px;
+  border-radius: calc(var(--radius) * 1.25);
   transition: var(--transition);
 }
 
 .epg-mapping-search-wrap:focus-within {
   color: var(--accent);
   background: rgb(var(--accent-rgb) / 0.1);
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-glow);
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 3px var(--focus-glow);
 }
 
 .epg-mapping-search-icon {
@@ -724,13 +826,40 @@
 .epg-mapping-option.pointer-hovered {
   z-index: 10;
   border-color: var(--focus-ring);
-  box-shadow: 0 0 0 3px var(--accent-glow), 0 0 20px var(--accent-glow);
+  box-shadow: 0 0 0 3px var(--focus-glow), 0 0 20px var(--focus-glow);
 }
 
 .epg-mapping-meta,
 .epg-mapping-empty {
   color: var(--text-muted);
   font-size: 16px;
+}
+
+/* Heads the similar names inside the list, in the room their first row leaves;
+   the suggestion review heads its sections the same way. */
+.epg-mapping-caption,
+.suggestion-review-caption {
+  position: absolute;
+  right: 0;
+  left: 0;
+  padding: 12px 16px 0;
+  color: var(--text-secondary);
+  font-size: 18px;
+}
+
+/* An AI pick still waits for the user, so it takes the accent, not a status color;
+   so does a likely AI suggestion in the suggestion review. */
+.epg-mapping-ai,
+.suggestion-review-tags em.is-accent {
+  display: inline-block;
+  margin-right: 10px;
+  padding: 2px 8px;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: calc(var(--radius) * 0.5);
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .epg-mapping-empty {
@@ -814,7 +943,7 @@
   align-items: center;
   padding: 4px 8px;
   background: var(--bg-tertiary);
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
   font-size: 14px;
   font-weight: 700;
   white-space: nowrap;

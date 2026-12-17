@@ -44,8 +44,8 @@ describe('service log', () => {
   it('writes where the developer shell looks for each Node major', () => {
     expect(serviceLogDir('0.12.2')).toBe('/tmp');
     expect(serviceLogDir('16.20.2')).toBe('/tmp');
-    expect(serviceLogDir('20.12.2')).toBe('/media/developer/temp');
-    expect(serviceLogDir('22.1.0')).toBe('/media/developer/temp');
+    expect(serviceLogDir('20.12.2')).toBe('/media/internal');
+    expect(serviceLogDir('22.1.0')).toBe('/media/internal');
   });
 
   it('keeps logger lines and every warning, skipping framework chatter', () => {
@@ -80,6 +80,13 @@ describe('service log', () => {
     target.warn('[lan] fetch http://host/get.php?username=u1&password=p1 failed');
     expect(files['/t/s.log']).toContain('fetch http://host/... failed');
     expect(files['/t/s.log']).not.toContain('u1');
+  });
+
+  it('scans a long dotted token without a scheme in linear time', () => {
+    const text = 'a.'.repeat(32000) + ' http://u1:p1@host/x';
+    const started = Date.now();
+    expect(scrubServiceLogText(text)).toBe('a.'.repeat(32000) + ' http://host/...');
+    expect(Date.now() - started).toBeLessThan(500);
   });
 
   it('masks credential-like values', () => {

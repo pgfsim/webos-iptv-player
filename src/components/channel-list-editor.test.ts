@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import type { Channel } from '../types';
 import type { RecentlyWatchedItem } from '../services/recently-watched';
 
@@ -33,7 +33,7 @@ const { data, customization, playlistMock, epgMock, storageMock, recentMock, toa
       getByGroup: (_group: string, _playlist?: string): Channel[] => channels,
       getGroupCount: (_group: string, _playlist?: string): number => channels.length,
       indexOf: (ch: Channel) => channels.indexOf(ch),
-      indexOfKey: (_key: string) => -1,
+      indexOfKey: (_key: string): number => -1,
       getByIndex: (i: number) => channels[i] ?? null,
       getUnconcealedChannels: () => data.unconcealed ?? channels,
       applyCustomization: vi.fn(),
@@ -46,13 +46,17 @@ const { data, customization, playlistMock, epgMock, storageMock, recentMock, toa
       findChannelId: vi.fn(() => null as string | null),
       getSourceOffsetMinutes: vi.fn(() => 0),
       getNowPlaying: () => null,
-      getLocalMappingCandidates: vi.fn(() => [] as Array<{
+      getLocalMappingCandidates: vi.fn((_channel: Channel, _query: string) => [] as Array<{
         id: string;
         channelId: string;
         name: string;
         sourceName: string;
       }>),
       getMappingSearchEntries: vi.fn(),
+      getSimilarMappingCandidates: vi.fn((_channel: Channel, _name: string, _limit: number, _skipId?: string) => ({
+        candidates: [] as Array<{ id: string; channelId: string; name: string; sourceName: string }>,
+        sameName: false,
+      })),
     },
     storageMock: {
       getFavorites: () => data.favorites,
@@ -88,6 +92,15 @@ vi.mock('../services/channel-health', () => ({
   ChannelHealthService: { getRecord: () => null },
 }));
 vi.mock('./toast', () => ({ showToast: toastMock.showToast }));
+const { aiMock } = vi.hoisted(() => ({
+  aiMock: { ready: false, suggest: vi.fn() },
+}));
+vi.mock('../services/llm/llm-service', () => ({ LlmService: { isReady: () => aiMock.ready } }));
+vi.mock('../services/epg-ai-match', () => ({
+  EPG_MATCH_CANDIDATES: 30,
+  EPG_MATCH_FEATURE: 'epg-match',
+  suggestGuideMatches: aiMock.suggest,
+}));
 const { workerMock } = vi.hoisted(() => ({ workerMock: { failIndexes: false } }));
 vi.mock('../workers/app-worker-client', async () => {
   const { ScopedSearchIndex } = await import('../workers/scoped-search-index');
@@ -102,6 +115,9 @@ vi.mock('../workers/app-worker-client', async () => {
       if (task === 'mapping-search.query') {
         return Promise.resolve(index.queryMapping(payload));
       }
+      if (task === 'mapping-search.similar') {
+        return Promise.resolve(index.similarMapping(payload));
+      }
       if (task === 'mapping-search.release') {
         return Promise.resolve(index.releaseMapping(payload));
       }
@@ -110,13 +126,14 @@ vi.mock('../workers/app-worker-client', async () => {
   };
 });
 
-import { ChannelList } from './channel-list';
+import { ChannelList, type ChannelListOptions } from './channel-list';
 import { channelKey } from '../utils/channel';
 import { ChannelCustomizationService, groupKeyOf } from '../services/channel-customization';
 import { Focus } from '../navigation/focus-scope';
 import { CONFIG } from '../config';
+import { scopeId } from '../test/scope-id';
 
-playlistMock.indexOfKey = (key: string) => data.channels
+playlistMock.indexOfKey = (key: string): number => data.channels
   .findIndex(ch => channelKey(ch) === key);
 playlistMock.getGroupKeyForDisplay = (display: string): string => {
   for (const key of ChannelCustomizationService.customGroups) {
@@ -170,9 +187,9 @@ playlistMock.getGroupsForPlaylist = (playlist?: string) => {
 };
 
 let container: HTMLElement;
-let onSelect: ReturnType<typeof vi.fn>;
-let onEpgMappingChanged: ReturnType<typeof vi.fn>;
-let onEpgOffsetChanged: ReturnType<typeof vi.fn>;
+let onSelect: Mock<ChannelListOptions['onChannelSelect']>;
+let onEpgMappingChanged: Mock<NonNullable<ChannelListOptions['onEpgMappingChanged']>>;
+let onEpgOffsetChanged: Mock<NonNullable<ChannelListOptions['onEpgOffsetChanged']>>;
 let list: ChannelList;
 
 beforeEach(() => {
@@ -204,6 +221,10 @@ beforeEach(() => {
   epgMock.getSourceOffsetMinutes.mockReturnValue(0);
   epgMock.getLocalMappingCandidates.mockReset();
   epgMock.getLocalMappingCandidates.mockReturnValue([]);
+  epgMock.getSimilarMappingCandidates.mockReset();
+  epgMock.getSimilarMappingCandidates.mockReturnValue({ candidates: [], sameName: false });
+  aiMock.ready = false;
+  aiMock.suggest.mockReset();
   epgMock.getMappingSearchEntries.mockReset();
   epgMock.getMappingSearchEntries.mockImplementation((channel: Channel) =>
     epgMock.getLocalMappingCandidates(channel, '').map(candidate => ({
@@ -213,9 +234,9 @@ beforeEach(() => {
     })));
   container = document.createElement('div');
   document.body.appendChild(container);
-  onSelect = vi.fn();
-  onEpgMappingChanged = vi.fn();
-  onEpgOffsetChanged = vi.fn();
+  onSelect = vi.fn<ChannelListOptions['onChannelSelect']>();
+  onEpgMappingChanged = vi.fn<NonNullable<ChannelListOptions['onEpgMappingChanged']>>();
+  onEpgOffsetChanged = vi.fn<NonNullable<ChannelListOptions['onEpgOffsetChanged']>>();
   list = new ChannelList(container, {
     onChannelSelect: onSelect,
     onChannelsChanged: vi.fn(),
@@ -294,6 +315,40 @@ describe('ChannelList edit mode', () => {
     expect(list.isEditing).toBe(false);
     expect(container.querySelector('.favorite-hints')).toBeNull();
     expect(container.querySelector('.channel-hints')).toBeNull();
+  });
+
+  it('keeps the EPG actions on the bar when the Tidy up label only rounds a pixel wider', () => {
+    const label = (el: Element): boolean => el.classList.contains('edit-tidy-label');
+    const restore: Array<() => void> = [];
+    const stub = <T extends object>(proto: T, name: string, descriptor: PropertyDescriptor): void => {
+      const own = Object.getOwnPropertyDescriptor(proto, name);
+      Object.defineProperty(proto, name, { configurable: true, ...descriptor });
+      restore.push(() => (own ? Object.defineProperty(proto, name, own) : delete (proto as Record<string, unknown>)[name]));
+    };
+    const box = (width: number): DOMRect => ({
+      x: 0, y: 0, top: 0, left: 0, bottom: 0, right: width, width, height: 0, toJSON: () => ({}),
+    });
+    let textWidth = 100.4;
+    stub(HTMLElement.prototype, 'scrollWidth', { get(this: Element) { return label(this) ? 101 : 0; } });
+    stub(HTMLElement.prototype, 'clientWidth', { get(this: Element) { return label(this) ? 100 : 0; } });
+    const elementRect = Element.prototype.getBoundingClientRect;
+    stub(Element.prototype, 'getBoundingClientRect', {
+      value(this: Element) { return label(this) ? box(100.4) : elementRect.call(this); },
+    });
+    stub(Range.prototype, 'getBoundingClientRect', { value: () => box(textWidth) });
+    try {
+      enterEdit();
+      expect(container.querySelector('[data-epg-action]')).not.toBeNull();
+      expect(container.querySelector('[data-epg-menu]')).toBeNull();
+
+      list.handleAction('yellow');
+      textWidth = 140;
+      enterEdit();
+      expect(container.querySelector('[data-epg-action]')).toBeNull();
+      expect(container.querySelector('[data-epg-menu]')).not.toBeNull();
+    } finally {
+      for (const undo of restore.reverse()) undo();
+    }
   });
 
   describe('ChannelList favorite management', () => {
@@ -768,6 +823,7 @@ describe('ChannelList edit mode', () => {
     list.handleAction('select');
 
     expect(container.querySelector('.epg-offset-current')?.textContent).toBe('+1 h');
+    expect(list.focusScope.surface).toBe('live.channels:guide-offset');
     expect(container.querySelector('.channel-edit-overlay-back')?.textContent)
       .toContain('Back');
     expect(container.querySelector('[data-epg-offset-reset]')?.textContent)
@@ -811,6 +867,7 @@ describe('ChannelList edit mode', () => {
     }));
     document.elementFromPoint = originalElementFromPoint;
     expect(container.querySelector('.edit-text-input')).not.toBeNull();
+    expect(list.focusScope.surface).toBe('live.channels:rename');
   });
 
   it('maps a selected channel to a searched XMLTV candidate and can restore automatic matching',
@@ -869,6 +926,75 @@ describe('ChannelList edit mode', () => {
 
     await waitForEpgSearch();
     expect(input.dataset.searchQuery).toBe('Guide B');
+  });
+
+  // Regression: a hover on a footer hint behind the open guide picker lit
+  // it beside the picker's search box, which kept the caret.
+  it('keeps a hover behind the open guide picker from lighting the list', async () => {
+    enterEdit();
+    hover(channelItems()[1]);
+    list.handleAction('select');
+    hover(container.querySelector<HTMLElement>('[data-epg-action]')!);
+    list.handleAction('select');
+    await waitForEpgSearch();
+    expect(list.focusScope.surface).toBe('live.channels:guide-picker');
+    const focusedBefore = container.querySelector('.focused');
+
+    const hint = container.querySelector<HTMLElement>('.edit-hints [data-focusable]')!;
+    expect(hint.closest('.epg-mapping-picker')).toBeNull();
+    hover(hint);
+    Focus.flush();
+
+    expect(hint.classList.contains('focused')).toBe(false);
+    expect(container.querySelector('.focused')).toBe(focusedBefore);
+    expect(list.focusScope.surface).toBe('live.channels:guide-picker');
+  });
+
+  it('blurs the search input when hovering an EPG option so only one focus indicator shows', async () => {
+    enterEdit();
+    hover(channelItems()[1]);
+    list.handleAction('select');
+    hover(container.querySelector<HTMLElement>('[data-epg-action]')!);
+    list.handleAction('select');
+    await waitForEpgSearch();
+    const input = container.querySelector<HTMLInputElement>('.epg-mapping-search')!;
+    input.focus();
+    const option = container.querySelector<HTMLElement>('.epg-mapping-option')!;
+    hover(option);
+    Focus.flush();
+    expect(document.activeElement).not.toBe(input);
+    expect(option.classList.contains('focused')).toBe(true);
+  });
+
+  it('scrolls a grabbed channel back into view when Back closes the group picker', () => {
+    const savedRaw = data.raw;
+    try {
+      // Long enough list that scrollOffset 500 stays scrolled without refocus.
+      data.raw = Array.from({ length: 30 }, (_, i) => ({
+        id: `c${String(i)}`, name: `Ch ${String(i)}`, url: `http://host/${String(i)}`, group: 'News',
+        logo: '', tvgId: '', tvgName: '', index: i, extras: null, playlistIds: ['p1'],
+        catchup: '', catchupSource: '', catchupDays: 0,
+      }));
+      playlistMock.applyCustomization();
+      enterEdit();
+      hover(channelItems()[0]);
+      list.handleAction('select');
+      list.handleAction('red');
+      expect(container.querySelector('.group-picker')).not.toBeNull();
+      const main = container.querySelector<HTMLElement>('.channel-main')!;
+      Object.defineProperty(main, 'clientHeight', { configurable: true, value: 400 });
+      const virtualizer = (list as unknown as { channelVirtualizer: { scrollOffset: number; setScrollOffset(n: number): void } })
+        .channelVirtualizer;
+      virtualizer.setScrollOffset(500);
+      main.scrollTop = 500;
+      expect(list.handleBack()).toBe(true);
+      Focus.flush();
+      expect(virtualizer.scrollOffset).toBe(0);
+      expect(channelItems()[0].classList.contains('focused')).toBe(true);
+    } finally {
+      data.raw = savedRaw;
+      playlistMock.applyCustomization();
+    }
   });
 
   it('logs the fallback for a failing worker once, not again while the retry is pending', async () => {
@@ -1005,6 +1131,292 @@ describe('ChannelList edit mode', () => {
     heightMock.mockRestore();
 
     expect(expandedCount).toBeGreaterThan(compactCount);
+  });
+
+  describe('EPG suggestions', () => {
+    const guide = (id: string, name: string) => ({ id: `g::${id}`, channelId: id, name, sourceName: 'Guide' });
+
+    // Guide entries whose ids and names don't contain the channel name "Alpha".
+    function useGuide(...entries: Array<ReturnType<typeof guide>>): void {
+      epgMock.getLocalMappingCandidates.mockReturnValue(entries);
+      epgMock.getMappingSearchEntries.mockImplementation(() => entries.map(entry => ({
+        ...entry,
+        fields: [entry.channelId, entry.name.toLowerCase()],
+        sourceIndex: 0,
+      })));
+    }
+
+    async function openPicker(): Promise<void> {
+      enterEdit();
+      hover(channelItems()[0]);
+      list.handleAction('select');
+      hover(container.querySelector<HTMLElement>('[data-epg-action]')!);
+      list.handleAction('select');
+      await waitForEpgSearch();
+    }
+
+    function rows(): string[] {
+      return Array.from(container.querySelectorAll<HTMLElement>('.epg-mapping-option'))
+        .sort((a, b) => Number(a.dataset.epgPosition) - Number(b.dataset.epgPosition))
+        .map(row => row.querySelector('.epg-mapping-name')?.textContent ?? row.textContent!.trim());
+    }
+
+    function topOf(selector: string): number {
+      return parseFloat(container.querySelector<HTMLElement>(selector)!.style.top);
+    }
+
+    async function type(text: string): Promise<void> {
+      const input = container.querySelector<HTMLInputElement>('.epg-mapping-search')!;
+      input.value = text;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await waitForEpgSearch();
+    }
+
+    it('lists similar names under a caption when no guide channel contains the search', async () => {
+      useGuide(guide('g1', 'Al-pha HD'), guide('g2', 'Delta Sports'));
+      await openPicker();
+
+      expect(rows()).toEqual(['Automatic matching', 'Al-pha HD']);
+      const caption = container.querySelector<HTMLElement>('.epg-mapping-caption')!;
+      expect(caption.textContent).toBe('Similar names');
+      expect(topOf('[data-epg-position="1"]') - topOf('.epg-mapping-caption')).toBe(40);
+      expect(container.querySelector('.epg-mapping-empty')).toBeNull();
+
+      await type('Al-pha');
+      expect(container.querySelector('.epg-mapping-caption')).toBeNull();
+      await type('Al pha');
+      expect(rows()).toEqual(['Automatic matching', 'Al-pha HD']);
+      expect(container.querySelector('.epg-mapping-caption')).not.toBeNull();
+    });
+
+    it('lists similar names after the current mapping, which alone contains nothing typed', async () => {
+      useGuide(guide('g1', 'Al-pha HD'), guide('g2', 'Delta Sports'));
+      ChannelCustomizationService.setEpgChannel(channelKey(data.channels[0]), 'g::g2');
+      await openPicker();
+
+      expect(rows()).toEqual(['Automatic matching', 'Delta Sports', 'Al-pha HD']);
+      expect(topOf('[data-epg-position="2"]') - topOf('.epg-mapping-caption')).toBe(40);
+    });
+
+    it('puts AI picks first with a badge, the caption after them, without a second copy below', async () => {
+      aiMock.ready = true;
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      useGuide(guide('g1', 'Al-pha One'), guide('g2', 'Al-pha Two'));
+      aiMock.suggest.mockResolvedValue(['g::g2']);
+      await openPicker();
+
+      await vi.waitFor(() => expect(container.querySelector('.epg-mapping-ai')).not.toBeNull());
+      expect(rows()).toEqual(['Automatic matching', 'Al-pha Two', 'Al-pha One']);
+      expect(container.querySelector('[data-epg-position="1"] .epg-mapping-ai')?.textContent).toBe('AI suggestion');
+      expect(container.querySelectorAll('.epg-mapping-ai')).toHaveLength(1);
+      expect(topOf('[data-epg-position="2"]') - topOf('.epg-mapping-caption')).toBe(40);
+      expect(aiMock.suggest).toHaveBeenCalledWith({ name: 'Alpha', group: 'News' }, expect.any(Array), expect.any(AbortSignal));
+      expect(log.mock.calls.map(args => args.join(' ')).join('\n'))
+        .toMatch(/event=epg\.match\.ai outcome=found candidates=2 picks=1/);
+
+      // Picks belong to the search the picker opened with.
+      await type('Al-pha O');
+      expect(container.querySelector('.epg-mapping-ai')).toBeNull();
+      await type('Alpha');
+      expect(container.querySelector('.epg-mapping-ai')).not.toBeNull();
+
+      hover(container.querySelector<HTMLElement>('[data-epg-position="1"]')!);
+      list.handleAction('select');
+      expect(ChannelCustomizationService.overrideFor(channelKey(data.channels[0]))?.epgChannelId).toBe('g::g2');
+    });
+
+    function deferAiAnswer(): (ids: string[]) => void {
+      let answer: (ids: string[]) => void = () => {};
+      aiMock.ready = true;
+      aiMock.suggest.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+      return (ids) => answer(ids);
+    }
+
+    const tenAlike = () => [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(n => guide(`g${n}`, `Al-pha ${n}`));
+
+    it('keeps the focused row in place as picks arrive', async () => {
+      const answer = deferAiAnswer();
+      useGuide(...tenAlike());
+      await openPicker();
+      await vi.waitFor(() => expect(aiMock.suggest).toHaveBeenCalled());
+      for (let i = 0; i < 7; i++) list.handleAction('down');
+      expect((document.activeElement as HTMLElement | null)?.dataset.epgChannel).toBe('g::g6');
+      const scroller = container.querySelector<HTMLElement>('.epg-mapping-list')!;
+      expect(scroller.scrollTop).toBeGreaterThan(0);
+      const screenTop = (): number => topOf('[data-epg-channel="g::g6"]') - scroller.scrollTop;
+      const top = screenTop();
+
+      answer(['g::g9']);
+      await vi.waitFor(() => expect(container.querySelector('.epg-mapping-ai')).not.toBeNull());
+
+      expect((document.activeElement as HTMLElement | null)?.dataset.epgChannel).toBe('g::g6');
+      expect(screenTop()).toBe(top);
+    });
+
+    it('scrolls no further than the list when picks arrive above a short list', async () => {
+      const answer = deferAiAnswer();
+      useGuide(guide('g1', 'Al-pha One'), guide('g2', 'Al-pha Two'));
+      await openPicker();
+      await vi.waitFor(() => expect(aiMock.suggest).toHaveBeenCalled());
+      list.handleAction('down');
+      list.handleAction('down');
+      expect((document.activeElement as HTMLElement | null)?.dataset.epgChannel).toBe('g::g1');
+
+      answer(['g::g2']);
+      await vi.waitFor(() => expect(container.querySelector('.epg-mapping-ai')).not.toBeNull());
+
+      expect((document.activeElement as HTMLElement | null)?.dataset.epgChannel).toBe('g::g1');
+      expect(container.querySelector<HTMLElement>('.epg-mapping-list')!.scrollTop).toBe(0);
+    });
+
+    it('keeps the first row in view in place when picks arrive while the search has focus', async () => {
+      const answer = deferAiAnswer();
+      useGuide(...tenAlike());
+      await openPicker();
+      await vi.waitFor(() => expect(aiMock.suggest).toHaveBeenCalled());
+      const scroller = container.querySelector<HTMLElement>('.epg-mapping-list')!;
+      scroller.scrollTop = 200;
+      scroller.dispatchEvent(new Event('scroll'));
+      // Rows start at 0, 112 (after the caption), 184, 256: g3 is the first wholly in view.
+      const screenTop = (): number => topOf('[data-epg-channel="g::g3"]') - scroller.scrollTop;
+      const top = screenTop();
+
+      answer(['g::g8']);
+      await vi.waitFor(() => expect(container.querySelector('.epg-mapping-ai')).not.toBeNull());
+
+      expect(document.activeElement?.classList.contains('epg-mapping-search')).toBe(true);
+      expect(screenTop()).toBe(top);
+    });
+
+    it('asks the page for no similar names for AI while the worker waits to index again', async () => {
+      aiMock.ready = true;
+      const { WorkerMappingSearch } = await import('../workers/mapping-search-client');
+      const { IndexRetryPendingError } = await import('../workers/index-retry');
+      const similar = vi.spyOn(WorkerMappingSearch.prototype, 'similar')
+        .mockRejectedValue(new IndexRetryPendingError('retry pending'));
+      try {
+        useGuide(guide('g1', 'Al-pha One'));
+        await openPicker();
+        await Promise.resolve();
+
+        expect(similar).toHaveBeenCalled();
+        expect(epgMock.getSimilarMappingCandidates).not.toHaveBeenCalled();
+        expect(aiMock.suggest).not.toHaveBeenCalled();
+      } finally {
+        similar.mockRestore();
+      }
+    });
+
+    it('keeps a focused row below the caption in place when a lower pick moves the caption', async () => {
+      aiMock.ready = true;
+      let answer: (ids: string[]) => void = () => {};
+      aiMock.suggest.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+      useGuide(...tenAlike());
+      await openPicker();
+      await vi.waitFor(() => expect(aiMock.suggest).toHaveBeenCalled());
+      list.handleAction('down');
+      list.handleAction('down');
+      list.handleAction('down');
+      expect((document.activeElement as HTMLElement | null)?.dataset.epgChannel).toBe('g::g2');
+      const scroller = container.querySelector<HTMLElement>('.epg-mapping-list')!;
+      const screenTop = (): number => topOf('[data-epg-channel="g::g2"]') - scroller.scrollTop;
+      const top = screenTop();
+
+      answer(['g::g4']);
+      await vi.waitFor(() => expect(container.querySelector('.epg-mapping-ai')).not.toBeNull());
+
+      expect((document.activeElement as HTMLElement | null)?.dataset.epgChannel).toBe('g::g2');
+      expect(screenTop()).toBe(top);
+    });
+
+    it('keeps wheel-scrolled focus on a row wholly on screen below the caption', async () => {
+      useGuide(...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(n => guide(`g${n}`, `Al-pha ${n}`)));
+      await openPicker();
+      for (let i = 0; i < 10; i++) list.handleAction('down');
+      const scroller = container.querySelector<HTMLElement>('.epg-mapping-list')!;
+
+      scroller.scrollTop = 100;
+      scroller.dispatchEvent(new Event('scroll'));
+
+      // Rows start at 0, 112 (after the caption), 184, … 400, 472: row 6 ends below 520.
+      await vi.waitFor(() => expect((document.activeElement as HTMLElement | null)?.dataset.epgPosition).toBe('5'));
+    });
+
+    it('lists no similar names on the page while the worker waits to index again', async () => {
+      workerMock.failIndexes = true;
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      useGuide(guide('g1', 'Al-pha One'));
+      // The page's own search finds nothing containing the text.
+      epgMock.getLocalMappingCandidates.mockReturnValue([]);
+      epgMock.getSimilarMappingCandidates.mockReturnValue({ candidates: [guide('g1', 'Al-pha One')], sameName: false });
+      try {
+        await openPicker();
+        expect(epgMock.getSimilarMappingCandidates).toHaveBeenCalledTimes(1);
+        await type('Al pha');
+        await type('Al ph');
+        expect(epgMock.getSimilarMappingCandidates).toHaveBeenCalledTimes(1);
+      } finally {
+        workerMock.failIndexes = false;
+      }
+    });
+
+    it('asks no AI model when a guide channel already has the name, tags aside', async () => {
+      aiMock.ready = true;
+      useGuide(guide('g1', 'UK: ALPHA HD'), guide('g2', 'Al-pha One'));
+      await openPicker();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(aiMock.suggest).not.toHaveBeenCalled();
+    });
+
+    it('drops picks that answer after the picker closed, even when it reopened', async () => {
+      aiMock.ready = true;
+      const answers: Array<(ids: string[]) => void> = [];
+      aiMock.suggest.mockImplementation(() => new Promise((resolve) => { answers.push(resolve); }));
+      useGuide(guide('g1', 'Al-pha One'));
+      await openPicker();
+      await vi.waitFor(() => expect(answers).toHaveLength(1));
+      const signal = aiMock.suggest.mock.calls[0][2] as AbortSignal;
+
+      list.handleBack();
+      expect(signal.aborted).toBe(true);
+      hover(container.querySelector<HTMLElement>('[data-epg-action]')!);
+      list.handleAction('select');
+      await waitForEpgSearch();
+      await vi.waitFor(() => expect(answers).toHaveLength(2));
+      answers[0](['g::g1']);
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      expect(container.querySelector('.epg-mapping-ai')).toBeNull();
+    });
+
+    it('drops a pick whose guide channel went away', async () => {
+      aiMock.ready = true;
+      aiMock.suggest.mockResolvedValue(['g::g2']);
+      useGuide(guide('g1', 'Al-pha One'), guide('g2', 'Al-pha Two'));
+      await openPicker();
+      await vi.waitFor(() => expect(container.querySelector('.epg-mapping-ai')).not.toBeNull());
+
+      useGuide(guide('g1', 'Al-pha One'));
+      epgMock.mappingRevision++;
+      list.render();
+      await waitForEpgSearch();
+
+      expect(container.querySelector('.epg-mapping-ai')).toBeNull();
+      expect(rows()).toEqual(['Automatic matching', 'Al-pha One']);
+    });
+
+    it('records a failed request and keeps the similar names', async () => {
+      aiMock.ready = true;
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { LlmError } = await import('../services/llm/client');
+      aiMock.suggest.mockRejectedValue(new LlmError('quota', 'HTTP 429', 429));
+      useGuide(guide('g1', 'Al-pha One'));
+      await openPicker();
+
+      await vi.waitFor(() => expect(warn.mock.calls.map(args => args.join(' ')).join('\n'))
+        .toMatch(/event=epg\.match\.ai outcome=failed reason=quota candidates=1 picks=0/));
+      expect(rows()).toEqual(['Automatic matching', 'Al-pha One']);
+    });
   });
 
   it('keeps an empty EPG search focused when the pointer crosses candidates', async () => {
@@ -1221,7 +1633,7 @@ describe('ChannelList edit mode', () => {
       promptRoot = document.createElement('div');
       promptRoot.innerHTML = '<button data-key="ok" data-focusable>OK</button>';
       document.body.appendChild(promptRoot);
-      prompt = Focus.register({ id: 'test.prompt', root: promptRoot, restrict: 'self-only' });
+      prompt = Focus.register({ id: scopeId('test.prompt'), root: promptRoot, restrict: 'self-only' });
     });
 
     afterEach(() => {
@@ -1279,6 +1691,37 @@ describe('ChannelList edit mode', () => {
       expect(restored.value).toBe('l1');
       expect([restored.selectionStart, restored.selectionEnd]).toEqual([2, 2]);
     });
+    it('drops a Tidy up plan that finishes under a prompt, and plans again on the next press', async () => {
+      data.raw[0].name = 'Alpha HD';
+      try {
+        playlistMock.applyCustomization();
+        enterEdit();
+        const tidy = container.querySelector<HTMLElement>('[data-tidy-action]')!;
+        hover(tidy);
+        list.handleAction('select');
+        Focus.push(prompt);
+        Focus.flush();
+        await vi.waitFor(() => {
+          expect(container.querySelector('[data-tidy-action]')?.textContent).toContain('Tidy up channels');
+        });
+        Focus.pop(prompt);
+        Focus.flush();
+        list.render();
+        await Promise.resolve();
+        expect(document.querySelector('.suggestion-review:not(.hidden)')).toBeNull();
+
+        hover(container.querySelector<HTMLElement>('[data-tidy-action]')!);
+        list.handleAction('select');
+        await vi.waitFor(() => {
+          expect(document.querySelector('.suggestion-review:not(.hidden) .suggestion-review-name')?.textContent)
+            .toBe('Alpha HD');
+        });
+        list.handleAction('yellow');
+      } finally {
+        data.raw[0].name = 'Alpha';
+        document.querySelector('.suggestion-review')?.remove();
+      }
+    });
   });
 
   it('back cancels an open rename without changing the name', () => {
@@ -1306,29 +1749,55 @@ describe('ChannelList edit mode', () => {
     expect(data.raw[0].sourceGroup).toBe('News');
   });
 
-  it('traps d-pad inside the group picker overlay', () => {
-    enterEdit();
-    hover(channelItems()[0]);
-    list.handleAction('select');
-    list.handleAction('red');
-
-    // jsdom has no layout, so place the overlay below the list explicitly:
-    // without a trap, "up" from the first option scores a channel behind it.
+  describe('group picker d-pad trap', () => {
+    // jsdom has no layout, so place the channels explicitly: without a trap,
+    // a move off the picker's edge scores a channel behind it.
     const stub = (el: HTMLElement, y: number): void => {
       el.getBoundingClientRect = () =>
         ({ left: 0, top: y, width: 100, height: 40, right: 100, bottom: y + 40,
           x: 0, y, toJSON() {} }) as DOMRect;
     };
-    channelItems().forEach((el, i) => stub(el, i * 40));
-    const options = Array.from(container.querySelectorAll<HTMLElement>('.group-picker-option'));
-    options.forEach((el, i) => stub(el, 400 + i * 40));
+    const openPicker = (channelTop: number): HTMLElement[] => {
+      enterEdit();
+      hover(channelItems()[0]);
+      list.handleAction('select');
+      list.handleAction('red');
+      channelItems().forEach((el, i) => stub(el, channelTop + i * 40));
+      const options = Array.from(container.querySelectorAll<HTMLElement>('.group-picker-option'));
+      options.forEach((el, i) => stub(el, 400 + i * 40));
+      return options;
+    };
 
-    hover(options[0]);
-    list.handleAction('up');
-    expect(container.querySelector('.focused')?.closest('.group-picker')).not.toBeNull();
+    it('keeps up from the first option in the picker', () => {
+      const options = openPicker(0);
+      hover(options[0]);
+      list.handleAction('up');
+      list.handleAction('select');
+      expect(container.querySelector('.group-picker')).toBeNull();
+    });
 
-    list.handleAction('down');
-    expect(container.querySelector('.focused')?.closest('.group-picker')).not.toBeNull();
+    it('keeps down from the last option in the picker', () => {
+      const options = openPicker(1000);
+      hover(options[options.length - 1]);
+      list.handleAction('down');
+      list.handleAction('select');
+      expect(container.querySelector('.group-picker .edit-text-input')).not.toBeNull();
+    });
+  });
+
+  it('keeps the focused group picker option across a re-render', () => {
+    enterEdit();
+    hover(channelItems()[0]);
+    list.handleAction('select');
+    list.handleAction('red');
+    const sports = Array.from(container.querySelectorAll<HTMLElement>('.group-picker-option'))
+      .find(el => el.dataset.groupChoice === 'Sports');
+    hover(sports!);
+
+    list.render();
+    list.handleAction('select');
+
+    expect(data.raw[0].group).toBe('Sports');
   });
 
   it('red can create a new group for the focused channel', () => {
@@ -1347,15 +1816,111 @@ describe('ChannelList edit mode', () => {
     expect(container.querySelector('.group-picker')).toBeNull();
   });
 
+  it('rings only the new-group field while it is open', () => {
+    enterEdit();
+    hover(channelItems()[0]);
+    list.handleAction('select');
+    list.handleAction('red');
+    hover(Array.from(container.querySelectorAll<HTMLElement>('.group-picker-option'))
+      .find(el => el.dataset.groupChoice === 'new')!);
+    list.handleAction('select');
+    Focus.flush();
+    const input = container.querySelector('.edit-text-input');
+    expect(Array.from(container.querySelectorAll('.focused'))).toEqual([input]);
+  });
+
+  describe('D-pad lines', () => {
+    const place = (el: Element, left: number, top: number, width: number, height: number): void => {
+      (el as HTMLElement).getBoundingClientRect = () => ({
+        x: left, y: top, left, top, right: left + width, bottom: top + height, width, height,
+        toJSON: () => ({}),
+      });
+    };
+    const focusedKey = (): string | undefined => {
+      Focus.flush();
+      return container.querySelector<HTMLElement>('.focused')?.dataset.key;
+    };
+    // jsdom has no layout: rows fill the list, and the footer covers its
+    // bottom from y 200, over the third row.
+    const layout = (): void => {
+      const main = container.querySelector<HTMLElement>('.channel-main')!;
+      place(main, 380, 0, 1400, 300);
+      Object.defineProperty(main, 'clientHeight', { configurable: true, value: 300 });
+      channelItems().forEach((item, i) => place(item, 400, i * 88, 1360, 84));
+      place(container.querySelector('.edit-hints')!, 380, 200, 1400, 100);
+      Array.from(container.querySelectorAll('.edit-hints [data-focusable]'))
+        .forEach((el, i) => place(el, 400 + i * 150, 230, 120, 40));
+    };
+
+    it('keeps Right on a channel row instead of jumping to the footer', () => {
+      enterEdit();
+      layout();
+      hover(channelItems()[1]);
+      list.handleAction('right');
+      expect(focusedKey()).toBe('ch:1');
+    });
+
+    it('keeps Right on Done instead of jumping up to a row', () => {
+      data.favorites = data.channels.map(channelKey);
+      list.render();
+      hover(container.querySelector<HTMLElement>('[data-group="builtin:favorites"]')!);
+      list.handleAction('select');
+      hover(container.querySelector<HTMLElement>('[data-favorite-manage]')!);
+      list.handleAction('select');
+      layout();
+      hover(container.querySelector<HTMLElement>('[data-favorite-action="yellow"]')!);
+      list.handleAction('right');
+      expect(focusedKey()).toBe('favorite:yellow');
+    });
+
+    it('scrolls a row the footer covers into view', async () => {
+      enterEdit();
+      layout();
+      hover(channelItems()[1]);
+      list.handleAction('down');
+      expect(focusedKey()).toBe('ch:2');
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      const virtualizer = (list as unknown as { channelVirtualizer: { scrollOffset: number } })
+        .channelVirtualizer;
+      expect(virtualizer.scrollOffset).toBe(3 * 88 - 200);
+    });
+
+    it('scrolls a remembered row the footer covers when Right enters from a group', () => {
+      enterEdit();
+      layout();
+      hover(channelItems()[2]);
+      const group = container.querySelector<HTMLElement>('.group-item[data-group="builtin:all"]')!;
+      place(group, 0, 0, 300, 60);
+      hover(group);
+      list.handleAction('right');
+      expect(focusedKey()).toBe('ch:2');
+      const virtualizer = (list as unknown as { channelVirtualizer: { scrollOffset: number } })
+        .channelVirtualizer;
+      expect(virtualizer.scrollOffset).toBe(3 * 88 - 200);
+    });
+
+    it('accounts for the footer when render ensures a focused row is visible', () => {
+      enterEdit();
+      layout();
+      hover(channelItems()[2]);
+      list.render(true);
+      const virtualizer = (list as unknown as { channelVirtualizer: { scrollOffset: number } })
+        .channelVirtualizer;
+      expect(virtualizer.scrollOffset).toBe(3 * 88 - 200);
+    });
+  });
+
   it('keeps new-group input open when its name already exists', () => {
     enterEdit();
     hover(channelItems()[0]);
     list.handleAction('select');
     list.handleAction('red');
+    expect(list.focusScope.surface).toBe('live.channels:group-picker');
     const newOption = Array.from(container.querySelectorAll<HTMLElement>('.group-picker-option'))
       .find(el => el.dataset.groupChoice === 'new');
     hover(newOption!);
     list.handleAction('select');
+    expect(list.focusScope.surface).toBe('live.channels:new-group');
     container.querySelector<HTMLInputElement>('.edit-text-input')!.value = 'sports';
 
     list.handleAction('select');

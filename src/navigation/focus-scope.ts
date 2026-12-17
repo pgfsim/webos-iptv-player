@@ -12,6 +12,7 @@ import type { Action, NumberEvent } from '../types';
 import { createLogger } from '../utils/logger';
 import { FocusRing, hasRing, isHovered, ringShown, ringsIn, setRing, UNRESOLVED_ATTR } from './focus-ring';
 import { InputMode } from './input-mode';
+import { SCOPES, type ScopeId, type ScopeMode } from './scope-ids';
 
 const log = createLogger('Focus');
 
@@ -30,8 +31,10 @@ export const Tier = {
 } as const;
 type RepairReason = 'two_rings' | 'outside_owner' | 'unresolved' | 'clipped' | 'detached';
 
-export interface ScopeSpec {
-  id: string;
+export interface ScopeSpec<I extends ScopeId = ScopeId> {
+  id: I;
+  // Which of its SCOPES modes the root shows now; required when it lists any.
+  mode?: () => ScopeMode<I>;
   root: HTMLElement | (() => HTMLElement | null);
   // `self-only`: a modal that keeps every key and keeps hover outside it dark.
   restrict?: 'self-only' | 'self-first';
@@ -51,6 +54,8 @@ export interface ScopeSpec {
   // its `enterTo` rule applies.
   onEnter?: (via: Via) => void;
   resolve?: (key: string) => HTMLElement | null;
+  // Position a shared visual before switching ring classes, while the old mark is observable.
+  positionRing?: (target: HTMLElement) => void;
   // A key still in the model but not rendered, such as a virtual list row
   // scrolled away: no fallback and no ring until a reveal renders it.
   has?: (key: string) => boolean;
@@ -76,6 +81,8 @@ export interface ScopeSpec {
 
 export interface FocusScope {
   readonly id: string;
+  // The id, and the mode when the scope has modes: `id:mode`.
+  readonly surface: string;
   readonly modal: boolean;
   readonly logical: boolean;
   readonly tier: number;
@@ -160,6 +167,10 @@ class Scope implements FocusScope {
   constructor(readonly spec: ScopeSpec) {}
 
   get id(): string { return this.spec.id; }
+  get surface(): string {
+    const mode = this.spec.mode?.();
+    return mode ? `${this.spec.id}:${mode}` : this.spec.id;
+  }
   get modal(): boolean { return this.spec.restrict === 'self-only'; }
   get tier(): number { return this.spec.tier ?? (this.modal ? Tier.prompt : Tier.overlay); }
   get live(): boolean { return this.spec.when ? this.spec.when() : true; }
@@ -208,6 +219,7 @@ class Scope implements FocusScope {
     // An owner nested in this root keeps its ring.
     const ownerRoot = Focus.owner()?.root() ?? null;
     const kept = ownerRoot && root.contains(ownerRoot) ? ownerRoot : null;
+    this.spec.positionRing?.(el);
     for (const other of ringsIn(root)) {
       if (other !== el && !kept?.contains(other)) setRing(other, false);
     }
@@ -290,6 +302,7 @@ const pointerListeners = new Set<(x: number, y: number) => void>();
 let settleFrame: number | null = null;
 // KeyHandler's hover, so a settled panel's hover is one it tracks.
 let hoverAt: ((x: number, y: number, within: HTMLElement) => void) | null = null;
+let afterRender: (() => void) | null = null;
 const SETTLE_MAX_FRAMES = 60;
 // Per scope, so one surface's reveal never makes another's jump.
 const lastReveal = new WeakMap<Scope, { key: string; at: number; hidden: number }>();
@@ -326,7 +339,15 @@ function touches(root: HTMLElement, owner: Scope): boolean {
   return false;
 }
 
+// A removed node must not stay referenced as the pointer's hover, whether or
+// not its removal needed a focus pass.
+function dropDetachedHover(): void {
+  afterRender?.();
+  FocusRing.dropDetachedHover();
+}
+
 function run(): void {
+  afterRender?.();
   paint();
   const kept = held;
   held = [];
@@ -337,6 +358,9 @@ function run(): void {
   const owner = Focus.owner();
   const keys = InputMode.current === 'keys';
   for (const scope of Array.from(registry.values())) {
+    // A scope that lost the keys keeps its ring for their return, but not
+    // once a re-render or a dropped view took that element off the page.
+    if (scope !== owner && scope.painted && !scope.painted.isConnected) scope.painted = null;
     if (scope === owner || !scope.hoverLit) continue;
     if (keys) scope.unlight();
     else scope.lightHovered();
@@ -419,6 +443,7 @@ function paint(): void {
   else root.removeAttribute(UNRESOLVED_ATTR);
 
   let stray = false;
+  if (el) spec.positionRing?.(el);
   for (const other of ringsIn(root)) {
     if (other === el) continue;
     if (other !== owner.painted && ringShown(other)) stray = true;
@@ -520,9 +545,11 @@ function resolveOwner(): { owner: FocusScope | null; best: Scope | null } {
 }
 
 export const Focus = {
-  register(spec: ScopeSpec): FocusScope {
+  register<I extends ScopeId>(spec: ScopeSpec<I>): FocusScope {
     if (registry.has(spec.id)) throw new Error(`Focus scope ${spec.id} is already registered`);
-    const scope = new Scope(spec);
+    const modes: readonly string[] | undefined = SCOPES[spec.id];
+    if (modes?.length && !spec.mode) throw new Error(`Focus scope ${spec.id} must report its mode`);
+    const scope = new Scope(spec as ScopeSpec);
     registry.set(spec.id, scope);
     return scope;
   },
@@ -624,6 +651,11 @@ export const Focus = {
     hoverAt = hook;
   },
 
+  /** Run after every morph() and every reconcile pass, which may have removed nodes. */
+  setAfterRender(hook: (() => void) | null): void {
+    afterRender = hook;
+  },
+
   /** Note an input (key, hover, click, wheel): the next pass may reveal the ring. */
   input(kind: 'hover' | 'other' = 'other'): void {
     if (kind === 'hover') pendingHover = true;
@@ -668,7 +700,10 @@ export const Focus = {
     }
     const before = lastOwner;
     const owner = Focus.owner() as Scope | null;
-    if (root && owner && lastOwner === before && !touches(root, owner)) return;
+    if (root && owner && lastOwner === before && !touches(root, owner)) {
+      dropDetachedHover();
+      return;
+    }
     Focus.reconcile();
   },
 

@@ -48,8 +48,8 @@
   bottom: 20px;
   left: 40px;
   right: 40px;
-  background: rgba(30, 30, 50, 0.75);
-  border-radius: 12px;
+  background: var(--overlay-bg);
+  border-radius: calc(var(--radius) * 1.5);
   padding: 16px 32px;
   border: 1px solid rgba(255, 255, 255, 0.1);
   backdrop-filter: blur(16px);
@@ -77,6 +77,16 @@
   color: var(--text-primary);
 }
 
+/* A custom theme can turn the glass blur off (theme-service sets the attribute). */
+[data-overlay-blur="off"] .player-osd,
+[data-overlay-blur="off"] .player-sidebar,
+[data-overlay-blur="off"] .player-menu,
+[data-overlay-blur="off"] .subs-overlay,
+[data-overlay-blur="off"] .subs-offset-card,
+[data-overlay-blur="off"] .number-entry {
+  backdrop-filter: none;
+}
+
 /* Frosted — opaque light glass. Cohesive with light themes; over dark video it
    reads as a bright card. */
 [data-overlay="frosted"] .player-osd,
@@ -86,7 +96,7 @@
 [data-overlay="frosted"] .subs-offset-card,
 [data-overlay="frosted"] .number-entry,
 [data-overlay="frosted"] .live-preview-message {
-  background: rgba(244, 246, 249, 0.85);
+  background: var(--overlay-frosted-bg);
   border-color: rgba(0, 0, 0, 0.1);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
   --text-primary: #1f2430;
@@ -96,6 +106,8 @@
   --bg-secondary: #eceef2;
   --bg-tertiary: #dfe4ea;
   --border: #cfd5dd;
+  /* Theme ambers read at under 3:1 on this glass; this one holds 4.5:1 over black video. */
+  --warning: #9a3412;
   --overlay-divider: rgba(0, 0, 0, 0.18);
   --overlay-chip: rgba(0, 0, 0, 0.08);
   color: var(--text-primary);
@@ -119,7 +131,7 @@
   width: 48px;
   height: 48px;
   object-fit: contain;
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
 }
 
 .osd-channel-name {
@@ -139,7 +151,7 @@
   font-size: 18px;
   font-weight: 700;
   padding: 2px 10px;
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
   color: #fff;
   letter-spacing: 0.5px;
 }
@@ -154,7 +166,7 @@
   font-size: 18px;
   font-weight: 600;
   padding: 2px 10px;
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
   background: var(--overlay-chip);
   color: var(--text-primary);
 }
@@ -187,7 +199,7 @@
   width: 120px;
   height: 80px;
   object-fit: cover;
-  border-radius: 6px;
+  border-radius: calc(var(--radius) * 0.75);
   flex-shrink: 0;
 }
 
@@ -197,9 +209,20 @@
 }
 
 .osd-programme-title {
+  display: flex;
+  align-items: center;
   font-size: 30px;
   font-weight: 500;
   margin-bottom: 2px;
+}
+
+/* The title gives way to the translate hint at the row's end, never the hint to it. */
+.osd-programme-title-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .osd-programme-time {
@@ -213,6 +236,31 @@
 .osd-remaining {
   color: var(--text-muted);
   font-size: 22px;
+}
+
+.osd-translate {
+  flex: none;
+  margin-left: auto;
+  padding-left: 24px;
+}
+
+/* The button's padding and border overhang the title line, so the row keeps its height. */
+.osd-programme-title .osd-translate {
+  margin-top: -8px;
+  margin-bottom: -8px;
+}
+
+.osd-programme-title .program-translation-label {
+  margin-left: 16px;
+}
+
+.osd-translate .edit-hint {
+  font-size: 20px;
+}
+
+.osd-translate .edit-action:hover {
+  color: var(--text-primary);
+  background: var(--overlay-chip);
 }
 
 .osd-progress-row {
@@ -256,6 +304,18 @@
   padding: 15px 0;
   background-clip: content-box;
   overflow: visible;
+  position: relative;
+}
+
+/* A catch-up of the program on air: how much of it has aired so far. */
+.osd-progress-aired {
+  position: absolute;
+  top: 15px;
+  left: 0;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--text-muted);
+  opacity: 0.35;
 }
 
 .osd-progress[data-seekbar] .osd-progress-bar {
@@ -275,6 +335,89 @@
   border-radius: 50%;
   background: var(--accent);
   box-shadow: 0 0 8px var(--accent-glow);
+}
+
+/* Seek preview: a hollow knob at the pending target (held Left/Right or the
+   pointer over the bar) and a bubble above it with the server's preview frame,
+   the target time, and the jump size. */
+.osd-scrub-host {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  pointer-events: none;
+}
+
+.osd-scrub {
+  position: absolute;
+  top: 50%;
+  width: 0;
+  height: 0;
+}
+
+.osd-scrub::before {
+  content: '';
+  position: absolute;
+  left: -11px;
+  top: -11px;
+  width: 22px;
+  height: 22px;
+  box-sizing: border-box;
+  border: 4px solid var(--accent);
+  border-radius: 50%;
+  background: var(--bg-secondary);
+}
+
+.osd-scrub-bubble {
+  position: absolute;
+  left: 0;
+  bottom: 26px;
+  padding: 8px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) * 1.25);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+  white-space: nowrap;
+}
+
+.osd-scrub-thumb {
+  position: relative;
+  overflow: hidden;
+  margin-bottom: 8px;
+  border-radius: calc(var(--radius) * 0.75);
+  background: #000;
+}
+
+.osd-scrub-image {
+  position: absolute;
+  max-width: none;
+}
+
+.osd-scrub-image--fit {
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.osd-scrub-label {
+  padding: 0 8px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.osd-scrub-time {
+  font-size: 26px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.osd-scrub-delta {
+  margin-left: 12px;
+  font-size: 22px;
+  color: var(--text-secondary);
 }
 
 /* Live DVR (timeshift) row: play/pause + "behind live" offset + Go-to-Live. The
@@ -325,26 +468,50 @@
   display: block;
 }
 
-.osd-dvr-behind {
+.osd-dvr-behind,
+.osd-live-row .osd-time-current {
   min-width: 72px;
+}
+
+/* Live without a DVR window keeps the DVR row's box, so its bar stays put
+   when a window fills in. */
+.osd-live-row .osd-progress {
+  height: 36px;
+  padding: 15px 0;
+  background-clip: content-box;
+}
+
+/* Beside the playhead's clock time on the program bar: how far behind live. */
+.osd-dvr-offset {
+  color: var(--text-muted);
+  font-size: 22px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.osd-dvr-offset:empty {
+  display: none;
 }
 
 .osd-dvr-live {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
   padding: 0;
   border: none;
   background: none;
   color: var(--text-muted);
   font: inherit;
   cursor: pointer;
+  will-change: transform;
 }
 
+/* A margin, not flex gap: webOS 4's gap fallback spaces child elements only,
+   and the dot is a pseudo-element beside a text node. */
 .osd-dvr-live::before {
   content: '';
   width: 12px;
   height: 12px;
+  margin-right: 8px;
   border-radius: 50%;
   background: currentColor;
 }
@@ -412,7 +579,7 @@
 .osd-next-episode .osd-next-episode-thumb {
   width: 384px;
   height: 216px;
-  border-radius: 8px;
+  border-radius: var(--radius);
   background: var(--overlay-chip);
 }
 
@@ -472,7 +639,7 @@
   gap: 8px;
   padding: 10px 20px;
   border: 1px solid var(--overlay-chip);
-  border-radius: 8px;
+  border-radius: var(--radius);
   background: var(--overlay-chip);
   color: var(--text-primary);
   font-family: inherit;
@@ -494,7 +661,7 @@
 
 .osd-next-episode-actions button:first-child {
   border-color: var(--accent);
-  background: var(--accent);
+  background: var(--accent-dim);
   color: #fff;
 }
 
@@ -621,17 +788,14 @@
   stroke-linejoin: round;
 }
 
-.player-sidebar.visible.channels-only .sidebar-picker-arrow svg {
-  animation: group-picker-nudge 800ms ease-in-out infinite;
+html[data-animation="reduced"] .player-sidebar.visible.group-picker-hint .sidebar-picker-arrow svg,
+html[data-animation="full"] .player-sidebar.visible.group-picker-hint .sidebar-picker-arrow svg {
+  animation: group-picker-nudge 800ms ease-in-out 3;
 }
 
 .player-sidebar.groups-expanded .sidebar-picker-arrow {
   color: var(--accent);
   transform: rotate(180deg);
-}
-
-.player-sidebar.groups-expanded .sidebar-picker-arrow svg {
-  animation: none;
 }
 
 @keyframes group-picker-nudge {
@@ -675,7 +839,7 @@
 }
 
 .player-sidebar .sidebar-group-item.active.focused {
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
   background: rgb(var(--accent-rgb) / 0.2);
 }
 
@@ -719,7 +883,7 @@
   padding: 2px 6px;
   color: var(--text-secondary);
   background: var(--overlay-chip);
-  border-radius: 10px;
+  border-radius: calc(var(--radius) * 1.25);
   font-size: 16px;
   text-align: center;
   font-variant-numeric: tabular-nums;
@@ -745,7 +909,7 @@
 
 .player-sidebar .sidebar-search-input.focused,
 .player-sidebar .sidebar-search-input:focus {
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
   background: rgba(255, 255, 255, 0.1);
 }
 
@@ -782,9 +946,9 @@
 
 .player-sidebar .sidebar-tab.focused {
   color: var(--accent);
-  border-bottom-color: var(--accent);
+  border-bottom-color: var(--focus-ring);
   background: rgb(var(--accent-rgb) / 0.16);
-  box-shadow: inset 0 0 0 2px var(--accent);
+  box-shadow: inset 0 0 0 2px var(--focus-ring);
 }
 
 .player-sidebar .sidebar-channel-list {
@@ -797,6 +961,8 @@
 
 .player-sidebar .sidebar-channel-spacer {
   position: relative;
+  z-index: 0;
+  --sidebar-row-height: 84px;
   width: 100%;
 }
 
@@ -813,25 +979,26 @@
   border-radius: var(--radius);
   border: 2px solid transparent;
   cursor: pointer;
-  transition: var(--transition);
+  transition: none;
   gap: 14px;
-  height: 84px;
+  height: var(--sidebar-row-height);
   flex-shrink: 0;
 }
 
 .player-sidebar .sidebar-ch-item.playing {
-  background: rgb(var(--accent-rgb) / 0.1);
+  --row-selection-fill: rgb(var(--accent-rgb) / 0.1);
   border-color: var(--accent-dim);
 }
 
 .player-sidebar .sidebar-ch-item.focused {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: var(--text-primary);
+  border-color: transparent !important;
+  box-shadow: none;
+  background: transparent;
 }
 
-.player-sidebar .sidebar-ch-item.playing.focused {
-  background: rgb(var(--accent-rgb) / 0.2);
-  border-color: var(--accent);
+.sidebar-focus-band {
+  height: var(--sidebar-row-height);
+  background: rgba(255, 255, 255, 0.12);
 }
 
 .player-sidebar .sidebar-ch-item .ch-num {
@@ -855,13 +1022,13 @@
   width: 40px;
   height: 40px;
   object-fit: contain;
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
 }
 
 .player-sidebar .sidebar-ch-item .ch-logo-placeholder {
   width: 40px;
   height: 40px;
-  border-radius: 4px;
+  border-radius: calc(var(--radius) * 0.5);
   background: var(--bg-tertiary);
   display: flex;
   align-items: center;
@@ -953,6 +1120,7 @@
 .player-menu .menu-header h2 {
   font-size: 28px;
   color: var(--accent);
+  overflow-wrap: break-word; /* a long one-word title (de at text size 150) stays inside the panel */
 }
 
 .player-menu .menu-header .menu-subtitle {
@@ -972,6 +1140,21 @@
   padding: 20px;
 }
 
+.menu-choices {
+  position: relative;
+  z-index: 0;
+}
+
+.menu-choices > .row-focus-layer {
+  left: 20px;
+  right: 20px;
+}
+
+#player-menu .row-focus-layer,
+#player-menu .menu-focus-band {
+  pointer-events: none;
+}
+
 .player-menu .menu-item {
   display: flex;
   align-items: center;
@@ -982,7 +1165,7 @@
   font-size: 22px;
   color: var(--text-primary);
   cursor: pointer;
-  transition: var(--transition);
+  transition: none;
   white-space: nowrap; /* keep a row's label on one line; the value chip ellipsizes instead */
 }
 
@@ -991,9 +1174,18 @@
   border-color: var(--text-primary);
 }
 
-.player-menu .menu-item:hover {
-  background: rgba(255, 255, 255, 0.1);
-  border-color: var(--text-muted);
+.player-menu .menu-choices .menu-item.focused {
+  background: transparent;
+  border-color: transparent !important;
+  box-shadow: none;
+}
+
+.menu-focus-band {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.menu-item.unavailable.focused ~ .row-focus-layer .menu-focus-band {
+  opacity: 0.6;
 }
 
 .menu-dot {
@@ -1021,11 +1213,60 @@
 .menu-icon.audio { color: #9b59b6; }
 .menu-icon.subtitle { color: #1abc9c; }
 .menu-icon.speed { color: #f5b041; }
+.menu-icon.aspect { color: #f06292; }
+.menu-icon.quality { color: #5dade2; }
+.menu-icon.phone { color: #58d68d; }
 .menu-icon svg { display: block; width: 22px; height: 22px; }
 /* Deeper shades for the light Frosted panel; the row label carries the meaning. */
 [data-overlay="frosted"] .menu-icon.audio { color: #8e44ad; }
 [data-overlay="frosted"] .menu-icon.subtitle { color: #00897b; }
 [data-overlay="frosted"] .menu-icon.speed { color: #d35400; }
+[data-overlay="frosted"] .menu-icon.aspect { color: #c2185b; }
+[data-overlay="frosted"] .menu-icon.quality { color: #1f6fa8; }
+[data-overlay="frosted"] .menu-icon.phone { color: #1e8449; }
+
+/* Phone Remote: the setup QR code and how to connect, under the Back row.
+   The QR code and address set the panel's width; the instructions wrap. */
+.player-menu .menu-phone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: 16px;
+  text-align: center;
+}
+
+/* Shrinks as the text grows, so the pairing code stays on screen at 150%. */
+.player-menu .menu-phone-qr {
+  width: calc(280px / var(--font-scale));
+  height: calc(280px / var(--font-scale));
+  margin-bottom: 16px;
+}
+
+/* Zero intrinsic width: the text fills the width the QR code and address set. */
+.player-menu .menu-phone-text,
+.player-menu .menu-phone-status {
+  align-self: stretch;
+  width: 0;
+  min-width: 100%;
+  font-size: 20px;
+  color: var(--text-secondary);
+}
+
+.player-menu .menu-phone-text + .menu-phone-text {
+  margin-top: 12px;
+}
+
+.player-menu .menu-phone-value {
+  margin-bottom: 12px;
+  font-size: 28px;
+  font-weight: 600;
+  color: var(--text-primary);
+  word-break: break-all;
+}
+
+.player-menu .menu-phone-code {
+  font-size: 32px;
+}
 
 /* Current audio track shown on the "Audio Track" row */
 .player-menu .menu-item-value {
@@ -1049,6 +1290,17 @@
   font-weight: 700;
 }
 
+/* An action that is never checked marks itself with the AI icon in the check column. */
+.player-menu .menu-check.menu-check-ai {
+  color: inherit;
+}
+
+.player-menu .menu-check-ai .ai-icon {
+  width: 0.8em;
+  height: 0.8em;
+  margin-right: 0;
+}
+
 .player-menu .menu-check.menu-back {
   color: var(--text-primary);
   font-size: 26px;
@@ -1061,6 +1313,24 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* An AI translation: the name truncates; its "· AI · EN" note never does. */
+.player-menu .menu-track-label.menu-track-ai {
+  display: flex;
+  align-items: baseline;
+}
+
+.player-menu .menu-track-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.player-menu .menu-track-note {
+  flex: none;
+  margin-left: 0.25em;
 }
 
 .player-menu .menu-item.unavailable {
@@ -1081,7 +1351,7 @@
   width: 1100px;
   max-height: 600px;
   background: rgba(30, 30, 50, 0.95);
-  border-radius: 12px;
+  border-radius: calc(var(--radius) * 1.5);
   padding: 24px;
   border: 1px solid rgba(255, 255, 255, 0.1);
   backdrop-filter: blur(16px);
@@ -1109,12 +1379,12 @@
   color: var(--text-primary);
   background: var(--bg-tertiary);
   border: 2px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--radius);
   outline: none;
 }
 
 .subs-search-input:focus {
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
 }
 
 .subs-list {
@@ -1130,7 +1400,7 @@
   padding: 12px 16px;
   font-size: 22px;
   color: var(--text-secondary);
-  border-radius: 6px;
+  border-radius: calc(var(--radius) * 0.75);
   margin-bottom: 4px;
   cursor: pointer;
 }
@@ -1192,8 +1462,8 @@
   pointer-events: auto;
   min-width: 360px;
   padding: 32px 40px;
-  border-radius: 12px;
-  background: rgba(30, 30, 50, 0.75);
+  border-radius: calc(var(--radius) * 1.5);
+  background: var(--overlay-bg);
   backdrop-filter: blur(16px);
   border: 1px solid rgba(255, 255, 255, 0.1);
   color: var(--text-primary);
@@ -1233,6 +1503,6 @@
 .subs-offset-reset.focused,
 .subs-offset-reset:hover {
   background: var(--accent-dim);
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
   color: #fff;
 }

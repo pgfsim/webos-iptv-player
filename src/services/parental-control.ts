@@ -6,6 +6,7 @@ import type {
   LiveGroupTarget,
   ParentalAccessDecision,
   ParentalAccessRequest,
+  ParentalAiVerdict,
   ParentalControlConfig,
   ParentalPinThrottle,
   ParentalItemTarget,
@@ -21,6 +22,7 @@ import type {
 } from '../types';
 import { CONFIG } from '../config';
 import type { CatalogConcealment } from '../utils/catalog-concealment';
+import { LIVE_GROUP_SEPARATOR } from '../utils/live-protection';
 import { StorageService } from './storage-service';
 import { createParentalPin, verifyParentalPin } from './parental-pin';
 import { channelKey } from '../utils/channel';
@@ -47,11 +49,36 @@ function emptyConfig(): ParentalControlConfig {
     groupRules: {},
     itemRules: {},
     approvedSources: [],
+    dismissedSuggestions: [],
+    aiSuggestions: {},
   };
+}
+
+const AI_VERDICTS: readonly ParentalAiVerdict[] = ['adult-high', 'adult-low', 'mature-high', 'mature-low'];
+
+// Older configs lack the suggestion fields; nothing to report, they start empty.
+function withSuggestionFields(config: ParentalControlConfig): ParentalControlConfig {
+  const dismissed = Array.isArray(config.dismissedSuggestions)
+    ? config.dismissedSuggestions.filter(key => typeof key === 'string')
+    : [];
+  const ai: Record<string, ParentalAiVerdict> = {};
+  const stored = config.aiSuggestions && typeof config.aiSuggestions === 'object' ? config.aiSuggestions : {};
+  Object.keys(stored).forEach((key) => {
+    if (AI_VERDICTS.indexOf(stored[key]) >= 0) ai[key] = stored[key];
+  });
+  return { ...config, dismissedSuggestions: dismissed, aiSuggestions: ai };
 }
 
 function part(value: string): string {
   return encodeURIComponent(value);
+}
+
+/** Live channel rules: channels by key, groups as playlist id and group key. */
+export interface LiveProtectionRules {
+  allowedKeys: string[];
+  protectedKeys: string[];
+  lockedGroups: string[];
+  approvedPlaylists: string[];
 }
 
 export type ParentalSourceKind = 'live' | 'vod' | 'series';
@@ -218,6 +245,8 @@ function validThrottle(value: ParentalPinThrottle | null): ParentalPinThrottle {
     : emptyThrottle();
 }
 
+type LockListener = (concealmentChanged: boolean, uploadChanged: boolean) => void;
+
 class ParentalControlServiceImpl {
   private config = emptyConfig();
   private challengeHandler: ChallengeHandler | null = null;
@@ -227,11 +256,13 @@ class ParentalControlServiceImpl {
   private throttle: ParentalPinThrottle = emptyThrottle();
   private revealAll = false;
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
-  private listeners = new Set<(concealmentChanged: boolean) => void>();
+  private listeners = new Set<LockListener>();
   private concealKey = '';
   private badgeKey = '';
   private ruleTables: [object, object] | null = null;
   private ruleRevision = 0;
+  private suggestionTables: [object, object] | null = null;
+  private suggestionRevision = 0;
 
   reload(): void {
     const stored = StorageService.getParentalControl();
@@ -241,7 +272,7 @@ class ParentalControlServiceImpl {
       fixes.push(`version-reset:${String(stored.version)}`);
     }
     this.config = stored?.version === CONFIG.PARENTAL_CONTROL_VERSION
-      ? stored
+      ? withSuggestionFields(stored)
       : emptyConfig();
     // Off means no PIN; drop one left by an older build so it can't be forgotten.
     if (!this.config.enabled && this.config.pin) {
@@ -258,6 +289,7 @@ class ParentalControlServiceImpl {
       this.config = { ...this.config, unlockDuration: '5-minutes' };
       fixes.push('duration-raised');
     }
+    if (this.pruneSuggestions(StorageService.getPlaylists())) fixes.push('suggestions-pruned');
     if (fixes.length) {
       log.warn('Parental config repaired on load', 'event=parental.config.repaired',
         `fixes=${fixes.join(',')}`);
@@ -292,6 +324,8 @@ class ParentalControlServiceImpl {
       `itemProtect=${itemValues.filter(value => value === 'protect').length}`,
       `itemAllow=${itemValues.filter(value => value === 'allow').length}`,
       `approved=${this.config.approvedSources.length}`,
+      `dismissed=${this.config.dismissedSuggestions.length}`,
+      `aiFlagged=${Object.keys(this.config.aiSuggestions).length}`,
       `unreviewed=${current.filter(key => this.config.approvedSources.indexOf(key) < 0).join(',') || 'none'}`,
       `failures=${this.throttle.failures}`,
       `lockouts=${this.throttle.lockouts}`,
@@ -303,9 +337,8 @@ class ParentalControlServiceImpl {
     log.info('Parental state', 'event=parental.state', `trigger=${trigger}`, ...this.diagnostics());
   }
 
-  // Fires when lock badges or concealment may have changed. The flag is true
-  // only when what is hidden changed, so callers can skip rebuilding lists.
-  subscribe(listener: (concealmentChanged: boolean) => void): () => void {
+  // An upload can relock a source before its new channels arrive.
+  subscribe(listener: LockListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
@@ -376,7 +409,41 @@ class ParentalControlServiceImpl {
   // isConcealed for every item of one catalog, as rules the worker can apply;
   // null when nothing is concealed.
   catalogConcealment(kind: 'vod' | 'series', accountId: string): CatalogConcealment | null {
-    if (!this.concealing) return null;
+    return this.concealing ? this.catalogRules(kind, accountId) : null;
+  }
+
+  // protects() for every item of one catalog, whatever the session or
+  // conceal mode; null when parental controls are off.
+  catalogProtection(kind: 'vod' | 'series', accountId: string): CatalogConcealment | null {
+    return this.enabled ? this.catalogRules(kind, accountId) : null;
+  }
+
+  // protects() for every live channel, by channel key and group; null when
+  // parental controls are off.
+  liveProtection(): LiveProtectionRules | null {
+    if (!this.enabled) return null;
+    const channelPrefix = 'live-channel|';
+    const allowedKeys: string[] = [];
+    const protectedKeys: string[] = [];
+    for (const key of Object.keys(this.config.itemRules)) {
+      if (!key.startsWith(channelPrefix)) continue;
+      const channel = decodeURIComponent(key.slice(channelPrefix.length));
+      if (this.config.itemRules[key] === 'allow') allowedKeys.push(channel);
+      else if (this.config.itemRules[key] === 'protect') protectedKeys.push(channel);
+    }
+    const lockedGroups: string[] = [];
+    for (const key of Object.keys(this.config.groupRules)) {
+      const parts = key.split('|');
+      if (parts[0] !== 'live-group' || parts.length !== 3 || this.config.groupRules[key] !== 'protect') continue;
+      lockedGroups.push(`${decodeURIComponent(parts[1])}${LIVE_GROUP_SEPARATOR}${decodeURIComponent(parts[2])}`);
+    }
+    const approvedPlaylists = this.config.approvedSources
+      .filter(key => key.startsWith('live|'))
+      .map(key => decodeURIComponent(key.slice('live|'.length)));
+    return { allowedKeys, protectedKeys, lockedGroups, approvedPlaylists };
+  }
+
+  private catalogRules(kind: 'vod' | 'series', accountId: string): CatalogConcealment {
     const category = kind === 'vod' ? 'vod-category' : 'series-category';
     const categoryPrefix = `${category}|${part(accountId)}|`;
     const itemPrefix = `${kind === 'vod' ? 'vod-item' : 'series-item'}|${part(accountId)}|`;
@@ -434,13 +501,16 @@ class ParentalControlServiceImpl {
   // A source whose address, account, or uploaded file changed is locked again
   // until the parent reviews it, like a newly added one.
   reviewChangedSources(previous: PlaylistEntry[], next: PlaylistEntry[]): void {
+    if (this.pruneSuggestions(next)) this.persist('suggestions-pruned');
     if (!this.enabled) return;
     const changes: string[] = [];
     const revoked = new Set<string>();
+    let uploadChanged = false;
     for (const entry of next) {
       const before = previous.find(item => item.id === entry.id);
       const change = before ? sourceContentChange(before, entry) : null;
       if (!change) continue;
+      if (change === 'revision') uploadChanged = true;
       changes.push(`${part(entry.id)}:${change}`);
       for (const kind of ['live', 'vod', 'series'] as const) revoked.add(sourceKey(kind, entry.id));
     }
@@ -452,7 +522,24 @@ class ParentalControlServiceImpl {
       return;
     }
     this.config = { ...this.config, approvedSources };
-    this.persist('sources-relocked', `changes=${changes.join(',')}`);
+    this.saveConfig('sources-relocked', `changes=${changes.join(',')}`);
+    this.notify(uploadChanged);
+  }
+
+  // Drops dismissals and AI verdicts of removed sources; a target key's second
+  // part is its playlist or account id.
+  private pruneSuggestions(sources: PlaylistEntry[]): boolean {
+    const ids = sources.map(entry => part(entry.id));
+    const kept = (key: string) => ids.indexOf(key.split('|')[1]) >= 0;
+    const dismissedSuggestions = this.config.dismissedSuggestions.filter(kept);
+    const aiSuggestions: Record<string, ParentalAiVerdict> = {};
+    Object.keys(this.config.aiSuggestions).forEach((key) => {
+      if (kept(key)) aiSuggestions[key] = this.config.aiSuggestions[key];
+    });
+    if (dismissedSuggestions.length === this.config.dismissedSuggestions.length
+      && Object.keys(aiSuggestions).length === Object.keys(this.config.aiSuggestions).length) return false;
+    this.config = { ...this.config, dismissedSuggestions, aiSuggestions };
+    return true;
   }
 
   private withApproved(key: string): string[] {
@@ -578,6 +665,11 @@ class ParentalControlServiceImpl {
       `intent=${request.intent}`, `target=${parentalTargetKey(request.target)}`,
       `parents=${request.parents.map(parentalTargetKey).join(',') || 'none'}`,
       `conceal=${this.config.concealMode}`, ...extra);
+  }
+
+  // What a shown PIN prompt will run once the PIN is entered, if anything.
+  pendingRequest(): ParentalAccessRequest | null {
+    return this.pending?.request ?? null;
   }
 
   cancelChallenge(): void {
@@ -763,6 +855,11 @@ class ParentalControlServiceImpl {
     this.persist('group-rule', `target=${key}`, `locked=${String(protectedValue)}`);
   }
 
+  // Replaced, never mutated, on an approval or a re-lock.
+  get approvedSources(): readonly string[] {
+    return this.config.approvedSources;
+  }
+
   // Rule tables are replaced, never mutated, so identity marks a change.
   get rulesRevision(): number {
     const tables = this.ruleTables;
@@ -771,6 +868,16 @@ class ParentalControlServiceImpl {
       this.ruleRevision++;
     }
     return this.ruleRevision;
+  }
+
+  // Like rulesRevision, for the dismissed and AI suggestions.
+  get suggestionsRevision(): number {
+    const tables = this.suggestionTables;
+    if (!tables || tables[0] !== this.config.dismissedSuggestions || tables[1] !== this.config.aiSuggestions) {
+      this.suggestionTables = [this.config.dismissedSuggestions, this.config.aiSuggestions];
+      this.suggestionRevision++;
+    }
+    return this.suggestionRevision;
   }
 
   groupRuleKeys(): string[] {
@@ -825,8 +932,40 @@ class ParentalControlServiceImpl {
   }
 
   clearRules(): void {
-    this.config = { ...this.config, groupRules: {}, itemRules: {}, approvedSources: currentSourceKeys() };
+    this.config = {
+      ...this.config,
+      groupRules: {},
+      itemRules: {},
+      approvedSources: currentSourceKeys(),
+      dismissedSuggestions: [],
+      aiSuggestions: {},
+    };
     this.persist('rules-cleared');
+  }
+
+  suggestionDismissed(key: string): boolean {
+    return this.config.dismissedSuggestions.indexOf(key) >= 0;
+  }
+
+  setSuggestionsDismissed(keys: string[], dismissed: boolean): void {
+    const set = this.config.dismissedSuggestions.filter(key => keys.indexOf(key) < 0);
+    if (dismissed) set.push(...keys);
+    this.config = { ...this.config, dismissedSuggestions: set };
+    this.persist('suggestions-dismissed', `count=${keys.length}`, `dismissed=${String(dismissed)}`);
+  }
+
+  aiSuggestion(key: string): ParentalAiVerdict | null {
+    return this.config.aiSuggestions[key] ?? null;
+  }
+
+  // Replaces the verdicts for the groups the AI checked: a flagged group gets
+  // its verdict, any other checked group loses an older one.
+  setAiSuggestions(checked: string[], flagged: Record<string, ParentalAiVerdict>): void {
+    const aiSuggestions = { ...this.config.aiSuggestions };
+    for (const key of checked) delete aiSuggestions[key];
+    Object.keys(flagged).forEach((key) => { aiSuggestions[key] = flagged[key]; });
+    this.config = { ...this.config, aiSuggestions };
+    this.persist('ai-suggestions', `checked=${checked.length}`, `flagged=${Object.keys(flagged).length}`);
   }
 
   setGroupsProtected(
@@ -942,7 +1081,7 @@ class ParentalControlServiceImpl {
     this.expiryTimer = null;
   }
 
-  private notify(): void {
+  private notify(uploadChanged = false): void {
     const rules = `${JSON.stringify(this.config.groupRules)}|${
       JSON.stringify(this.config.itemRules)}|${this.config.approvedSources.join(',')}`;
     const key = this.concealing ? `${this.config.concealMode}|${rules}` : '';
@@ -956,10 +1095,15 @@ class ParentalControlServiceImpl {
       `unlocked=${String(this.enabled && this.isUnlocked())}`, `listeners=${this.listeners.size}`);
     this.concealKey = key;
     this.badgeKey = badges;
-    this.listeners.forEach(listener => listener(concealmentChanged));
+    this.listeners.forEach(listener => listener(concealmentChanged, uploadChanged));
   }
 
   private persist(op: string, ...extra: string[]): void {
+    this.saveConfig(op, ...extra);
+    this.notify();
+  }
+
+  private saveConfig(op: string, ...extra: string[]): void {
     StorageService.setParentalControl(this.config);
     log.info('Parental config changed', 'event=parental.config.changed', `op=${op}`, ...extra,
       `enabled=${String(this.enabled)}`, `conceal=${this.config.concealMode}`,
@@ -967,7 +1111,6 @@ class ParentalControlServiceImpl {
       `groupRules=${Object.keys(this.config.groupRules).length}`,
       `itemRules=${Object.keys(this.config.itemRules).length}`,
       `approved=${this.config.approvedSources.length}`);
-    this.notify();
   }
 }
 

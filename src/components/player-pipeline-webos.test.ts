@@ -2,6 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PlayerPipelineOptions } from './player-pipeline';
+import type { QualityRule } from '../utils/video-quality';
 import { CONFIG } from '../config';
 
 const cacheMocks = vi.hoisted(() => ({
@@ -29,7 +30,7 @@ const luna = vi.hoisted(() => ({
   sessions: [] as Array<{
     uri: string;
     headers: Record<string, string>;
-    onFallback: (reason: string, code: number, stage?: string) => void;
+    onFallback: (reason: string, code: number, stage?: string, unsupported?: boolean) => void;
     playReadyClientId?: string;
     onStarted?: () => void;
     onPlaybackError?: (code: number) => boolean;
@@ -72,6 +73,7 @@ function callbacks(): PlayerPipelineOptions {
     mediaState: () => '',
     isCatchup: () => false,
     headerPlayback: () => 'luna',
+    qualityRule: () => ({ kind: 'auto' }),
     onError: vi.fn(),
     onAudioTracksUpdated: vi.fn(),
     onSubtitleTracksUpdated: vi.fn(),
@@ -85,6 +87,64 @@ function videoElement(): HTMLVideoElement {
   vi.spyOn(video, 'play').mockResolvedValue();
   vi.spyOn(video, 'load').mockImplementation(() => {});
   return video;
+}
+
+type ShakaFilter = (type: number, request: { headers: Record<string, string>; uris?: string[] }) => void;
+
+// A Shaka stand-in that keeps its request filters, loads, and error listener.
+function stubShaka() {
+  const filters: ShakaFilter[] = [];
+  const listeners: Record<string, (event: Event) => void> = {};
+  const configs: Array<Record<string, unknown>> = [];
+  const load = vi.fn<(url: string) => Promise<void>>().mockResolvedValue(undefined);
+  class Player {
+    addEventListener(type: string, listener: (event: Event) => void): void {
+      listeners[type] = listener;
+    }
+    attach(): Promise<void> {
+      return Promise.resolve();
+    }
+    configure(config: Record<string, unknown>): boolean {
+      configs.push(config);
+      return true;
+    }
+    destroy(): Promise<void> {
+      return Promise.resolve();
+    }
+    getAudioTracks(): [] {
+      return [];
+    }
+    getNetworkingEngine(): { registerRequestFilter: (filter: ShakaFilter) => void } {
+      return { registerRequestFilter: filter => { filters.push(filter); } };
+    }
+    getTextTracks(): [] {
+      return [];
+    }
+    getVariantTracks(): [] {
+      return [];
+    }
+    load = load;
+    selectAudioTrack(): void {}
+    selectTextTrack(): void {}
+  }
+  vi.stubGlobal('__shaka', {
+    Player,
+    net: { NetworkingEngine: { RequestType: { MANIFEST: 0, SEGMENT: 1, LICENSE: 2 } } },
+    util: { Error: { Severity: { CRITICAL: 2 } } },
+  });
+  return {
+    load,
+    configs,
+    // The headers the filters put on one request of a type.
+    send(type: number, uri: string): Record<string, string> {
+      const request = { headers: {} as Record<string, string>, uris: [uri] };
+      for (const filter of filters) filter(type, request);
+      return request.headers;
+    },
+    error(detail: Record<string, unknown>): void {
+      listeners.error?.(new CustomEvent('error', { detail }));
+    },
+  };
 }
 
 describe('PlayerPipeline webOS stream MIME cache', () => {
@@ -114,6 +174,45 @@ describe('PlayerPipeline webOS stream MIME cache', () => {
       expect(video.play).toHaveBeenCalledOnce();
     },
   );
+
+  it.each([
+    ['a probed', null],
+    ['a cached', 'video/x-matroska'],
+  ])('omits the source type for %s Matroska Content-Type', async (_label, cached) => {
+    cacheMocks.getCachedStreamMime.mockResolvedValue(cached);
+    cacheMocks.setCachedStreamMime.mockResolvedValue(undefined);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      new Response('', { headers: { 'content-type': 'video/x-matroska' } }),
+    ));
+    const { PlayerPipeline } = await import('./player-pipeline');
+    const pipeline = new PlayerPipeline(callbacks());
+    const video = videoElement();
+    pipeline.setVideoElement(video);
+
+    pipeline.load('http://host/movies/m1.mkv', null);
+
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
+    const source = video.querySelector('source');
+    expect(source?.src).toBe('http://host/movies/m1.mkv');
+    expect(source?.hasAttribute('type')).toBe(false);
+  });
+
+  it('keeps the source type for a probed MP4 Content-Type', async () => {
+    cacheMocks.getCachedStreamMime.mockResolvedValue(null);
+    cacheMocks.setCachedStreamMime.mockResolvedValue(undefined);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      new Response('', { headers: { 'content-type': 'video/mp4' } }),
+    ));
+    const { PlayerPipeline } = await import('./player-pipeline');
+    const pipeline = new PlayerPipeline(callbacks());
+    const video = videoElement();
+    pipeline.setVideoElement(video);
+
+    pipeline.load('http://host/movies/m1.mp4', null);
+
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
+    expect(video.querySelector('source')?.getAttribute('type')).toBe('video/mp4');
+  });
 
   it('plays an ambiguous route from the IndexedDB MIME cache without probing', async () => {
     cacheMocks.getCachedStreamMime.mockResolvedValue('video/mp2t');
@@ -170,6 +269,155 @@ describe('PlayerPipeline webOS stream MIME cache', () => {
 
     expect(video.querySelector('source')?.src).toBe('http://host/live/ch2.ts');
     expect(video.play).toHaveBeenCalledOnce();
+  });
+});
+
+describe('PlayerPipeline webOS TS transport', () => {
+  const WEBOS_26 = 'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 '
+    + '(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 WebAppManager';
+  const PLEX_TYPE = `video/mp2t;mediaOption=${encodeURIComponent('{"mediaTransportType":"PLEX"}')}`;
+
+  let logs: string[];
+
+  beforeEach(() => {
+    vi.resetModules();
+    cacheMocks.getCachedStreamMime.mockReset();
+    cacheMocks.setCachedStreamMime.mockReset();
+    logs = [];
+    const record = (...args: unknown[]) => { logs.push(args.join(' ')); };
+    vi.spyOn(console, 'log').mockImplementation(record);
+    vi.spyOn(console, 'info').mockImplementation(record);
+    vi.spyOn(console, 'warn').mockImplementation(record);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  async function tsPipeline(userAgent = WEBOS_26) {
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: userAgent });
+    const { PlayerPipeline } = await import('./player-pipeline');
+    const pipeline = new PlayerPipeline(callbacks());
+    const video = videoElement();
+    pipeline.setVideoElement(video);
+    const type = () => video.querySelector('source')?.getAttribute('type') ?? null;
+    return { pipeline, video, type };
+  }
+
+  it('keeps URI for TS on webOS 26 by default', async () => {
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+    expect(type()).toBe('video/mp2t');
+    pipeline.load('http://host/movie/m1.ts', null, { direct: true });
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('plays a single-connection channel\'s TS over PLEX', async () => {
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null, { singleConnection: true });
+    expect(type()).toBe(PLEX_TYPE);
+    expect(logs.join('\n')).toContain('event=playback.ts.plex');
+    expect(logs.join('\n')).toContain('reason=single_connection');
+  });
+
+  it('plays a single-connection TS route probed by Content-Type over PLEX', async () => {
+    cacheMocks.getCachedStreamMime.mockResolvedValue(null);
+    cacheMocks.setCachedStreamMime.mockResolvedValue(undefined);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      new Response('', { headers: { 'content-type': 'video/mp2t' } }),
+    ));
+    const { pipeline, video, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1', null, { singleConnection: true });
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
+    expect(type()).toBe(PLEX_TYPE);
+  });
+
+  it('keeps the plain TS type before webOS 26', async () => {
+    const { pipeline, type } = await tsPipeline(WEBOS_26.replace('Chrome/132', 'Chrome/120'));
+    pipeline.load('http://host/live/ch1.ts', null, { singleConnection: true });
+    expect(type()).toBe('video/mp2t');
+    expect(pipeline.retryTsOnPlex()).toBe(false);
+  });
+
+  it('replays a URI TS that never started over PLEX, keeping its route once PLEX plays', async () => {
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+
+    expect(pipeline.retryTsOnPlex()).toBe(true);
+    expect(type()).toBe(PLEX_TYPE);
+    expect(logs.join('\n')).toContain('reason=startup');
+    expect(pipeline.retryTsOnPlex()).toBe(false);
+    pipeline.notePlaying();
+    expect(logs.join('\n')).toContain('event=playback.ts.plex.route');
+
+    pipeline.load('http://host/live/ch2.ts', null);
+    expect(type()).toBe(PLEX_TYPE);
+    expect(logs.join('\n')).toContain('reason=route');
+    pipeline.load('http://other/live/ch1.ts', null);
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('keeps URI for a route whose PLEX replay did not play either', async () => {
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+    pipeline.retryTsOnPlex();
+
+    pipeline.load('http://host/live/ch2.ts', null);
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('does not replay a TS that already started', async () => {
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+    pipeline.notePlaying();
+    expect(pipeline.retryTsOnPlex()).toBe(false);
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('reloads a URI TS that ended soon after it started over PLEX', async () => {
+    vi.useFakeTimers();
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+    pipeline.notePlaying();
+    vi.advanceTimersByTime(CONFIG.PLAYER.TS_EARLY_END_MS - 1000);
+    expect(pipeline.noteTsFailure()).toBe(true);
+    expect(logs.join('\n')).toContain('reason=early_end');
+
+    pipeline.load('http://host/live/ch1.ts', null, { reload: true });
+    expect(type()).toBe(PLEX_TYPE);
+    // The trial did not play, so the route stays on URI.
+    pipeline.load('http://host/live/ch1.ts', null, { reload: true });
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('leaves an early end\'s PLEX trial to its reload, not to another channel', async () => {
+    vi.useFakeTimers();
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+    pipeline.notePlaying();
+    pipeline.noteTsFailure();
+
+    pipeline.load('http://host/live/ch2.ts', null);
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('keeps URI when a TS fails long after it started', async () => {
+    vi.useFakeTimers();
+    const { pipeline, type } = await tsPipeline();
+    pipeline.load('http://host/live/ch1.ts', null);
+    pipeline.notePlaying();
+    vi.advanceTimersByTime(CONFIG.PLAYER.TS_EARLY_END_MS + 1000);
+    expect(pipeline.noteTsFailure()).toBe(false);
+
+    pipeline.load('http://host/live/ch1.ts', null, { reload: true });
+    expect(type()).toBe('video/mp2t');
+  });
+
+  it('does not replay a load that is not TS', async () => {
+    const { pipeline } = await tsPipeline();
+    pipeline.load('http://host/movie/m1.mp4', null, { direct: true });
+    expect(pipeline.retryTsOnPlex()).toBe(false);
   });
 });
 
@@ -557,8 +805,10 @@ describe('PlayerPipeline webOS DASH', () => {
   it('omits the type attribute when the bare source spelling is selected', async () => {
     vi.stubGlobal('fetch', vi.fn());
     const { CONFIG } = await import('../config');
-    const previous = CONFIG.PLAYER.DASH_SOURCE;
-    CONFIG.PLAYER.DASH_SOURCE = 'bare';
+    // CONFIG is deeply readonly; this test flips the source spelling it reads.
+    const player: { DASH_SOURCE: typeof CONFIG.PLAYER.DASH_SOURCE } = CONFIG.PLAYER;
+    const previous = player.DASH_SOURCE;
+    player.DASH_SOURCE = 'bare';
     try {
       const video = videoElement();
       const pipeline = await pipelineFor(video);
@@ -568,7 +818,7 @@ describe('PlayerPipeline webOS DASH', () => {
       await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
       expect(video.querySelector('source')?.getAttribute('type')).toBeNull();
     } finally {
-      CONFIG.PLAYER.DASH_SOURCE = previous;
+      player.DASH_SOURCE = previous;
     }
   });
 });
@@ -650,6 +900,7 @@ describe('PlayerPipeline webOS Luna routing', () => {
       subtitles: [expect.objectContaining({ name: 'l1' })],
       closedCaptions: [expect.objectContaining({ instreamId: 'CC1' })],
       variants: [],
+      qualityTiers: expect.any(Array),
       masterUrl: 'http://host/a.m3u8',
     });
     expect(pipeline.isLunaActive()).toBe(true);
@@ -732,7 +983,7 @@ describe('PlayerPipeline webOS Luna routing', () => {
 
       await vi.waitFor(() => expect(pipeline.opts.onManifest).toHaveBeenCalledOnce());
       expect(pipeline.opts.onManifest).toHaveBeenCalledWith(
-        { audio: [], subtitles: [], closedCaptions: [], variants: [], masterUrl: '' });
+        { audio: [], subtitles: [], closedCaptions: [], variants: [], qualityTiers: [], masterUrl: '' });
       expect(serviceLogs()).toEqual([expect.stringContaining(
         `event=playback.luna.manifest.service load=1 outcome=failed reason=${reason} page=http_403`)]);
       expect(logs.filter(line => line.includes('event=subtitles.luna.unavailable')))
@@ -826,7 +1077,7 @@ describe('PlayerPipeline webOS Luna routing', () => {
     expect(logs.join('\n')).not.toContain('http://host/');
     // Settled empty, so Luna audio labels stop waiting for names.
     expect(pipeline.opts.onManifest).toHaveBeenCalledExactlyOnceWith(
-      { audio: [], subtitles: [], closedCaptions: [], variants: [], masterUrl: '' });
+      { audio: [], subtitles: [], closedCaptions: [], variants: [], qualityTiers: [], masterUrl: '' });
     expect(pipeline.opts.onError).not.toHaveBeenCalled();
     expect(pipeline.isLunaActive()).toBe(true);
   });
@@ -1290,6 +1541,25 @@ describe('PlayerPipeline webOS Luna routing', () => {
       expect(logs.join('\n')).toMatch(/event=playback\.proxy\.opened load=1 format=dash/);
     });
 
+    it('leaves a proxied ClearKey MPD\'s headers to the proxy', async () => {
+      const shaka = stubShaka();
+      const pipeline = await proxyPipeline();
+      const proxiedMpd = `http://127.0.0.1:1/p/${TOKEN}/http/host/a.mpd`;
+
+      pipeline.load('http://host/a.mpd', {
+        'inputstream.adaptive.drm_legacy':
+          'org.w3.clearkey|00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100',
+      }, { headers: { 'X-Some-Token': 'abc123' } });
+      await vi.waitFor(() => expect(opened).toHaveLength(1));
+      expect(proxyService.openStreamProxy).toHaveBeenCalledWith('http://host/a.mpd',
+        expect.objectContaining({ 'X-Some-Token': 'abc123' }));
+      opened[0]({ ok: true, url: proxiedMpd, token: TOKEN });
+
+      await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith(proxiedMpd));
+      expect(shaka.send(0, proxiedMpd)).toEqual({});
+      expect(logs.join('\n')).not.toContain('event=playback.dash.headers');
+    });
+
     it('opens the proxy first for a stream Media service cannot play, and never plays it without its Referer', async () => {
       const video = videoElement();
       const pipeline = await proxyPipeline(video);
@@ -1302,6 +1572,42 @@ describe('PlayerPipeline webOS Luna routing', () => {
       expect(logs.join('\n')).toContain('event=playback.proxy.failed load=1 reason=timeout fallback=none');
       expect(video.querySelector('source')).toBeNull();
       expect(pipeline.escalate()).toBe(false);
+    });
+
+    it('keys a proxied TS\'s PLEX route by the channel\'s URL, not the proxy\'s', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true, value: WEBOS_25.replace('Chrome/120', 'Chrome/132'),
+      });
+      const plex = `video/mp2t;mediaOption=${encodeURIComponent('{"mediaTransportType":"PLEX"}')}`;
+      const video = videoElement();
+      const pipeline = await proxyPipeline(video);
+      const play = async (url: string, proxied: string, index: number) => {
+        pipeline.load(url, null, { headers: REFERER });
+        opened[index]({ ok: true, url: proxied, token: TOKEN });
+        await vi.waitFor(() => expect(video.querySelector('source')?.src).toBe(proxied));
+        return video.querySelector('source')?.getAttribute('type');
+      };
+
+      const proxied = (path: string) => `http://127.0.0.1:1/p/${TOKEN}/http/${path}`;
+      expect(await play('http://host/live/a.ts', proxied('host/live/a.ts'), 0)).toBe('video/mp2t');
+      expect(pipeline.retryTsOnPlex()).toBe(true);
+      pipeline.notePlaying();
+
+      expect(await play('http://other/live/b.ts', proxied('other/live/b.ts'), 1)).toBe('video/mp2t');
+      expect(await play('http://host/live/c.ts', proxied('host/live/c.ts'), 2)).toBe(plex);
+    });
+
+    it('does not replay a failed element step over PLEX while the proxy opens', async () => {
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true, value: WEBOS_25.replace('Chrome/120', 'Chrome/132'),
+      });
+      const video = videoElement();
+      const pipeline = await proxyPipeline(video);
+      pipeline.load('http://host/live/a.ts', null, { headers: { 'User-Agent': 'ua1' } });
+      expect(video.querySelector('source')?.getAttribute('type')).toBe('video/mp2t');
+
+      expect(pipeline.escalate()).toBe(true);
+      expect(pipeline.retryTsOnPlex()).toBe(false);
     });
 
     it('names no next step when the proxy was the last one', async () => {
@@ -2118,6 +2424,196 @@ describe('PlayerPipeline webOS Luna routing', () => {
       expect(pipeline.isMseActive()).toBe(true);
     });
 
+    describe('channel headers on Shaka', () => {
+      const CLEARKEY = {
+        'inputstream.adaptive.drm_legacy':
+          'org.w3.clearkey|00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100',
+      };
+      const HEADERS = { 'X-Some-Token': 'abc123', Authorization: 'Bearer t1', Referer: 'http://host/' };
+      const SENT = { 'X-Some-Token': 'abc123', Authorization: 'Bearer t1' };
+
+      it('sends the headers a script may set on manifest and segment requests, never on the license', async () => {
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+
+        pipeline.load('http://host/a.mpd', CLEARKEY, { headers: HEADERS });
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith('http://host/a.mpd'));
+        expect(shaka.send(0, 'http://host/a.mpd')).toEqual(SENT);
+        expect(shaka.send(1, 'http://host/v1/1.m4s')).toEqual(SENT);
+        // A segment on another server gets the token, not the credential.
+        expect(shaka.send(1, 'http://other/v1/1.m4s')).toEqual({ 'X-Some-Token': 'abc123' });
+        expect(shaka.send(2, 'http://host/a.mpd')).toEqual({});
+        // The app's own MPD read sends them too.
+        expect(fetch).toHaveBeenCalledWith('http://host/a.mpd', expect.objectContaining({ headers: SENT }));
+        const text = logs.join('\n');
+        expect(text).toContain('event=playback.luna.skipped load=1 reason=drm_mse headers=referer,authorization,other');
+        expect(text).toContain('event=playback.dash.headers load=1 sent=authorization,other withheld=referer');
+        expect(text).not.toContain('abc123');
+        expect(text).not.toContain('Bearer');
+      });
+
+      it('names the headers sent and the refused request when Shaka fails', async () => {
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+        pipeline.load('http://host/a.mpd', CLEARKEY, { headers: HEADERS });
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalled());
+
+        shaka.error({ severity: 2, category: 1, code: 1001, data: ['http://host/a.mpd', 403, 'denied', {}, 0] });
+
+        expect(logs.join('\n')).toContain(
+          'event=playback.dash.error load=1 category=1 code=1001 status=403 request=manifest headers=authorization,other');
+        expect(pipeline.opts.onError).toHaveBeenCalledOnce();
+        expect(logs.filter(line => line.includes('event=playback.dash.error')).join('\n'))
+          .not.toContain('http://host/');
+      });
+
+      it('names a refused license request without the channel headers it never carried', async () => {
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+        pipeline.load('http://host/a.mpd', CLEARKEY, { headers: HEADERS });
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalled());
+
+        shaka.error({
+          severity: 2, category: 6, code: 6007,
+          data: [{ category: 1, code: 1001, data: ['http://host/license', 401, 'denied', {}, 2] }],
+        });
+
+        const line = logs.find(text => text.includes('event=playback.dash.error')) ?? '';
+        expect(line).toContain('category=6 code=6007 status=401 request=license');
+        expect(line).not.toContain('headers=');
+        expect(line).not.toContain('http://host/');
+      });
+
+      it('sends no channel header with HTTP headers off', async () => {
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+        pipeline.opts.headerPlayback = () => 'off';
+
+        pipeline.load('http://host/a.mpd', CLEARKEY, { headers: HEADERS });
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith('http://host/a.mpd'));
+        expect(shaka.send(0, 'http://host/a.mpd')).toEqual({});
+        expect(logs.join('\n')).not.toContain('event=playback.dash.headers');
+      });
+
+      it('logs a channel whose only headers a script cannot set', async () => {
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+
+        pipeline.load('http://host/a.mpd', CLEARKEY, { headers: REFERER });
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalled());
+        expect(shaka.send(0, 'http://host/a.mpd')).toEqual({});
+        expect(logs.join('\n')).toContain('event=playback.dash.headers load=1 sent=none withheld=referer');
+      });
+    });
+
+    describe('a ClearKey license server the MPD does not name', () => {
+      const KID = '00112233445566778899aabbccddeeff';
+      const KEY = 'ffeeddccbbaa99887766554433221100';
+      const SERVER = {
+        'inputstream.adaptive.drm_legacy': 'org.w3.clearkey|http://host/license|X-Some-Token=abc123',
+      };
+      const protectedMpd = (scheme: string) => mpd(scheme).replace('<MPD ',
+        '<MPD xmlns:cenc="urn:mpeg:cenc:2013" ').replace('<AdaptationSet contentType="video" mimeType="video/mp4">',
+        '<AdaptationSet contentType="video" mimeType="video/mp4"><ContentProtection'
+          + ' schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"'
+          + ' cenc:default_KID="00112233-4455-6677-8899-aabbccddeeff"/>');
+      let license: Response;
+      let licenseBodies: string[];
+
+      beforeEach(() => {
+        license = new Response(JSON.stringify({
+          keys: [{ kty: 'oct', kid: 'ABEiM0RVZneImaq7zN3u_w', k: '_-7dzLuqmYh3ZlVEMyIRAA' }], type: 'temporary',
+        }));
+        licenseBodies = [];
+      });
+
+      function serve(manifest: string): void {
+        vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+          if (url !== 'http://host/license') return new Response(manifest);
+          licenseBodies.push(String(init?.body));
+          return license;
+        }));
+      }
+
+      it('asks the server for the MPD\'s key IDs and plays with the keys', async () => {
+        serve(protectedMpd(PLAYREADY_SCHEME));
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+
+        pipeline.load('http://host/a.mpd', SERVER);
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith('http://host/a.mpd'));
+        expect(licenseBodies.map(body => JSON.parse(body))).toEqual([
+          { kids: ['ABEiM0RVZneImaq7zN3u_w'], type: 'temporary' },
+        ]);
+        expect(shaka.configs[0].drm).toEqual({
+          preferredKeySystems: ['org.w3.clearkey'], servers: {}, clearKeys: { [KID]: KEY },
+        });
+        const text = logs.join('\n');
+        expect(text).toContain('event=playback.dash.clearkey.keys load=1 outcome=ok kids=1 keys=1');
+        expect(text).not.toContain(KEY);
+        expect(text).not.toContain('_-7dzLuqmYh3ZlVEMyIRAA');
+      });
+
+      it('leaves Shaka the server when the request fails', async () => {
+        serve(protectedMpd(WIDEVINE_SCHEME));
+        license = new Response('denied', { status: 403 });
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+
+        pipeline.load('http://host/a.mpd', SERVER);
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith('http://host/a.mpd'));
+        expect(shaka.configs[0].drm).toEqual({
+          preferredKeySystems: ['org.w3.clearkey'], servers: { 'org.w3.clearkey': 'http://host/license' },
+        });
+        expect(logs.join('\n')).toMatch(
+          /event=playback\.dash\.clearkey\.keys load=1 outcome=failed reason=http_403 kids=1 elapsedMs=\d+ fallback=shaka_server/);
+      });
+
+      it('aborts a pending key request when another channel loads', async () => {
+        let licenseSignal: AbortSignal | undefined;
+        vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+          if (url !== 'http://host/license') return Promise.resolve(new Response(protectedMpd(PLAYREADY_SCHEME)));
+          licenseSignal = init?.signal ?? undefined;
+          return new Promise<Response>((_resolve, reject) => {
+            licenseSignal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+          });
+        }));
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+
+        pipeline.load('http://host/a.mpd', SERVER);
+        await vi.waitFor(() => expect(licenseSignal).toBeDefined());
+        pipeline.load('http://host/b.mpd', {
+          'inputstream.adaptive.drm_legacy': `org.w3.clearkey|${KID}:${KEY}`,
+        });
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith('http://host/b.mpd'));
+        expect(licenseSignal?.aborted).toBe(true);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(shaka.load).not.toHaveBeenCalledWith('http://host/a.mpd');
+        expect(logs.join('\n')).not.toContain('event=playback.dash.clearkey.keys load=1');
+      });
+
+      it('leaves an MPD that names ClearKey to Shaka', async () => {
+        serve(protectedMpd('e2719d58-a985-b3c9-781a-b030af78d30e'));
+        const shaka = stubShaka();
+        const pipeline = await pipelineFor(videoElement());
+
+        pipeline.load('http://host/a.mpd', SERVER);
+
+        await vi.waitFor(() => expect(shaka.load).toHaveBeenCalledWith('http://host/a.mpd'));
+        expect(licenseBodies).toEqual([]);
+        expect(shaka.configs[0].drm).toEqual({
+          preferredKeySystems: ['org.w3.clearkey'], servers: { 'org.w3.clearkey': 'http://host/license' },
+        });
+      });
+    });
+
     it('keeps an MPD with an unknown DRM scheme off Luna', async () => {
       vi.stubGlobal('fetch', vi.fn(async () => new Response(mpd('00000000-0000-0000-0000-000000000001'))));
       const pipeline = await pipelineFor(videoElement());
@@ -2405,5 +2901,404 @@ describe('PlayerPipeline webOS Luna routing', () => {
       expect(luna.sessions[0].destroy).not.toHaveBeenCalled();
       expect(drmCalls.filter(call => call === 'load')).toHaveLength(1);
     });
+  });
+});
+
+describe('PlayerPipeline webOS Video quality', () => {
+  const WEBOS_25 = 'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 '
+    + '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 WebAppManager';
+  const LADDER = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:BANDWIDTH=600000,AVERAGE-BANDWIDTH=400000,RESOLUTION=426x240',
+    'v0.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=1500000,AVERAGE-BANDWIDTH=1000000,RESOLUTION=854x480',
+    'v1.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=3000000,AVERAGE-BANDWIDTH=2000000,RESOLUTION=1280x720',
+    'v2.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,AVERAGE-BANDWIDTH=4000000,RESOLUTION=1920x1080',
+    'v3.m3u8',
+  ].join('\n');
+  const representations = [[240, 400000], [480, 1000000], [720, 2000000], [1080, 4000000]]
+    .map(([height, bandwidth]) =>
+      `<Representation id="v${height}" width="${height * 16 / 9}" height="${height}" bandwidth="${bandwidth}"/>`)
+    .join('');
+  const mpd = (protection = '') => `<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"><Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">${protection}${representations}</AdaptationSet>
+</Period></MPD>`;
+  const REFERER = { Referer: 'http://host/' };
+  const CAP_720: QualityRule = { kind: 'max', height: 720 };
+  const PIN_720: QualityRule = { kind: 'tier', height: 720, bandwidth: 2000000 };
+
+  let logs: string[];
+
+  beforeEach(() => {
+    vi.resetModules();
+    luna.sessions.length = 0;
+    cacheMocks.getCachedStreamMime.mockReset();
+    cacheMocks.setCachedStreamMime.mockReset();
+    localStorage.clear();
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: WEBOS_25 });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(LADDER)));
+    manifestService.fetchManifestViaService.mockReset();
+    manifestService.fetchManifestViaService.mockResolvedValue({ ok: false, reason: 'unavailable' });
+    logs = [];
+    const record = (...args: unknown[]) => { logs.push(args.join(' ')); };
+    vi.spyOn(console, 'log').mockImplementation(record);
+    vi.spyOn(console, 'warn').mockImplementation(record);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  async function pipelineFor(video: HTMLVideoElement, rule: QualityRule) {
+    const { PlayerPipeline } = await import('./player-pipeline');
+    const opts = { ...callbacks(), qualityRule: () => rule };
+    const pipeline = new PlayerPipeline(opts);
+    pipeline.setVideoElement(video);
+    return Object.assign(pipeline, { opts });
+  }
+
+  async function sourceOption(video: HTMLVideoElement) {
+    const { parseMediaOption } = await import('../utils/webos-media-option');
+    return parseMediaOption(video.querySelector('source')?.type ?? '');
+  }
+
+  it('holds a native HLS source until its master names the variants, then caps them', async () => {
+    let respond: (response: Response) => void = () => {};
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(resolve => { respond = resolve; })));
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, CAP_720);
+
+    pipeline.load('http://host/a.m3u8', null);
+    expect(video.querySelector('source')).toBeNull();
+    respond(new Response(LADDER));
+
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
+    expect(await sourceOption(video)).toEqual({
+      mediaTransportType: 'HLS',
+      option: { adaptiveStreaming: { bps: { maximum: 3000000 } } },
+    });
+    expect(video.querySelector('source')?.type).toMatch(/^application\/vnd\.apple\.mpegurl;mediaOption=/);
+    expect(logs.join('\n')).toContain(
+      'event=playback.quality.applied load=1 rule=max format=hls path=native tiers=4 start=0 minimum=0 maximum=3000000');
+    await vi.waitFor(() => expect(pipeline.opts.onManifest).toHaveBeenCalledOnce());
+    expect(vi.mocked(pipeline.opts.onManifest).mock.calls[0][0].qualityTiers).toHaveLength(4);
+  });
+
+  it('stops the outgoing stream while a zap waits on its master', async () => {
+    const responders: Array<(response: Response) => void> = [];
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(resolve => { responders.push(resolve); })));
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, CAP_720);
+
+    pipeline.load('http://host/a.m3u8', null);
+    responders[0](new Response(LADDER));
+    await vi.waitFor(() => expect(video.querySelector('source')?.src).toBe('http://host/a.m3u8'));
+    pipeline.load('http://host/b.m3u8', null);
+
+    expect(video.querySelector('source')).toBeNull();
+    expect(pipeline.isSourcePending()).toBe(true);
+    (pipeline as unknown as { cancelManifest(): void }).cancelManifest();
+    expect(pipeline.isSourcePending()).toBe(false);
+  });
+
+  it('plays a stream it found single-variant at once on the next load', async () => {
+    const single = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=854x480\nv1.m3u8';
+    const responders: Array<(response: Response) => void> = [];
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(resolve => { responders.push(resolve); })));
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, CAP_720);
+
+    pipeline.load('http://host/a.m3u8', null);
+    expect(video.querySelector('source')).toBeNull();
+    responders[0](new Response(single));
+    await vi.waitFor(() => expect(video.querySelector('source')).not.toBeNull());
+
+    pipeline.load('http://host/a.m3u8', null);
+    expect(video.querySelector('source')?.type).toBe('application/vnd.apple.mpegurl');
+  });
+
+  it('names the top tier for Highest on webOS 4, which starts at or above it', async () => {
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true, value: WEBOS_25.replace('Chrome/120', 'Chrome/53'),
+    });
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, { kind: 'highest' });
+
+    pipeline.load('http://host/a.m3u8', null);
+    expect(pipeline.isSourcePending()).toBe(true);
+
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
+    expect((await sourceOption(video))?.option).toEqual({ adaptiveStreaming: { bps: { start: 4000000 } } });
+  });
+
+  it('leaves webOS 4 its own start for Highest when the master cannot be read', async () => {
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true, value: WEBOS_25.replace('Chrome/120', 'Chrome/53'),
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 404 })));
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, { kind: 'highest' });
+
+    pipeline.load('http://host/a.m3u8', null);
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
+    expect(video.querySelector('source')?.type).toBe('application/vnd.apple.mpegurl');
+    expect(logs.join('\n')).toContain('event=playback.quality.skipped load=1 rule=highest');
+
+    pipeline.load('http://host/a.m3u8', null);
+    expect(video.querySelector('source')?.type).toBe('application/vnd.apple.mpegurl');
+  });
+
+  it('skips the master read for a stream whose master could not be read', async () => {
+    const fetchMock = vi.fn(async () => new Response('', { status: 404 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, CAP_720);
+
+    pipeline.load('http://host/a.m3u8', null);
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
+    pipeline.load('http://host/a.m3u8', null);
+
+    expect(pipeline.isSourcePending()).toBe(false);
+    expect(video.querySelector('source')?.type).toBe('application/vnd.apple.mpegurl');
+  });
+
+  it('attaches the held source once when the tracks fail on the master', async () => {
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, CAP_720);
+    vi.mocked(pipeline.opts.onManifest).mockImplementation(() => { throw new Error('tracks'); });
+
+    pipeline.load('http://host/a.m3u8', null);
+
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(video.play).toHaveBeenCalledOnce();
+    expect((await sourceOption(video))?.option).toEqual({ adaptiveStreaming: { bps: { maximum: 3000000 } } });
+    expect(logs.join('\n')).not.toContain('event=playback.quality.skipped');
+  });
+
+  it('starts Highest at once, without waiting on the master', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => {})));
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, { kind: 'highest' });
+
+    pipeline.load('http://host/a.m3u8', null);
+
+    expect(video.play).toHaveBeenCalledOnce();
+    expect((await sourceOption(video))?.option).toEqual({
+      adaptiveStreaming: { bps: { start: 1000000000 } },
+    });
+  });
+
+  it('plays without a range when the master cannot be read', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 404 })));
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, CAP_720);
+
+    pipeline.load('http://host/a.m3u8', null);
+
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
+    expect(video.querySelector('source')?.type).toBe('application/vnd.apple.mpegurl');
+    expect(logs.join('\n')).toContain(
+      'event=playback.quality.skipped load=1 rule=max format=hls path=native reason=manifest');
+  });
+
+  it('applies the Video quality to an HLS title played directly', async () => {
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, PIN_720);
+
+    pipeline.load('http://host/movie/m1.m3u8', null, { direct: true });
+
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
+    expect((await sourceOption(video))?.option).toEqual({
+      adaptiveStreaming: { bps: { minimum: 2000000, maximum: 3000000 } },
+    });
+  });
+
+  it('pins a native DASH representation', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(mpd())));
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, PIN_720);
+
+    pipeline.load('http://host/a.mpd', null);
+
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
+    expect(await sourceOption(video)).toEqual({
+      mediaTransportType: 'MPEG-DASH',
+      option: { adaptiveStreaming: { bps: { minimum: 2000000, maximum: 2000000 } } },
+    });
+  });
+
+  it('keeps the PlayReady client and the range in one native DASH option', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(mpd(
+      '<ContentProtection schemeIdUri="urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95"/>'))));
+    class FakePalmServiceBridge {
+      onservicecallback: ((message: string) => void) | null = null;
+      call(uri: string): void {
+        const method = uri.slice(uri.lastIndexOf('/') + 1);
+        if (method === 'load') {
+          this.onservicecallback?.(JSON.stringify({ returnValue: true, clientId: 'client-1' }));
+        } else if (method === 'sendDrmMessage') {
+          this.onservicecallback?.(JSON.stringify({ returnValue: true, resultCode: 0, msgId: 'msg-1' }));
+        } else {
+          this.onservicecallback?.('{"returnValue":true}');
+        }
+      }
+      cancel(): void {
+        this.onservicecallback = null;
+      }
+    }
+    Object.defineProperty(window, 'PalmServiceBridge', { configurable: true, value: FakePalmServiceBridge });
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, CAP_720);
+
+    pipeline.load('http://host/a.mpd', {
+      'inputstream.adaptive.license_type': 'com.microsoft.playready',
+      'inputstream.adaptive.license_key': 'http://host/license',
+    });
+
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalledOnce());
+    expect(await sourceOption(video)).toEqual({
+      mediaTransportType: 'MPEG-DASH',
+      option: {
+        drm: { type: 'playready', clientId: 'client-1' },
+        adaptiveStreaming: { bps: { maximum: 2000000 } },
+      },
+    });
+    pipeline.destroy();
+    Reflect.deleteProperty(window, 'PalmServiceBridge');
+  });
+
+  it('holds Luna HLS on its master and loads it with the range', async () => {
+    let respond: (response: Response) => void = () => {};
+    const fetchMock = vi.fn(() => new Promise<Response>(resolve => { respond = resolve; }));
+    vi.stubGlobal('fetch', fetchMock);
+    const pipeline = await pipelineFor(videoElement(), CAP_720);
+
+    pipeline.load('http://host/a.m3u8', null, { headers: REFERER });
+    expect(luna.sessions).toHaveLength(0);
+    respond(new Response(LADDER));
+
+    await vi.waitFor(() => expect(luna.sessions).toHaveLength(1));
+    expect(luna.sessions[0]).toMatchObject({ uri: 'http://host/a.m3u8', bps: { maximum: 3000000 } });
+    expect(luna.sessions[0].start).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(pipeline.opts.onManifest).toHaveBeenCalledOnce());
+    const manifest = vi.mocked(pipeline.opts.onManifest).mock.calls[0][0];
+    expect(manifest.variants).toEqual([]);
+    expect(manifest.qualityTiers).toHaveLength(4);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('reads a refused master through the service on the short budget a held load needs', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 403 })));
+    manifestService.fetchManifestViaService.mockResolvedValue({ ok: true, text: LADDER, url: 'http://host/a.m3u8' });
+    const pipeline = await pipelineFor(videoElement(), CAP_720);
+
+    pipeline.load('http://host/a.m3u8', null, { headers: REFERER });
+    expect(pipeline.isLunaPending()).toBe(true);
+
+    await vi.waitFor(() => expect(luna.sessions).toHaveLength(1));
+    expect(manifestService.fetchManifestViaService).toHaveBeenCalledWith('http://host/a.m3u8', expect.anything(),
+      expect.objectContaining({
+        timeoutMs: CONFIG.PLAYER.DASH_MANIFEST_SERVICE_TIMEOUT,
+        graceMs: CONFIG.PLAYER.DASH_MANIFEST_SERVICE_GRACE_MS,
+      }));
+    expect(luna.sessions[0]).toMatchObject({ bps: { maximum: 3000000 } });
+    expect(pipeline.isLunaPending()).toBe(false);
+  });
+
+  it('falls back from a held Luna HLS to the element with the master it read', async () => {
+    const fetchMock = vi.fn(async () => new Response(LADDER));
+    vi.stubGlobal('fetch', fetchMock);
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, CAP_720);
+
+    pipeline.load('http://host/a.m3u8', null, { headers: REFERER });
+    await vi.waitFor(() => expect(luna.sessions).toHaveLength(1));
+    luna.sessions[0].onFallback('load_failed', -1, 'load');
+
+    await vi.waitFor(() => expect(video.play).toHaveBeenCalled());
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect((await sourceOption(video))?.option).toEqual({ adaptiveStreaming: { bps: { maximum: 3000000 } } });
+    expect(logs.filter(line => line.includes('event=playback.quality.applied'))).toHaveLength(1);
+    const calls = vi.mocked(pipeline.opts.onManifest).mock.calls;
+    expect(calls[calls.length - 1][0].variants).toHaveLength(4);
+  });
+
+  it('drops a held load that a newer one replaced, on the element and on Luna', async () => {
+    const responders: Array<(response: Response) => void> = [];
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(resolve => { responders.push(resolve); })));
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, CAP_720);
+
+    pipeline.load('http://host/a.m3u8', null);
+    expect(pipeline.isSourcePending()).toBe(true);
+    pipeline.load('http://host/b.m3u8', null, { headers: REFERER });
+    expect(pipeline.isSourcePending()).toBe(false);
+    expect(pipeline.isLunaPending()).toBe(true);
+    pipeline.destroy();
+    expect(pipeline.isLunaPending()).toBe(false);
+    responders.forEach(respond => respond(new Response(LADDER)));
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(video.querySelector('source')).toBeNull();
+    expect(luna.sessions).toHaveLength(0);
+  });
+
+  it('names the variants of a directly played title without taking over its tracks', async () => {
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, { kind: 'auto' });
+
+    pipeline.load('http://host/movie/m1.m3u8', null, { direct: true });
+
+    expect(video.querySelector('source')?.hasAttribute('type')).toBe(false);
+    await vi.waitFor(() => expect(pipeline.opts.onManifest).toHaveBeenCalledOnce());
+    expect(vi.mocked(pipeline.opts.onManifest).mock.calls[0][0]).toMatchObject({
+      audio: [], subtitles: [], closedCaptions: [], variants: [], masterUrl: '',
+    });
+    expect(vi.mocked(pipeline.opts.onManifest).mock.calls[0][0].qualityTiers).toHaveLength(4);
+  });
+
+  it('loads Luna DASH with the range its MPD gives', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(mpd())));
+    const pipeline = await pipelineFor(videoElement(), PIN_720);
+
+    pipeline.load('http://host/a.mpd', null, { headers: REFERER });
+
+    await vi.waitFor(() => expect(luna.sessions).toHaveLength(1));
+    expect(luna.sessions[0]).toMatchObject({
+      transport: 'MPEG-DASH',
+      bps: { minimum: 2000000, maximum: 2000000 },
+    });
+  });
+
+  it('caps the stream the Local proxy serves', async () => {
+    const TOKEN = 'a'.repeat(32);
+    const PROXIED = `http://127.0.0.1:1/p/${TOKEN}/http/host/a.m3u8`;
+    let open: (result: unknown) => void = () => {};
+    proxyService.openStreamProxy.mockReset();
+    proxyService.touchStreamProxy.mockReset();
+    proxyService.touchStreamProxy.mockResolvedValue(null);
+    proxyService.openStreamProxy.mockImplementation(() => new Promise(resolve => { open = resolve; }));
+    localStorage.setItem('iptv_luna_window_unsupported', JSON.stringify(navigator.userAgent));
+    const fetchMock = vi.fn(async () => new Response(LADDER));
+    vi.stubGlobal('fetch', fetchMock);
+    const video = videoElement();
+    const pipeline = await pipelineFor(video, CAP_720);
+    pipeline.opts.headerPlayback = () => 'proxy';
+
+    pipeline.load('http://host/a.m3u8', null, { headers: REFERER });
+    await vi.waitFor(() => expect(proxyService.openStreamProxy).toHaveBeenCalledOnce());
+    open({ ok: true, url: PROXIED, token: TOKEN });
+
+    await vi.waitFor(() => expect(video.querySelector('source')?.src).toBe(PROXIED));
+    expect(fetchMock).toHaveBeenCalledWith(PROXIED, expect.anything());
+    expect((await sourceOption(video))?.option).toEqual({
+      adaptiveStreaming: { bps: { maximum: 3000000 } },
+    });
+    pipeline.destroy();
   });
 });

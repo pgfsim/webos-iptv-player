@@ -17,6 +17,7 @@ class FakeWorker {
   static chunks: unknown[] = [];
   static held: { token: string } | null = null;
   static attempts = 1;
+  static posted: unknown[] = [];
   private messageListener: ((event: MessageEvent<unknown>) => void) | null = null;
   private errorListener: ((event: ErrorEvent) => void) | null = null;
 
@@ -26,6 +27,7 @@ class FakeWorker {
   }
 
   postMessage(message: unknown): void {
+    FakeWorker.posted.push(message);
     if ((message as { kind?: string }).kind === 'ack') return;
     FakeWorker.request = message;
     if (!FakeWorker.respond) return;
@@ -60,18 +62,20 @@ class FakeWorker {
     FakeWorker.terminations++;
   }
 
+  emit(data: unknown): void {
+    this.messageListener?.({ data } as MessageEvent<unknown>);
+  }
+
   emitError(message: string): void {
     this.errorListener?.({ message } as ErrorEvent);
   }
 
   addEventListener(
     type: 'message' | 'error' | 'messageerror',
-    listener: (event: MessageEvent<unknown>) => void,
+    listener: (event: MessageEvent<unknown> | ErrorEvent) => void,
   ): void {
     if (type === 'message') this.messageListener = listener;
-    if (type === 'error') {
-      this.errorListener = listener as (event: ErrorEvent) => void;
-    }
+    if (type === 'error') this.errorListener = listener;
   }
 }
 
@@ -88,6 +92,7 @@ afterEach(() => {
   FakeWorker.chunks = [];
   FakeWorker.held = null;
   FakeWorker.attempts = 1;
+  FakeWorker.posted = [];
   vi.useRealTimers();
 });
 
@@ -204,7 +209,7 @@ describe('fetchAndParseXMLTV worker client', () => {
     let clock = 0;
     vi.spyOn(performance, 'now').mockImplementation(() => (clock += 20));
     // The decode outlasts the worker's idle timeout.
-    vi.mocked(yieldToEventLoop).mockImplementation(() => vi.advanceTimersByTimeAsync(1000));
+    vi.mocked(yieldToEventLoop).mockImplementation(async () => { await vi.advanceTimersByTimeAsync(1000); });
 
     const result = await fetchAndParseXMLTV('http://host/a', 1000, {}, true);
 
@@ -270,6 +275,48 @@ describe('fetchAndParseXMLTV worker client', () => {
     release();
     await vi.advanceTimersByTimeAsync(1000);
     expect(FakeWorker.terminations).toBe(1);
+  });
+
+  it('logs a cancelled load as cancelled and drops the guide still arriving', async () => {
+    const info = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('document', { baseURI: 'http://host/app/index.html' });
+    vi.stubGlobal('Worker', FakeWorker);
+    FakeWorker.respond = false;
+    const abort = new AbortController();
+
+    const loading = fetchAndParseXMLTV('http://host/a', 1000, {}, false, abort.signal);
+    const { id } = FakeWorker.request as { id: number };
+    abort.abort();
+    await expect(loading).rejects.toThrow('Request was cancelled');
+    expect(FakeWorker.request).toMatchObject({ task: 'xmltv.load.cancel' });
+
+    // The worker was mid-download when the cancel landed.
+    const blocks = vi.fn(() => [][Symbol.iterator]());
+    const worker = FakeWorker.instances[0];
+    worker.emit({ kind: 'progress', id, chunk: { kind: 'guide', part: 'programmes', blocks: { [Symbol.iterator]: blocks } } });
+    worker.emit({ kind: 'progress', id, chunk: {
+      kind: 'progress', attempt: 1, encoding: 'plain', inputBytes: 10, chunks: 1,
+    } });
+    worker.emit({ kind: 'failure', id, error: {
+      name: 'XMLTVWorkerError',
+      message: 'Request was cancelled',
+      details: {
+        pass: 'initial', stage: 'read', reason: 'cancelled', elapsedMs: 5, retried: false,
+        transport: 'stream', encoding: 'plain', inputBytes: 10, chunks: 1,
+      },
+    } });
+    await Promise.resolve();
+
+    expect(blocks).not.toHaveBeenCalled();
+    expect(FakeWorker.posted.filter(message => (message as { kind?: string }).kind === 'ack'))
+      .toEqual([{ kind: 'ack', id }, { kind: 'ack', id }]);
+    const logged = info.mock.calls.map(call => call.join(' '));
+    expect(logged.some(line => line.includes('event=epg.xmltv.load.progress'))).toBe(false);
+    expect(logged.filter(line => line.includes('event=worker.task.failed')))
+      .toEqual([expect.stringContaining('task=xmltv.load')]);
+    expect(logged.find(line => line.includes('event=worker.task.failed'))).toContain('reason=cancelled');
+    expect(errors).not.toHaveBeenCalled();
   });
 
   it('logs a fatal worker error and recreates the client', async () => {

@@ -4,7 +4,8 @@ export type InteractiveFlow =
   | 'xtreamMovies'
   | 'xtreamMoviesWarm'
   | 'searchCold'
-  | 'searchSteady';
+  | 'searchSteady'
+  | 'searchSteadyWarm';
 
 export const INTERACTIVE_FLOWS: InteractiveFlow[];
 
@@ -40,6 +41,12 @@ export interface InteractiveFixtureOptions {
   categories: number;
   m3uChannels: number;
   epgProgrammes: number;
+  programmeTotal?: number;
+  exportMovies?: number;
+  exportSeries?: number;
+  compactLive?: boolean;
+  /** Extra `#EXTM3U` header attributes, e.g. playlist-wide catch-up. */
+  m3uHeader?: string;
 }
 
 export interface InteractiveFixtureSummary extends InteractiveFixtureOptions {
@@ -60,6 +67,7 @@ export interface InteractiveServer {
     timeline: Record<string, Record<string, number>>;
   };
   fixture: InteractiveFixtureSummary;
+  changeGuideTitle(): void;
   setNetwork(network: InteractiveNetwork): void;
   close(): Promise<void>;
 }
@@ -104,6 +112,8 @@ export interface InteractiveProbeRaw {
   /** Worker RPC requests as [task, startMs, endMs, ok]. */
   workerTasks: Array<[string, number, number, number]>;
   hits: Record<string, number> | null;
+  programmes: number | null;
+  dropped: number | null;
   idb: { reads: number; commits: number } | null;
   /** Null when the run ended away from the Live view. */
   channels: number | null;
@@ -121,7 +131,12 @@ export interface InteractiveProbeRaw {
   workerCpu?: { cpuMs: number; pausedMs: number; rate: number; throttled: boolean };
 }
 
-export function readInteractiveProbeStatus(): { done: boolean; error: string | null } | null;
+export function readInteractiveProbeStatus(): {
+  done: boolean;
+  error: string | null;
+  atMs: number;
+  pending: string[];
+} | null;
 
 export function readInteractiveProbe(): InteractiveProbeRaw | null;
 

@@ -11,6 +11,10 @@ export interface MpdManifest {
   isLive: boolean;
   hasContentProtection: boolean;
   drm: MpdDrmInfo | null;
+  /** Every ContentProtection `default_KID`, as lowercase hex. */
+  keyIds: string[];
+  /** A ContentProtection names ClearKey itself. */
+  clearKeyDeclared: boolean;
 }
 
 export interface MpdDrmInfo {
@@ -28,12 +32,31 @@ const MP4_PROTECTION_SCHEME = 'urn:mpeg:dash:mp4protection:2011';
 export const PLAYREADY_SCHEME = 'urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95';
 export const WIDEVINE_SCHEME = 'urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed';
 export const CLEARKEY_SCHEME = 'urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e';
+// The W3C common PSSH system, which ClearKey also reads.
+const COMMON_KEY_SCHEME = 'urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b';
 const DV_CODECS = ['dvh1', 'dvhe', 'dvav', 'dva1', 'dav1', 'dvc1'];
 
 const EMPTY: MpdManifest = {
   audio: [], subtitles: [], closedCaptions: [], variants: [],
-  isLive: false, hasContentProtection: false, drm: null,
+  isLive: false, hasContentProtection: false, drm: null, keyIds: [], clearKeyDeclared: false,
 };
+
+function keyProtection(root: Element): Pick<MpdManifest, 'keyIds' | 'clearKeyDeclared'> {
+  const keyIds: string[] = [];
+  let clearKeyDeclared = false;
+  for (const element of descendants(root, 'ContentProtection')) {
+    const scheme = (element.getAttribute('schemeIdUri') || '').toLowerCase();
+    if (scheme === CLEARKEY_SCHEME || scheme === COMMON_KEY_SCHEME) clearKeyDeclared = true;
+    // The cenc prefix varies, so match the attribute's local name.
+    for (let i = 0; i < element.attributes.length; i++) {
+      const attribute = element.attributes[i];
+      if (attribute.localName !== 'default_KID') continue;
+      const hex = attribute.value.replace(/-/g, '').trim().toLowerCase();
+      if (/^[0-9a-f]{32}$/.test(hex) && keyIds.indexOf(hex) < 0) keyIds.push(hex);
+    }
+  }
+  return { keyIds, clearKeyDeclared };
+}
 
 function drmProtection(root: Element): MpdDrmInfo | null {
   const schemes = descendants(root, 'ContentProtection').map(element =>
@@ -384,14 +407,35 @@ function dashSubtitleSource(
   const mime = attr(set, rep, 'mimeType').toLowerCase();
   const kind = WEBVTT_MIMES.indexOf(mime) >= 0 ? 'webvtt' : 'native';
   if (kind === 'native') return { kind };
+  const addressed = addressedSegments(root, period, set, rep, manifestUrl, presentationTime);
+  if (addressed) {
+    return {
+      kind,
+      segments: addressed.segments,
+      ...(addressed.refresh ? { needsManifestRefresh: true } : {}),
+    };
+  }
+  const base = resolvedBaseUrl(manifestUrl, root, period, set, rep);
+  return { kind, url: base.explicit ? base.url : undefined };
+}
 
+// The segments a SegmentList or SegmentTemplate addresses (from about
+// `presentationTime` on, when given), or null when the set has neither.
+function addressedSegments(
+  root: Element,
+  period: Element,
+  set: Element,
+  rep: Element | null,
+  manifestUrl: string,
+  presentationTime: number | undefined,
+): { segments: DashSubtitleSegment[]; refresh: boolean } | null {
   const base = resolvedBaseUrl(manifestUrl, root, period, set, rep);
   const scopes = [period, set].concat(rep ? [rep] : []);
   const periodStart = isoDurationSeconds(period.getAttribute('start') || '');
   const periodDuration = isoDurationSeconds(period.getAttribute('duration') || '');
   const dynamic = root.getAttribute('type') === 'dynamic';
   const listed = segmentListSegments(scopes, base.url, periodStart);
-  if (listed.length) return { kind, segments: listed, ...(dynamic ? { needsManifestRefresh: true } : {}) };
+  if (listed.length) return { segments: listed, refresh: dynamic };
   const media = templateAttr(scopes, 'media');
   if (media) {
     const timescale = parseInt(templateAttr(scopes, 'timescale') || '1', 10) || 1;
@@ -439,7 +483,7 @@ function dashSubtitleSource(
       const last = timelineElement ? children(timelineElement, 'S').pop() : undefined;
       const openEnded = presentationEnd !== null
         && (parseInt(last?.getAttribute('r') || '0', 10) || 0) < 0;
-      return { kind, segments: timeline, ...(dynamic && !openEnded ? { needsManifestRefresh: true } : {}) };
+      return { segments: timeline, refresh: dynamic && !openEnded };
     }
     const segments = durationSegments(
       root,
@@ -455,9 +499,9 @@ function dashSubtitleSource(
       presentationTimeOffset,
       presentationTime,
     );
-    return { kind, segments };
+    return { segments, refresh: false };
   }
-  return { kind, url: base.explicit ? base.url : undefined };
+  return null;
 }
 
 // "30000/1001" → 29.97; "25" → 25; absent/zero denominator → 0.
@@ -529,7 +573,7 @@ export function parseMpd(
   if (!period) {
     const drm = drmProtection(root);
     return { ...EMPTY, isLive: root.getAttribute('type') === 'dynamic',
-      hasContentProtection: !!drm, drm };
+      hasContentProtection: !!drm, drm, ...keyProtection(root) };
   }
 
   const audio: ManifestAudio[] = [];
@@ -545,7 +589,8 @@ export function parseMpd(
     const rep = reps[0] ?? null;
     const kind = kindOf(set, rep);
     if (kind === 'video') {
-      videoSets.push({ set, reps });
+      // A trick-mode set only serves fast-forward thumbnails, never playback.
+      if (!isTrickMode(set)) videoSets.push({ set, reps });
       for (const el of children(set, 'Accessibility')) {
         const scheme = (el.getAttribute('schemeIdUri') || '').toLowerCase();
         if (scheme === CEA608_SCHEME || scheme === CEA708_SCHEME) {
@@ -603,6 +648,7 @@ export function parseMpd(
         atmos,
         videoRange: range || dvRange(codecs),
         frameRate: frameRate(attr(set, rep, 'frameRate')),
+        bandwidth: parseInt(attr(set, rep, 'bandwidth') || '0', 10) || 0,
       });
     }
   }
@@ -616,7 +662,13 @@ export function parseMpd(
     isLive: root.getAttribute('type') === 'dynamic',
     hasContentProtection: !!drm,
     drm,
+    ...keyProtection(root),
   };
+}
+
+function isTrickMode(set: Element): boolean {
+  return children(set, 'EssentialProperty').some(el =>
+    (el.getAttribute('schemeIdUri') || '').toLowerCase() === 'http://dashif.org/guidelines/trickmode');
 }
 
 function videoRange(set: Element, rep: Element | null): string {
@@ -643,4 +695,73 @@ function isAtmos(set: Element, rep: Element | null): boolean {
     }
   }
   return false;
+}
+
+const THUMBNAIL_TILE_SCHEMES = [
+  'http://dashif.org/guidelines/thumbnail_tile',
+  'http://dashif.org/thumbnail_tile', // the short form some packagers emit
+];
+const thumbnailTile = (el: Element): string => {
+  for (const scheme of THUMBNAIL_TILE_SCHEMES) {
+    const value = descriptorValue(el, ['EssentialProperty', 'SupplementalProperty'], scheme);
+    if (value) return value;
+  }
+  return '';
+};
+
+/** A DASH-IF thumbnail track: an image AdaptationSet whose segments are sprite
+ *  sheets of `cols`×`rows` equal tiles, laid out row-major. */
+export interface MpdImageTrack {
+  cols: number;
+  rows: number;
+  width: number;   // the whole sheet, in pixels
+  height: number;
+  /** Sheets from just before `time` (media seconds) on. */
+  sheetsAt(time: number): DashSubtitleSegment[];
+}
+
+// Picks the representation whose single tile is closest to `tileWidth`.
+export function parseMpdImageTrack(
+  xml: string,
+  manifestUrl: string,
+  tileWidth: number,
+): MpdImageTrack | null {
+  if (!xml) return null;
+  let doc: Document;
+  try {
+    doc = new DOMParser().parseFromString(xml, 'application/xml');
+  } catch {
+    return null;
+  }
+  const root = doc.documentElement;
+  if (!root || root.localName !== 'MPD' || descendants(doc, 'parsererror').length) return null;
+  const period = descendants(root, 'Period')[0];
+  if (!period) return null;
+  let best: { set: Element; rep: Element; cols: number; rows: number;
+    width: number; height: number; score: number } | null = null;
+  for (const set of children(period, 'AdaptationSet')) {
+    const setImage = set.getAttribute('contentType') === 'image'
+      || (set.getAttribute('mimeType') || '').toLowerCase().indexOf('image/') === 0;
+    for (const rep of children(set, 'Representation')) {
+      const mime = attr(set, rep, 'mimeType').toLowerCase();
+      if (!setImage && mime.indexOf('image/') !== 0) continue;
+      const tile = (thumbnailTile(rep) || thumbnailTile(set) || '1x1').match(/^(\d+)x(\d+)$/i);
+      const cols = tile ? parseInt(tile[1], 10) : 0;
+      const rows = tile ? parseInt(tile[2], 10) : 0;
+      const width = parseInt(attr(set, rep, 'width'), 10) || 0;
+      const height = parseInt(attr(set, rep, 'height'), 10) || 0;
+      if (!cols || !rows || !width || !height) continue;
+      const score = Math.abs(width / cols - tileWidth);
+      if (!best || score < best.score) best = { set, rep, cols, rows, width, height, score };
+    }
+  }
+  if (!best) return null;
+  const pick = best;
+  return {
+    cols: pick.cols,
+    rows: pick.rows,
+    width: pick.width,
+    height: pick.height,
+    sheetsAt: time => addressedSegments(root, period, pick.set, pick.rep, manifestUrl, time)?.segments ?? [],
+  };
 }

@@ -11,9 +11,14 @@ import { SpatialNav, isFocusMove } from '../navigation/spatial-nav';
 import { Focus, type FocusScope, type Via } from '../navigation/focus-scope';
 import { FocusRing, ringShown } from '../navigation/focus-ring';
 import { InputMode } from '../navigation/input-mode';
-import { html, raw, Safe, withInstantScroll } from '../utils/dom';
+import { cleanUrl, cssUrl, fontScale, html, inShownView, raw, Safe, withInstantScroll } from '../utils/dom';
+import { syncTabBarOverArt } from './tab-bar';
+import { backdropUrl } from '../utils/artwork';
 import { categoryLockBadge, lockBadge } from './parental-badge';
-import { SORT_ASCENDING_ICON, SORT_DESCENDING_ICON, SEE_ALL_ICON, REMOVE_ICON, CHECK_ICON, TRASH_ICON, PENCIL_ICON } from './icons';
+import { AI_ICON, TRAILER_ICON, CATEGORIES_ICON, CHEVRON_RIGHT_ICON, SORT_ASCENDING_ICON, SORT_DESCENDING_ICON, SEE_ALL_ICON, REMOVE_ICON, CHECK_ICON, TRASH_ICON, PENCIL_ICON, SEARCH_ICON } from './icons';
+import { catalogSource, ProgramTranslation, programTitleLabel, translateLabel, type ProgramView, type TranslationSource } from './program-translation';
+import type { ProgramText } from '../services/epg-translation';
+import { foldSearchText } from '../utils/channel-search';
 import { ConfirmationPrompt } from './confirmation-prompt';
 import { backKey, okHint } from './key-hints';
 import { showToast } from './toast';
@@ -21,6 +26,7 @@ import { dropdown, toggleDropdown, closeDropdown, commitDropdownOption } from '.
 import { morph } from '../utils/morph';
 import { StorageService } from '../services/storage-service';
 import { hiddenAsArabic } from '../utils/arabic-script';
+import { openYoutubeTrailer, youtubeReady } from '../services/youtube-trailer';
 import {
   catalogParentalRequest,
   isResumeConcealed,
@@ -40,6 +46,11 @@ import {
 
 const log = createLogger('Catalog');
 
+export interface TranslationTarget {
+  source: TranslationSource;
+  text: ProgramText;
+}
+
 const SORT_DIRECTION_LABELS = {
   name: { asc: 'catalog.sortAToZ', desc: 'catalog.sortZToA' },
   added: { asc: 'catalog.sortOldest', desc: 'catalog.sortNewest' },
@@ -57,6 +68,8 @@ function sortDirections(by: CatalogSort): CatalogSortDirection[] {
 }
 
 const CATALOG_GRID_COLUMN_STRIDE = 244;
+// Room a focused cell's ring (scale plus glow) needs past the view's edge.
+const CATALOG_GRID_RING_ROOM = 12;
 const CATALOG_GRID_POSTER_WIDTH = 220;
 const CATALOG_GRID_ROW_STRIDE = 395;
 // A tile with a second caption line (a series' episode code) is one line taller.
@@ -64,8 +77,25 @@ const CATALOG_GRID_CAPTION_LINE = 24;
 const CATALOG_GRID_OVERSCAN_ROWS = 2;
 const CATALOG_GRID_VIEWPORT_WIDTH = 1760;
 const CATALOG_GRID_VIEWPORT_HEIGHT = 900;
-const CATEGORY_RAIL_STRIDE = 320;
-const CATEGORY_RAIL_VIEWPORT = 1760;
+// The grid's category sidebar is a panel along the screen's left edge, in
+// the view's left padding (css/catalog-view.css).
+const CATALOG_CANVAS_WIDTH = 1920;
+const SIDEBAR_LEFT = 0;
+const SIDEBAR_GAP = 40;
+const SIDEBAR_GRID_RIGHT = 56;
+// The panel's fixed inset before its rows, plus the rows' width at text size
+// 100, as in css/catalog-view.css; longer names end in an ellipsis.
+const SIDEBAR_INSET = 64;
+const SIDEBAR_WIDTH = 296;
+// Rows have a fixed height that grows with the text size (css/catalog-view.css),
+// so the list is virtualized by arithmetic.
+const SIDEBAR_ROW_HEIGHT = 60;
+const SIDEBAR_ROW_GAP = 6;
+const SIDEBAR_VIEWPORT_HEIGHT = 860;
+// The list's vertical padding, which keeps the first and last rows' rings in view.
+const SIDEBAR_LIST_PADDING = 8;
+// Room a focused row's ring (scale plus glow) needs past the list's edge.
+const SIDEBAR_RING_ROOM = 6;
 // Enough skeleton posters to fill a rail's width while it loads.
 const RAIL_PLACEHOLDER_TILES = 8;
 
@@ -78,6 +108,29 @@ export interface CatalogHandlers {
   onRevealTabBar: () => void;
   onBack: () => void;
   onPlayVod: (req: Omit<VodPlayback, 'onBack'>) => void;
+}
+
+// Which titles a category grid lists, by the viewer's marks.
+export type CatalogShowFilter = 'all' | 'unwatched' | 'watched' | 'hidden';
+
+interface GridFilter {
+  query: string;
+  genre: string;
+  show: CatalogShowFilter;
+}
+
+const NO_FILTER: GridFilter = { query: '', genre: '', show: 'all' };
+const FILTER_QUERY_DELAY_MS = 300;
+
+// Provider genre fields list several genres in one string.
+export function splitGenres(value: string | undefined): string[] {
+  if (!value) return [];
+  const genres: string[] = [];
+  for (const part of value.split(/\s*[,/|;]\s*/)) {
+    const genre = part.trim();
+    if (genre && genres.indexOf(genre) < 0) genres.push(genre);
+  }
+  return genres;
 }
 
 type Mode = 'browse' | 'grid' | 'detail';
@@ -148,6 +201,20 @@ function isScroller(overflow: string): boolean {
 // positions, and focused tile exactly as they were.
 // Subclasses supply the catalog loaders, item accessors, and the detail
 // rendering / playback specifics.
+interface HeroArt { poster: string; backdrop: string }
+// The art a detail shows: its backdrop or its poster card, by title.
+interface DetailArt { title: string; backdrop: string; poster: string }
+// Wait this long for a backdrop before trying the poster, as Chromium has no
+// timeout for a stalled image; a backdrop that loads before it is given up
+// still replaces the poster.
+const ART_SLOW_MS = 7000;
+// A download still unanswered this long is canceled and forgotten, so it
+// frees its connection and the next render or visit asks for it again.
+const ART_ABANDON_MS = 60000;
+// Focus must rest this long on a tile before its hero backdrop loads, so a
+// fast pass along a rail starts no downloads.
+const HERO_ART_DELAY_MS = 400;
+
 export abstract class CatalogView<C extends { id: string; name: string }, I extends CatalogSortItem> {
   protected nav: SpatialNav;
   protected account: PlaylistEntry | null = null;
@@ -170,9 +237,50 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   private collection: CollectionKind | null = null;
   private managing = false;
   private readonly clearPrompt: ConfirmationPrompt;
+  private readonly trailerPrompt: ConfirmationPrompt;
   protected deepLinkBack: (() => void) | null = null;
   private gridFocusIndex = 0;
   private gridReturnKey: string | null = null;
+  // The tile Up left for its rail's See all, which Down returns to.
+  private seeAllReturn: string | null = null;
+  // A sidebar switch shows the grid loading beside the sidebar it came from.
+  private gridLoading = false;
+  private sidebarWidth = 0;
+  // What sets the rows' layout, and what only their text shows.
+  private sidebarLayout: { categories: C[]; kinds: string; size: string } | null = null;
+  private sidebarContent = '';
+  private sidebarKinds: CollectionKind[] = [];
+  private sidebarCounts: Record<CollectionKind, number> = { continue: 0, watchlist: 0 };
+  private sidebarCategoryIndex = new Map<string, number>();
+  private sidebarWindow = '';
+  // The collection grid shown came from its sidebar row, not from browse.
+  private collectionFromSidebar = false;
+  // A row the sidebar placed before its list was there to measure.
+  private sidebarUnmeasured = -1;
+  private sidebarScrollFrame: number | null = null;
+  private sidebarRows = new VirtualList({
+    itemSize: SIDEBAR_ROW_HEIGHT + SIDEBAR_ROW_GAP, overscan: 4, fallbackViewportSize: SIDEBAR_VIEWPORT_HEIGHT,
+  });
+  private readonly art = new Map<string, 'loading' | 'loaded' | 'failed'>();
+  // Backdrops still loading after ART_SLOW_MS: the poster is tried meanwhile.
+  private readonly slowArt = new Set<string>();
+  // The download in flight per URL, so a retired one's late answer is ignored.
+  private readonly artRequests = new Map<string, { img: HTMLImageElement; timers: Array<ReturnType<typeof setTimeout>> }>();
+  // The art behind the browse hero, so a backdrop that loads later swaps in.
+  private heroArt: HeroArt | null = null;
+  private heroTimer: ReturnType<typeof setTimeout> | null = null;
+  private heroTimerUrl = '';
+  private heldHero: { name: string; background: string; art: HeroArt | null } | null = null;
+  // The art the open detail shows, kept until its replacement has loaded,
+  // and the URLs it waits on, so only their loads re-render it.
+  private detailArtShown: DetailArt | null = null;
+  private detailArtUrls: string[] = [];
+  private detailCandidateUrls: string[] = [];
+  // The candidates' compact copies, which may stand in for them on screen.
+  private detailCompactUrls: string[] = [];
+  // Each opened title's backdrop by account and id, so reopening it paints the
+  // backdrop before its details load instead of flashing the poster card.
+  private readonly itemBackdrops = new Map<string, string>();
   // The browse tile that opened a grid or detail, refocused on Back.
   private readonly gridVirtualizers = [0, CATALOG_GRID_CAPTION_LINE].map(extra => new VirtualGrid({
     columnStride: CATALOG_GRID_COLUMN_STRIDE,
@@ -190,18 +298,11 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   // Continue tiles carry a second caption line.
   protected readonly continueCaptionLine: boolean = false;
   private gridScrollFrame: number | null = null;
-  private readonly categoryVirtualizer = new VirtualList({
-    itemSize: CATEGORY_RAIL_STRIDE,
-    overscan: 4,
-    fallbackViewportSize: CATEGORY_RAIL_VIEWPORT,
-  });
-  private categoryScrollFrame: number | null = null;
   private railsScrollFrame: number | null = null;
-  // The All categories window last rendered; its cells sit at fixed offsets,
-  // so a scroll inside the window needs no render.
-  private categoryWindow = '';
   protected readonly scrollGuard = new VirtualScrollGuard();
   private requestController: AbortController | null = null;
+  // The grid's own category load, which the next one cancels.
+  private gridLoad: AbortController | null = null;
   private readonly layers: Record<Mode, HTMLElement>;
   private browseReturn: BrowseReturn | null = null;
   private gridRequest = 0;
@@ -212,6 +313,27 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   private lastRevealKey: string | null = null;
   private lastRevealAt = 0;
   private lastRevealInstant = false;
+  private lastSidebarStepAt = 0;
+  private filter: GridFilter = NO_FILTER;
+  private filterTimer: ReturnType<typeof setTimeout> | null = null;
+  private heldName: HTMLElement | null = null;
+  private heldNameTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly iconNameFits = new Map<string, { key: string; width: number }>();
+  private openedName: { row: HTMLElement; at: number } | null = null;
+  private instantRow: HTMLElement | null = null;
+  private instantSwaps = 0;
+  private filtered: { source: I[]; key: string; items: I[] } | null = null;
+  private gridGenres: string[] = [];
+  // Per source list, so a big category is split and folded once, not per render.
+  private genreCache = new WeakMap<I[], string[]>();
+  private foldedNames = new WeakMap<I[], Record<string, string>>();
+  private itemGenres = new WeakMap<I, string[]>();
+  private hiddenGenres = new WeakMap<I[], { hidden: Set<string>; genres: string[] }>();
+  private sortedByCategory: Record<string, I[]> = {};
+  // The control the pointer rests on while the search box keeps the caret.
+  private notedKey: string | null = null;
+  protected watchedIds = new Set<string>();
+  protected hiddenIds = new Set<string>();
 
   constructor(protected container: HTMLElement, protected handlers: CatalogHandlers) {
     const layer = (mode: Mode): HTMLElement => {
@@ -224,9 +346,12 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     this.layers = { browse: layer('browse'), grid: layer('grid'), detail: layer('detail') };
     this.nav = new SpatialNav(container, (el) => this.onFocusChanged(el), { follow: false });
     this.nav.setRestrict(this.layers.browse);
-    this.clearPrompt = new ConfirmationPrompt(`prompt.${this.scopeName()}.collection`);
+    this.clearPrompt = new ConfirmationPrompt(`prompt.${this.scopeName()}.collection` as const);
+    this.trailerPrompt = new ConfirmationPrompt(`prompt.${this.scopeName()}.trailer` as const);
     this.focusScope = Focus.register({
-      id: `${this.scopeName()}.catalog`,
+      id: `${this.scopeName()}.catalog` as const,
+      mode: () => this.layers[this.mode].querySelector('.dropdown.open') ? 'menu'
+        : this.managing && this.mode === 'grid' ? 'manage' : this.mode,
       root: container,
       leaveFor: { up: 'tabbar' },
       defaultKey: () => this.defaultKey(),
@@ -234,6 +359,50 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
       has: (key) => this.hasKey(key),
       reveal: (key) => this.revealKey(key),
       concealOnLeave: true,
+      // A caret left in the category search keeps the arrows from the next owner;
+      // the control the pointer rested on is no longer picked as the caret goes.
+      onRelease: () => {
+        this.notedKey = null;
+        this.filterInput()?.blur();
+      },
+    });
+    ProgramTranslation.subscribe(() => {
+      if (this.mode === 'detail' && this.container.isConnected && inShownView(this.container)) this.onTranslationChanged();
+    });
+    this.container.addEventListener('input', (e: Event) => {
+      const input = e.target as HTMLInputElement;
+      if (!input.classList.contains('catalog-filter-input')) return;
+      if (this.filterTimer) clearTimeout(this.filterTimer);
+      this.filterTimer = setTimeout(() => {
+        this.filterTimer = null;
+        this.commitQuery(input.value);
+      }, FILTER_QUERY_DELAY_MS);
+    });
+    // The key handler leaves a text field its keys, so the field owns its ways out.
+    this.container.addEventListener('keydown', (e: KeyboardEvent) => {
+      const input = e.target as HTMLInputElement;
+      if (!input.classList.contains('catalog-filter-input')) return;
+      const back = e.key === 'Escape' || e.keyCode === CONFIG.KEYS.BACK;
+      const up = e.key === 'ArrowUp' || e.keyCode === CONFIG.KEYS.UP;
+      const down = e.key === 'ArrowDown' || e.keyCode === CONFIG.KEYS.DOWN;
+      const enter = e.key === 'Enter' || e.keyCode === CONFIG.KEYS.ENTER;
+      if (!back && !up && !down && !enter) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.flushQuery(input);
+      this.notedKey = null;
+      input.blur();
+      this.place(input, 'key');
+      if (up) {
+        this.withGridNav(() => {
+          if (!this.nav.move('up')) this.handlers.onRevealTabBar();
+        });
+      } else if ((down || enter) && this.gridSource().count) {
+        this.gridFocusIndex = 0;
+        this.revealGridIndex(0);
+        const first = this.layers.grid.querySelector<HTMLElement>('[data-grid-index="0"] [data-focusable]');
+        if (first) this.place(first, 'key');
+      }
     });
     // The pointer lights a tile or button where it rests, without scrolling.
     this.container.addEventListener('nav:hover', (e: Event) => {
@@ -241,11 +410,26 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
       if (!target.hasAttribute('data-focusable') || !this.layers[this.mode].contains(target)) return;
       const menu = this.openSortMenu();
       if (menu && !menu.contains(target)) return;
+      // The caret keeps the keys; the ring follows the pointer once it leaves.
+      const caret = this.filterInput();
+      if (caret && document.activeElement === caret && target !== caret) {
+        this.notedKey = this.keyFor(target);
+        return;
+      }
       this.place(target, 'pointer');
+    });
+    this.container.addEventListener('focusout', (e: FocusEvent) => {
+      if (!(e.target as HTMLElement).classList.contains('catalog-filter-input')) return;
+      // However the caret left, the field's text is what the grid shows.
+      this.flushQuery(e.target as HTMLInputElement);
+      const noted = this.notedKey;
+      this.notedKey = null;
+      const el = noted !== null ? this.resolveKey(noted) : null;
+      if (el) this.place(el, 'pointer');
     });
     this.container.addEventListener('click', (e: MouseEvent) => {
       const target = e.target as HTMLElement;
-      if (!target.closest('.catalog-sort, [data-collection-manage], [data-collection-see-all], [data-collection-action]')) return;
+      if (!target.closest('.catalog-sort, [data-collection-manage], [data-collection-see-all], [data-collection-action], [data-rail-see-all], [data-all-categories]')) return;
       const el = target.closest<HTMLElement>('[data-focusable]');
       if (!el || !this.layers[this.mode].contains(el)) return;
       this.place(el, 'pointer');
@@ -262,7 +446,15 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     }, true);
     // A ring the pointer left stays off; the next key only shows it again.
     this.container.addEventListener('nav:unhover', (e: Event) => {
-      if (e.target === this.current()) this.focusScope.conceal();
+      const target = e.target as HTMLElement;
+      if (this.notedKey !== null && this.notedKey === this.keyFor(target)) this.notedKey = null;
+      // A field with the caret keeps its ring.
+      const caret = this.filterInput();
+      if (caret && target === caret && document.activeElement === caret) return;
+      if (target === this.current()) {
+        if (target.classList.contains('detail-icon-btn')) this.holdName(target);
+        this.focusScope.conceal();
+      }
     });
     this.container.addEventListener('scroll', (event: Event) => {
       const target = event.target as HTMLElement;
@@ -277,20 +469,15 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
         }
         return;
       }
-      if (this.mode === 'browse' && target.classList.contains('catalog-category-rail')) {
-        const offset = this.scrollGuard.readUserOffset(target, 'horizontal');
+      if (this.mode === 'grid' && target.classList.contains('catalog-sidebar-list')) {
+        const offset = this.scrollGuard.readUserOffset(target, 'vertical');
         if (offset === null) return;
-        this.categoryVirtualizer.setScrollOffset(offset);
-        if (this.categoryScrollFrame === null) {
-          this.categoryScrollFrame = requestAnimationFrame(() => {
-            this.categoryScrollFrame = null;
-            if (this.mode === 'browse') {
-              const latest = this.scrollGuard.readUserOffset(target, 'horizontal');
-              if (latest !== null) this.categoryVirtualizer.setScrollOffset(latest);
-              if (this.categoryWindow !== this.categoryWindowFor(target.clientWidth)) {
-                this.renderBrowse(false);
-              }
-            }
+        this.sidebarRows.setScrollOffset(offset);
+        if (this.sidebarScrollFrame === null) {
+          this.sidebarScrollFrame = requestAnimationFrame(() => {
+            this.sidebarScrollFrame = null;
+            const nav = this.sidebar();
+            if (this.mode === 'grid' && nav) this.renderSidebar(nav, false);
           });
         }
         return;
@@ -298,21 +485,19 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
       if (this.mode !== 'grid' || !target.classList.contains('catalog-grid')) return;
       const scrollTop = this.scrollGuard.readUserOffset(target, 'vertical');
       if (scrollTop === null) return;
-      const track = this.layers.grid.querySelector<HTMLElement>('.catalog-grid-track');
-      this.gridVirtualizer.setScrollOffset(
-        Math.max(0, scrollTop - this.gridTrackStart(target, track)),
-      );
+      this.syncGridLeading(target, this.layers.grid.querySelector<HTMLElement>('.catalog-grid-track'));
+      this.gridVirtualizer.setScrollOffset(scrollTop);
       if (this.gridScrollFrame !== null) return;
       this.gridScrollFrame = requestAnimationFrame(() => {
         this.gridScrollFrame = null;
-        if (this.mode === 'grid') this.renderGrid(false, true);
+        if (this.mode === 'grid') this.renderGrid(false, true, false);
       });
     }, true);
   }
 
   // --- subclass configuration ---
   // The focus scope's prefix, e.g. 'movies'; a method, as the constructor reads it.
-  protected abstract scopeName(): string;
+  protected abstract scopeName(): 'movies' | 'series';
   protected abstract readonly kicker: string;             // hero/grid label, e.g. 'Movies'
   protected abstract readonly resumeKind: ResumeKind;     // which resume entries this section owns
   protected abstract readonly emptyMessage: string;       // no catalog on the account
@@ -329,15 +514,20 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   protected abstract itemId(item: I): string;
   protected abstract itemName(item: I): string;
   protected abstract itemPoster(item: I): string;
+  protected abstract itemBackdrop(item: I): string;
   protected abstract itemCategoryId(item: I): string;
+  protected abstract withCategoryId(item: I, categoryId: string): I;
+  protected abstract itemGenre(item: I): string;
   protected abstract itemCount(count: number): string;
   protected abstract readonly parentalKind: 'vod' | 'series';
   protected abstract openDetail(item: I): Promise<void>;
   protected abstract renderDetail(restoreFocus?: boolean): void;
-  protected abstract clearDetail(): void;                 // drop detail state on deep-link back
+  protected abstract clearDetail(): void;                 // drop detail state on Back or leaving
   // Section-specific selects (play/resume/season/episode). Returns true if handled.
   protected abstract selectExtra(el: HTMLElement): boolean;
   protected moveExtraFocus(_action: Action): boolean { return false; }
+  // A color key the section acts on; true when handled.
+  protected handleExtraAction(_action: Action): boolean { return false; }
   // A detail key the subclass virtualizes: whether it is still listed, and
   // bringing it into view (true when that scrolled, null when nothing had to).
   protected hasExtraKey(_key: string): boolean { return false; }
@@ -345,6 +535,14 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     return undefined;
   }
   protected handleExtraScroll(_target: HTMLElement): boolean { return false; }
+  // The detail's own title and description, which Translate acts on.
+  protected abstract translationHeader(): TranslationTarget | null;
+  // Every title and description the detail shows, to translate.
+  protected translationTargets(): TranslationTarget[] {
+    const header = this.translationHeader();
+    return header ? [header] : [];
+  }
+  protected onTranslationChanged(): void { this.renderDetail(false); }
   protected onRequestSessionReset(): void {}
   protected abstract collectionEntries(kind: CollectionKind): CollectionEntry[];
   // A tile id that isn't in a loaded category (Continue/Watchlist); default none.
@@ -359,12 +557,17 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
 
   protected showLayer(mode: Mode): void {
     if (mode !== this.mode) this.dismissSort(null);
-    if (this.mode === 'browse' && mode !== 'browse') this.leaveBrowse();
+    if (this.mode === 'browse' && mode !== 'browse') {
+      this.leaveBrowse();
+      if (this.heroTimer !== null) clearTimeout(this.heroTimer);
+      this.heroTimer = null;
+    }
     this.mode = mode;
     (Object.keys(this.layers) as Mode[]).forEach((key) => {
       this.layers[key].classList.toggle('catalog-layer-hidden', key !== mode);
     });
     this.nav.setRestrict(this.layers[mode]);
+    syncTabBarOverArt();
   }
 
   // Keys embed provider ids, so compare rather than build a selector from them.
@@ -374,12 +577,19 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   }
 
   protected clearLayer(mode: Mode): void {
-    if (mode === 'grid') this.gridReturnKey = null;
+    if (mode === 'grid') {
+      this.gridReturnKey = null;
+      this.gridLoading = false;
+      this.sidebarLayout = null;
+      this.sidebarContent = '';
+    }
     morph(this.layers[mode], html``);
   }
 
   // Detail entry for subclasses: remembers where browse focus was first.
   protected enterDetail(): void {
+    // A failure may have been a dropped connection: opening a title retries.
+    this.art.forEach((state, url) => { if (state === 'failed') this.art.delete(url); });
     if (this.mode === 'grid') this.gridReturnKey = this.focusedKey();
     this.showLayer('detail');
     // A new item's detail starts on its first button.
@@ -417,7 +627,9 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   }
 
   private defaultKey(): string | null {
-    const first = this.nav.first();
+    // The grid's sidebar comes first in the DOM; the grid view is where it starts.
+    const first = (this.mode === 'grid'
+      ? this.layers.grid.querySelector<HTMLElement>('.catalog-grid [data-focusable]') : null) ?? this.nav.first();
     return first ? this.keyFor(first) : null;
   }
 
@@ -425,10 +637,9 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   private hasKey(key: string): boolean {
     const parsed = parseKey(key);
     if (!parsed || parsed.mode !== this.mode) return false;
+    if (parsed.mode === 'grid' && parsed.rail === 'sidebar') return this.sidebarIndexOf(parsed.key) >= 0;
     if (parsed.mode === 'grid') return this.gridIndexOf(parsed.key) >= 0;
-    if (parsed.mode === 'browse') {
-      return parsed.rail === 'all-categories' && this.categoryIndexOf(parsed.key) >= 0;
-    }
+    if (parsed.mode === 'browse') return false;
     return this.hasExtraKey(parsed.key);
   }
 
@@ -449,17 +660,12 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
         render: index => entries[index].tile(this.managing),
       };
     }
-    const cat = this.gridCategory;
-    const items = cat ? (this.itemsByCategory[cat.id] ?? []) : [];
+    const items = this.gridItems();
     return {
       count: items.length,
       keyAt: index => `i:${this.itemCategoryId(items[index])}:${this.itemId(items[index])}`,
       render: index => this.tile(items[index]),
     };
-  }
-
-  private categoryIndexOf(key: string): number {
-    return this.categories.findIndex((c) => `c:${c.id}` === key);
   }
 
   // Keeps the focus in view; a virtualized list scrolls its window first.
@@ -479,13 +685,18 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     }
     const instant = this.lastRevealInstant;
     let scrolled = false;
+    if (parsed.mode === 'grid' && parsed.rail === 'sidebar') {
+      const nav = this.sidebar();
+      const index = this.sidebarIndexOf(parsed.key);
+      if (!nav || index < 0 || !this.sidebarRows.ensureVisible(index, this.sidebarViewport(), SIDEBAR_RING_ROOM)) return null;
+      this.renderSidebar(nav, false);
+      return true;
+    }
     // The grid's window owns its scroll offset; it alone brings a cell in.
     if (parsed.mode === 'grid' && this.gridIndexOf(parsed.key) >= 0) {
       return this.revealGridIndex(this.gridIndexOf(parsed.key)) ? true : null;
     }
-    if (parsed.mode === 'browse' && parsed.rail === 'all-categories') {
-      scrolled = this.revealCategoryIndex(this.categoryIndexOf(parsed.key));
-    } else if (parsed.mode === 'detail') {
+    if (parsed.mode === 'detail') {
       const extra = this.revealExtraKey(parsed.key, instant);
       if (extra !== undefined) return extra;
     }
@@ -503,22 +714,14 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     this.gridFocusIndex = index;
     const view = this.layers.grid.querySelector<HTMLElement>('.catalog-grid');
     const track = this.layers.grid.querySelector<HTMLElement>('.catalog-grid-track');
+    this.syncGridLeading(view, track);
     if (!this.gridVirtualizer.ensureVisible(
       index,
-      track?.clientWidth || CATALOG_GRID_VIEWPORT_WIDTH,
+      this.gridViewportWidth(track),
       view?.clientHeight || CATALOG_GRID_VIEWPORT_HEIGHT,
+      CATALOG_GRID_RING_ROOM,
     )) return false;
-    this.renderGrid(false);
-    return true;
-  }
-
-  private revealCategoryIndex(index: number): boolean {
-    if (index < 0) return false;
-    const rail = this.layers.browse.querySelector<HTMLElement>('.catalog-category-rail');
-    if (!this.categoryVirtualizer.ensureVisible(index, this.categoryRailContentWidth(rail))) {
-      return false;
-    }
-    this.renderBrowse(false);
+    this.renderGrid(false, false, false);
     return true;
   }
 
@@ -534,13 +737,15 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
       }
       if (!isScroller(style.overflowY) || n.scrollHeight <= n.clientHeight) continue;
       const box = n.getBoundingClientRect();
-      const top = box.top + n.clientTop;
-      const bottom = top + n.clientHeight;
+      // Room above for the ring a focused item draws past its box: a tile's
+      // poster outline, a button's focus scale.
+      const top = box.top + n.clientTop + CATALOG_GRID_RING_ROOM;
+      const bottom = box.top + n.clientTop + n.clientHeight;
       let delta = 0;
       if (r.top < top) delta = r.top - top;
       else if (r.bottom > bottom) delta = Math.min(r.bottom - bottom, r.top - top);
-      if (Math.abs(delta) < 1) continue;
-      const target = n.scrollTop + delta;
+      const target = Math.max(0, Math.min(n.scrollHeight - n.clientHeight, n.scrollTop + delta));
+      if (Math.abs(target - n.scrollTop) < 1) continue;
       const scroller = n;
       if (instant) withInstantScroll([scroller], () => { scroller.scrollTop = target; });
       else scroller.scrollTop = target;
@@ -600,6 +805,8 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
 
   // Back into the section from the tab bar: the focus Up left, in view.
   resumeFocus(): void {
+    // Back from the tab bar repaints the ring by key, past onFocusChanged.
+    if (this.mode === 'detail') this.fitIconNames();
     this.focusScope.focus(this.focusScope.focusKey, 'resume');
   }
 
@@ -659,12 +866,14 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   setAccount(account: PlaylistEntry): void {
     if (this.account?.id !== account.id) {
       this.clearPrompt.hide();
+      this.trailerPrompt.hide();
       this.dismissSort(null);
       this.requestController?.abort();
       this.onRequestSessionReset();
       this.nav.resetRecovery();
     }
     this.account = account;
+    this.refreshMarks();
   }
 
   protected get requestSignal(): AbortSignal | null {
@@ -690,6 +899,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   }
 
   refreshPlaybackState(): void {
+    this.refreshMarks();
     if (this.mode === 'detail') {
       this.refreshResume();
       this.renderDetail();
@@ -702,20 +912,63 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   }
 
   deactivate(): void {
+    ProgramTranslation.release(this);
+    if (this.heroTimer !== null) clearTimeout(this.heroTimer);
+    this.heroTimer = null;
     this.clearPrompt.hide();
+    this.trailerPrompt.hide();
     this.dismissSort(null);
     this.requestController?.abort();
     this.requestController = null;
+    this.artRequests.forEach((_, url) => this.retireArt(url));
     this.onRequestSessionReset();
+    this.dropBrowse();
+  }
+
+  // Every way back in reloads the catalog (open(), or ensureLoaded() once
+  // browseStale is set), so a left section keeps no category lists or DOM.
+  private dropBrowse(): void {
+    if (this.filterTimer) clearTimeout(this.filterTimer);
+    this.filterTimer = null;
+    this.railGeneration++;
+    this.railRequests = {};
+    this.railsDirty = false;
+    this.categories = [];
+    this.railSlots = [];
+    this.sidebarCategoryIndex = new Map();
+    this.itemsByCategory = {};
+    this.serverItemsByCategory = {};
+    this.sortedByCategory = {};
+    this.filtered = null;
+    this.gridGenres = [];
+    this.genreCache = new WeakMap();
+    this.foldedNames = new WeakMap();
+    this.itemGenres = new WeakMap();
+    this.hiddenGenres = new WeakMap();
+    this.gridCategory = null;
+    this.collection = null;
+    this.managing = false;
+    this.browseReturn = null;
+    this.deepLinkBack = null;
+    this.clearDetail();
+    this.place(null, null);
+    this.clearLayer('detail');
+    this.clearLayer('grid');
+    this.clearLayer('browse');
+    this.showLayer('browse');
+    this.browseStale = true;
   }
 
   async open(account: PlaylistEntry): Promise<void> {
+    ProgramTranslation.release(this);
     this.clearPrompt.hide();
+    this.trailerPrompt.hide();
     this.collection = null;
     this.managing = false;
     this.dismissSort(null);
     const signal = this.beginRequests();
     this.account = account;
+    this.refreshMarks();
     this.deepLinkBack = null;
     this.browseReturn = null;
     this.browseStale = false;
@@ -729,11 +982,11 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     this.railsDirty = false;
     this.itemsByCategory = {};
     this.serverItemsByCategory = {};
+    this.sortedByCategory = {};
     this.sort = StorageService.getCatalogSort(this.parentalKind);
     this.browseSortReturn = null;
     this.resetBrowseRailOffsets = false;
     this.gridCategory = null;
-    this.categoryVirtualizer.setScrollOffset(0);
     this.gridVirtualizer.setScrollOffset(0);
     this.resume = this.visibleResume(account.id);
     this.clearLayer('browse');
@@ -781,6 +1034,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
       morph(this.layers.browse, this.loadingMarkup());
     }
     this.account = account;
+    this.refreshMarks();
     this.deepLinkBack = onDetailBack;
     await this.openDetail(item);
   }
@@ -792,6 +1046,9 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   private restoreBeneathDeepLink(): void {
     if ((this.gridCategory || this.collection) && this.layers.grid.querySelector('.catalog-grid')) {
       this.renderGrid();
+      // The deep link cut short a category the sidebar was loading.
+      const category = this.gridCategory;
+      if (category && !this.collection && !this.itemsByCategory[category.id]) void this.openGrid(category.id, true);
       return;
     }
     this.gridCategory = null;
@@ -800,9 +1057,10 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
       this.renderBrowse();
       return;
     }
-    // The deep link aborted a browse load (or switched accounts). Reload it
-    // only if the section is shown again (ensureLoaded), not behind Search.
-    this.browseStale = !!this.layers.browse.querySelector('.catalog-loading');
+    // The deep link aborted a browse load, switched accounts, or opened
+    // before the section ever loaded. Load it only if the section is shown
+    // again (ensureLoaded), not behind Search.
+    this.browseStale = true;
     this.showLayer('browse');
     // Nothing to land on until browse loads; the detail's key is gone.
     if (parseKey(this.focusScope.focusKey)?.mode !== 'browse') this.focusScope.track(null);
@@ -815,6 +1073,9 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     if (!this.browseStale && this.account?.id === account.id) {
       // Browse may have rendered while hidden, when no rail could be measured.
       this.requestNearRails();
+      this.repaintArt();
+      // Translation may have been turned over while the detail was hidden.
+      if (this.mode === 'detail') this.renderDetail(false);
       return;
     }
     log.debug(
@@ -827,10 +1088,20 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     void this.open(account);
   }
 
+  // The section was entered over a detail Search opened, which it keeps:
+  // Back from it goes to the section's own grid or browse, not to Search.
+  adoptDeepLink(): void {
+    if (!this.deepLinkBack) return;
+    this.deepLinkBack = () => {
+      if (this.account) this.ensureLoaded(this.account);
+    };
+  }
+
   // Search is closing over this section: drop a deep-linked detail it left
   // here and show what it opened over.
   leaveDeepLink(): void {
     if (!this.deepLinkBack) return;
+    ProgramTranslation.release(this);
     this.beginRequests();
     this.deepLinkBack = null;
     this.clearDetail();
@@ -846,11 +1117,24 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     }
     this.pickVia = 'key';
     try {
-      this.route(action);
+      this.withGridNav(() => this.route(action));
     } finally {
       this.pickVia = null;
     }
     this.flushRailUpdates();
+  }
+
+  // Geometric moves in the grid stay off the sidebar, which sits up and to
+  // the left of every cell; the sidebar is entered and left by its own keys.
+  private withGridNav(fn: () => void): void {
+    const view = this.mode === 'grid' && !this.openSortMenu() && this.sidebarFocusIndex() < 0
+      ? this.layers.grid.querySelector<HTMLElement>('.catalog-grid') : null;
+    if (view) this.nav.setRestrict(view);
+    try {
+      fn();
+    } finally {
+      if (view && this.mode === 'grid' && !this.openSortMenu()) this.nav.setRestrict(this.layers.grid);
+    }
   }
 
   private route(action: Action): void {
@@ -862,13 +1146,15 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
       return;
     }
     const current = this.current();
+    if (this.mode === 'grid' && this.moveSidebarFocus(action)) return;
     const sortRow = current?.closest<HTMLElement>('.catalog-sort, .catalog-collection-actions');
     const horizontalRegion = sortRow ?? (this.mode === 'browse'
-      ? current?.closest<HTMLElement>('.catalog-rail-track:not(.catalog-category-rail)') : null);
+      ? current?.closest<HTMLElement>('.catalog-rail-track, .catalog-rail-head') : null);
     if (horizontalRegion && (action === 'left' || action === 'right')) {
       this.nav.setRestrict(horizontalRegion);
-      this.nav.move(action);
+      const moved = this.nav.move(action);
       this.nav.setRestrict(this.layers[this.mode]);
+      if (!moved && action === 'left' && this.mode === 'grid') this.focusSidebar();
       return;
     }
     if (sortRow && action === 'down') {
@@ -879,7 +1165,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
         )
         : (this.browseSortReturn ? this.resolveKey(this.browseSortReturn) : null)
           ?? this.layers.browse.querySelector<HTMLElement>(
-            '[data-rail-key^="cat:"] .catalog-tile[data-focusable], .catalog-category-rail .catalog-cat[data-focusable]',
+            '[data-rail-key^="cat:"] .catalog-tile[data-focusable]',
           );
       if (target) {
         this.place(target, 'key');
@@ -887,8 +1173,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
       }
     }
     if (this.moveExtraFocus(action)) return;
-    if (this.mode === 'browse' && (action === 'left' || action === 'right')
-        && this.moveCategoryFocus(action)) return;
+    if (this.mode === 'browse' && this.moveRailSeeAll(action)) return;
     if (this.mode === 'grid'
         && (action === 'up' || action === 'down' || action === 'left' || action === 'right')) {
       if (this.current()?.closest('.catalog-sort, .catalog-collection-actions')) {
@@ -896,17 +1181,20 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
         return;
       }
       if (this.moveGridFocus(action)) return;
+      if (action === 'left' && this.focusSidebar()) return;
       if (action === 'up' && !this.nav.move('up')) this.handlers.onRevealTabBar();
       return;
     }
     switch (action) {
       case 'up': {
-        const origin = this.focusScope.focusKey;
+        // Down from the sort row passes a See all for the tile it stood over.
+        const origin = current?.hasAttribute('data-rail-see-all') ? this.seeAllTile(current)
+          ?? this.focusScope.focusKey : this.focusScope.focusKey;
         const firstCategory = this.mode === 'browse' ? this.layers.browse.querySelector(
-          '[data-rail-key^="cat:"], [data-rail-key="all-categories"]',
+          '[data-rail-key^="cat:"]',
         ) : null;
         if (firstCategory && current?.closest('.catalog-rail') === firstCategory) {
-          const trigger = this.layers.browse.querySelector<HTMLElement>('.catalog-sort .dropdown-trigger');
+          const trigger = this.layers.browse.querySelector<HTMLElement>('.catalog-sort [data-focusable]');
           if (trigger) {
             this.place(trigger, 'key');
             this.browseSortReturn = origin;
@@ -931,12 +1219,14 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
         this.onBack();
         return;
       default:
+        this.handleExtraAction(action);
         return;
     }
   }
 
   private onBack(): void {
     if (this.mode === 'detail') {
+      ProgramTranslation.release(this);
       this.clearDetail();
       if (this.deepLinkBack) {
         const back = this.deepLinkBack;
@@ -974,6 +1264,14 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   private onSelect(): void {
     const el = this.current();
     if (!el || !this.account) return;
+    if (el.dataset.sidebarKey !== undefined) {
+      this.switchFromSidebar(el);
+      return;
+    }
+    if (el.hasAttribute('data-all-categories')) {
+      void this.openAllCategories();
+      return;
+    }
     if (el.closest('.catalog-sort')) {
       const direction = el.dataset.sortDirection;
       if (direction === 'asc' || direction === 'desc') {
@@ -983,12 +1281,26 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
         }, direction);
         return;
       }
+      if (el.classList.contains('catalog-filter-input')) {
+        (el as HTMLInputElement).focus();
+        return;
+      }
       const dd = el.closest<HTMLElement>('.dropdown');
       if (el.hasAttribute('data-dropdown-trigger') && dd) {
         if (this.openSortMenu()) this.dismissSort(this.placementVia());
         else {
           this.nav.setRestrict(dd.querySelector<HTMLElement>('.dropdown-menu'));
           this.pick(this.placementVia(), () => toggleDropdown(this.container, this.nav, dd));
+        }
+      } else if (dd && el.dataset.dropdownValue !== undefined && /-grid-(genre|show)$/.test(dd.id)) {
+        const value = el.dataset.dropdownValue;
+        commitDropdownOption(el);
+        this.nav.setRestrict(this.layers[this.mode]);
+        const anchor = `#${dd.id} .dropdown-trigger`;
+        if (dd.id.slice(-6) === '-genre') {
+          this.applyFilter({ genre: value === 'all' ? '' : this.gridGenres[Number(value.slice(1))] ?? '' }, anchor);
+        } else {
+          this.applyFilter({ show: value as CatalogShowFilter }, anchor);
         }
       } else if (isCatalogSort(el.dataset.dropdownValue)) {
         const value = el.dataset.dropdownValue;
@@ -1001,8 +1313,17 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     }
     if (this.selectCollection(el)) return;
     if (el.dataset.categoryId !== undefined
-        && (el.classList.contains('catalog-cat') || el.classList.contains('catalog-see-all'))) {
+        && (el.classList.contains('catalog-see-all') || el.hasAttribute('data-rail-see-all'))) {
       void this.openGrid(el.dataset.categoryId);
+      return;
+    }
+    if (el.dataset.action === 'trailer' && this.mode === 'detail') {
+      this.watchTrailer();
+      return;
+    }
+    if (el.dataset.action === 'translate' && this.mode === 'detail') {
+      const header = this.translationHeader();
+      if (!ProgramTranslation.retry(this, header?.source, header?.text)) ProgramTranslation.toggle();
       return;
     }
     if (this.selectExtra(el)) return;
@@ -1019,6 +1340,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     if (kind === 'continue' || kind === 'watchlist') {
       this.gridCategory = null;
       this.collection = kind;
+      this.collectionFromSidebar = false;
       this.managing = manage !== undefined;
       this.gridRequest++;
       this.clearLayer('grid');
@@ -1078,6 +1400,8 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   private setManaging(managing: boolean): void {
     if (!this.collection) return;
     this.managing = managing;
+    // Done, the focus goes back up to Manage, above the cells.
+    if (!managing) this.gridVirtualizer.setScrollOffset(0);
     this.renderGrid(false);
     this.place(this.layers.grid.querySelector<HTMLElement>(managing
       ? `[data-grid-index="${this.gridFocusIndex}"] [data-focusable]`
@@ -1087,6 +1411,15 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   private leaveCollection(): void {
     this.collection = null;
     this.managing = false;
+    const first = this.collectionFromSidebar ? this.categories[0] : undefined;
+    this.collectionFromSidebar = false;
+    // Emptied from its sidebar row, it gives way to the first category there.
+    if (first) {
+      const via = this.placementVia();
+      void this.openGrid(first.id, true);
+      this.focusSidebar(via ?? 'key');
+      return;
+    }
     this.renderBrowse();
     this.clearLayer('grid');
   }
@@ -1114,6 +1447,51 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
         if (InputMode.current === 'keys') this.request(returnKey, 'back');
       },
     });
+  }
+
+  // The detail's YouTube trailer, if the panel gave one.
+  protected trailerId(): string { return ''; }
+
+  // The YouTube app takes over and Back never returns here, so the first
+  // trailer says so before it leaves.
+  private watchTrailer(): void {
+    const videoId = this.trailerId();
+    if (!videoId) return;
+    const open = (): void => openYoutubeTrailer(videoId, () => {
+      showToast(t('catalog.trailerFailed'));
+      this.onYoutubeSettled();
+    });
+    if (StorageService.getTrailerNoticeSeen()) {
+      open();
+      return;
+    }
+    const returnKey = this.focusScope.focusKey;
+    const settle = (): void => {
+      if (InputMode.current === 'keys') this.request(returnKey, 'back');
+    };
+    this.trailerPrompt.show({
+      title: t('catalog.trailerPromptTitle'),
+      message: t('catalog.trailerPromptMessage'),
+      confirmLabel: t('catalog.openYoutube'),
+      cancelLabel: t('common.cancel'),
+      danger: false,
+      onConfirm: () => {
+        StorageService.setTrailerNoticeSeen();
+        settle();
+        open();
+      },
+      onCancel: settle,
+    });
+  }
+
+  private readonly onYoutubeSettled = (): void => {
+    if (this.mode === 'detail' && this.trailerId()) this.renderDetail(false);
+  };
+
+  // Shown only when the detail has a trailer and the TV has YouTube.
+  protected trailerButton(): Safe | '' {
+    if (!this.trailerId() || !youtubeReady(this.onYoutubeSettled)) return '';
+    return this.detailIconButton('trailer', TRAILER_ICON, t('catalog.watchTrailer'));
   }
 
   private collectionTitle(kind: CollectionKind): string {
@@ -1163,19 +1541,151 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     return html`<div class="catalog-progress"><div class="catalog-progress-fill" style="width:${percent}%"></div></div>`;
   }
 
+  protected resumeBar(position: number, duration: number): Safe | '' {
+    if (position <= 0 || duration <= 0) return '';
+    const percent = Math.max(2, Math.min(100, Math.round(position / duration * 100)));
+    return html`<span class="detail-btn-progress"><span style="width:${percent}%"></span></span>`;
+  }
+
+  // Every name in a row opens to its longest one's width. As one closes and
+  // the next opens, whatever slides under a resting pointer is still the
+  // button it was on: its circle or its name. A row is measured again only
+  // when its names, the language, or the text size change.
+  protected fitIconNames(): void {
+    const textSize = document.documentElement.dataset.textSize ?? '';
+    const pending: Array<{ row: HTMLElement; id: string; key: string; width: number }> = [];
+    for (const row of Array.from(this.layers.detail.querySelectorAll<HTMLElement>('.detail-icon-row'))) {
+      const id = row.dataset.row ?? '';
+      const names = Array.from(row.querySelectorAll<HTMLElement>('.detail-icon-name'));
+      const key = `${getLocale()}|${textSize}|${names.map((name) => name.textContent).join('|')}`;
+      const fit = this.iconNameFits.get(id);
+      if (fit?.key === key && row.style.getPropertyValue('--name-width')) continue;
+      // The text's own extent, never the label's box, which the last fit sized.
+      let width = 0;
+      for (const name of names) width = Math.max(width, name.getBoundingClientRect().width);
+      if (width > 0) pending.push({ row, id, key, width: Math.ceil(width) });
+    }
+    for (const { row, id, key, width } of pending) {
+      this.iconNameFits.set(id, { key, width });
+      row.style.setProperty('--name-width', `${width}px`);
+    }
+  }
+
+  // After a detail render: fit the names, and put back the state a re-render
+  // strips with the template's classes (a held name, an instant switch).
+  protected refreshIconRows(): void {
+    this.fitIconNames();
+    if (this.heldName?.isConnected) this.heldName.classList.add('name-held');
+    if (this.instantRow?.isConnected) this.instantRow.classList.add('names-instant');
+  }
+
+  // A name still opening when the next one in its row takes focus switches
+  // at once: the two would slide at different speeds and the row's width
+  // would dip for a moment under a resting pointer.
+  private swapNames(el: HTMLElement): void {
+    const row = el.parentElement;
+    if (!row) return;
+    const now = Date.now();
+    const last = this.openedName;
+    this.openedName = { row, at: now };
+    if (!last || last.row !== row || now - last.at >= CONFIG.NAVIGATION.ICON_NAME_SLIDE_MS) return;
+    this.instantRow?.classList.remove('names-instant');
+    this.instantRow = row;
+    row.classList.add('names-instant');
+    // Only the latest swap ends the instant switch, after its own two frames.
+    const swap = ++this.instantSwaps;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (swap !== this.instantSwaps) return;
+      row.classList.remove('names-instant');
+      this.instantRow = null;
+    }));
+  }
+
+  // A pointer slipping off a round action onto nothing keeps its name open a
+  // moment; the next focus closes it at once, as the new name opens.
+  private holdName(el: HTMLElement): void {
+    this.releaseName();
+    el.classList.add('name-held');
+    this.heldName = el;
+    this.heldNameTimer = setTimeout(() => this.releaseName(), CONFIG.NAVIGATION.ICON_NAME_HOLD_MS);
+  }
+
+  private releaseName(): void {
+    if (this.heldNameTimer) clearTimeout(this.heldNameTimer);
+    this.heldNameTimer = null;
+    this.heldName?.classList.remove('name-held');
+    this.heldName = null;
+  }
+
+  // The row's circles and its longest name decide a wrap; the last fit rides
+  // in the template so a re-render keeps it. A row that wraps below the
+  // playback buttons is a nav container of its own, so Right from Resume
+  // stays on Resume's line, and is entered at its first button, never the
+  // destructive one nearest below Play; one sharing a line with its
+  // neighbours (the season mark) is not.
+  protected detailIconRow(id: string, buttons: Array<Safe | ''>, ownLine = true): Safe {
+    const shown = buttons.filter((button): button is Safe => button !== '');
+    const fit = this.iconNameFits.get(id);
+    const width = fit ? `;--name-width:${fit.width}px` : '';
+    return html`<div class="detail-icon-row" ${raw(ownLine ? 'data-nav-container data-nav-straight data-nav-enter="first" data-nav-remember' : '')} data-row="${id}"
+      style="--icon-count:${shown.length}${width}">${shown}</div>`;
+  }
+
+  protected translationSource(categoryId: string, id: string, name: string): TranslationSource | null {
+    return this.account ? catalogSource(this.parentalKind, { accountId: this.account.id, categoryId, name, id }) : null;
+  }
+
+  // A translation label without a plot to lead, on a line of its own below the
+  // title, whose line clamp would cut it.
+  protected titleLabel(view: ProgramView): Safe | '' {
+    const label = programTitleLabel(view);
+    return label ? html`<div class="detail-title-label">${label}</div>` : '';
+  }
+
+  // Shown for a title parental controls leave alone, once AI is set up. After a
+  // failed translation it offers Translate again, which asks once more.
+  protected translateButton(source: TranslationSource | null, text: ProgramText | null): Safe | '' {
+    if (!ProgramTranslation.available(source)) return '';
+    const failed = ProgramTranslation.stateOf(source, text)?.status === 'failed';
+    const on = ProgramTranslation.active && !failed;
+    return this.detailIconButton('translate', AI_ICON, failed ? t('ai.translate') : translateLabel(), on ? 'on' : '');
+  }
+
+  // Only a detail on screen asks for a translation; a hidden one lets its title go.
+  protected syncTranslation(): void {
+    const shown = this.container.isConnected && inShownView(this.container);
+    if (this.mode === 'detail' && shown) ProgramTranslation.show(this, this.translationTargets());
+    else ProgramTranslation.release(this);
+  }
+
+  // A round detail action; its name shows beside it while it has focus.
+  protected detailIconButton(key: string, icon: string, label: string, state: 'on' | 'danger' | '' = ''): Safe {
+    return html`
+      <button class="detail-icon-btn ${state}" data-focusable data-nav-rect data-key="${key}" data-action="${key}" aria-label="${label}">
+        <span class="detail-icon-circle">${raw(icon)}</span><span class="detail-icon-label"><span class="detail-icon-name">${label}</span></span>
+      </button>
+    `;
+  }
+
   // SpatialNav picked `el`: hand it to the scope, and keep the browse hero
   // (title + backdrop) in sync with the focused item tile. Category tiles and
   // non-browse modes leave the hero unchanged.
   private onFocusChanged(el: HTMLElement | null): void {
+    this.releaseName();
+    if (el?.classList.contains('detail-icon-btn')) {
+      this.fitIconNames();
+      this.swapNames(el);
+    } else {
+      this.openedName = null;
+    }
     if (this.mode === 'browse' && !el?.closest('.catalog-sort')) this.browseSortReturn = null;
     this.request(el ? this.keyFor(el) : null, this.pickVia);
+    if (this.mode === 'detail') this.syncTranslation();
     const gridCell = el?.closest<HTMLElement>('[data-grid-index]');
     if (this.mode === 'grid' && gridCell?.dataset.gridIndex !== undefined) {
       this.gridFocusIndex = parseInt(gridCell.dataset.gridIndex, 10);
       return;
     }
-    const categoryCell = el?.closest<HTMLElement>('[data-category-virtual-index]');
-    if (this.mode === 'browse' && categoryCell) return;
     if (this.mode !== 'browse' || !el) return;
     this.requestNearRails();
     this.heroFromTile(el);
@@ -1190,7 +1700,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     const id = el.dataset.itemId;
     if (id === undefined) return;
     const item = this.findItem(el.dataset.categoryId ?? '', id);
-    if (item) this.updateHero(this.itemName(item), this.itemPoster(item));
+    if (item) this.updateHero(this.itemName(item), this.itemPoster(item), this.itemBackdrop(item));
   }
 
   // A tile flush with the rail's scrollport would clip its focus ring; keep a
@@ -1222,14 +1732,46 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     return true;
   }
 
-  private updateHero(name: string, poster: string): void {
+  private updateHero(name: string, poster: string, backdrop = ''): void {
     const hero = this.layers.browse.querySelector<HTMLElement>('.catalog-hero');
     if (!hero) return;
     const title = this.layers.browse.querySelector<HTMLElement>('.catalog-hero-title');
     if (title) title.textContent = name; // textContent escapes untrusted names
-    // Poster sits inside a CSS url('…') string; percent-encode the characters
-    // that could break out of it (matches renderBrowse's heroBg).
-    const bg = poster ? poster.replace(/["'()\\\s]/g, encodeURIComponent) : '';
+    this.heroArt = { poster, backdrop };
+    const bg = this.heroUrl(this.heroArt);
+    hero.style.backgroundImage = bg ? `url('${bg}')` : 'none';
+  }
+
+  // The hero shows a title's wide backdrop once it has loaded, and its
+  // poster, which its tile has already fetched, until then or if it fails.
+  // The backdrop starts loading only once focus rests on the title.
+  private heroUrl(art: HeroArt): string {
+    const url = this.heroBackdrop(art);
+    // A re-render of the same hero keeps its wait running.
+    if (this.heroTimer === null || this.heroTimerUrl !== url) {
+      if (this.heroTimer !== null) clearTimeout(this.heroTimer);
+      this.heroTimer = null;
+      if (url && !this.art.has(url)) {
+        this.heroTimerUrl = url;
+        this.heroTimer = setTimeout(() => {
+          this.heroTimer = null;
+          this.artState(url);
+        }, HERO_ART_DELAY_MS);
+      }
+    }
+    return cssUrl(url && this.cachedArt(url) === 'loaded' ? url : art.poster);
+  }
+
+  // The hero always takes the compact 1280px backdrop.
+  private heroBackdrop(art: HeroArt): string {
+    return art.backdrop ? backdropUrl(cleanUrl(art.backdrop), true) : '';
+  }
+
+  // A backdrop loaded for the hero on screen: swap it in for the poster.
+  private refreshHeroArt(): void {
+    const hero = this.layers.browse.querySelector<HTMLElement>('.catalog-hero');
+    if (!hero || !this.heroArt) return;
+    const bg = this.heroUrl(this.heroArt);
     hero.style.backgroundImage = bg ? `url('${bg}')` : 'none';
   }
 
@@ -1240,7 +1782,10 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     categoryId: string,
     signal: AbortSignal,
   ): Promise<I[]> {
-    const loaded = await this.loadItems(account, categoryId, signal);
+    // A provider may leave an item's category out; the category it was listed
+    // under stands in, so locks, playback, records, and translation agree.
+    const loaded = (await this.loadItems(account, categoryId, signal)).map(item =>
+      this.itemCategoryId(item) ? item : this.withCategoryId(item, categoryId));
     const items = StorageService.getHideArabic()
       ? loaded.filter(item => !hiddenAsArabic(this.itemName(item)))
       : loaded;
@@ -1248,7 +1793,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     return items.filter(item => !ParentalControlService.isConcealed(
       catalogParentalRequest(this.parentalKind, {
         accountId: account.id,
-        categoryId: this.itemCategoryId(item) || categoryId,
+        categoryId: this.itemCategoryId(item),
         name: this.itemName(item),
         id: this.itemId(item),
       }),
@@ -1257,9 +1802,232 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
 
   private setCategoryItems(categoryId: string, items: I[]): void {
     this.serverItemsByCategory[categoryId] = items;
-    this.itemsByCategory[categoryId] = sortCatalogItems(
-      items, this.sort.by, getLocale(), this.sort.direction,
-    );
+    delete this.sortedByCategory[categoryId];
+    this.itemsByCategory[categoryId] = this.visibleItems(categoryId);
+    // A rail landing behind the grid gives its sidebar row a count.
+    const nav = this.mode === 'grid' ? this.sidebar() : null;
+    if (nav?.firstElementChild) this.renderSidebar(nav);
+  }
+
+  // A category's titles in the chosen order; sorted once per order, not per mark.
+  private sortedItems(categoryId: string): I[] {
+    let sorted = this.sortedByCategory[categoryId];
+    if (!sorted) {
+      sorted = sortCatalogItems(
+        this.serverItemsByCategory[categoryId] ?? [], this.sort.by, getLocale(), this.sort.direction,
+      );
+      this.sortedByCategory[categoryId] = sorted;
+    }
+    return sorted;
+  }
+
+  // ...without the ones the viewer hid.
+  private visibleItems(categoryId: string): I[] {
+    const sorted = this.sortedItems(categoryId);
+    return this.hiddenIds.size ? sorted.filter(item => !this.hiddenIds.has(this.itemId(item))) : sorted;
+  }
+
+  private rebuildItems(resort = false): void {
+    if (resort) this.sortedByCategory = {};
+    Object.keys(this.serverItemsByCategory).forEach(id => {
+      this.itemsByCategory[id] = this.visibleItems(id);
+    });
+    this.railSlots.forEach(slot => {
+      if (slot.state === 'loaded') {
+        slot.items = this.itemsByCategory[slot.category.id].slice(0, CONFIG.XTREAM.RAIL_ITEMS);
+      }
+    });
+    this.filtered = null;
+  }
+
+  // The viewer's watched and hidden titles of this section's account.
+  protected refreshMarks(): void {
+    const account = this.account;
+    const hidden = account
+      ? StorageService.catalogMarkIds(account.id, this.parentalKind, 'hidden') : new Set<string>();
+    this.watchedIds = account
+      ? StorageService.catalogMarkIds(account.id, this.parentalKind, 'watched') : new Set<string>();
+    const changed = hidden.size !== this.hiddenIds.size
+      || Array.from(hidden).some(id => !this.hiddenIds.has(id));
+    this.hiddenIds = hidden;
+    this.filtered = null;
+    if (changed) {
+      this.rebuildItems();
+      this.refreshResume();
+    }
+  }
+
+  // Flips the shown title's watched or hidden mark; true when it is now set.
+  protected toggleMark(flag: 'watched' | 'hidden', item: I): boolean {
+    const account = this.account;
+    if (!account) return false;
+    const id = this.itemId(item);
+    const on = !(flag === 'watched' ? this.watchedIds : this.hiddenIds).has(id);
+    StorageService.setCatalogMark(account.id, this.parentalKind, id, { [flag]: on });
+    this.refreshMarks();
+    return on;
+  }
+
+  protected watchedBadge(id: string): Safe | '' {
+    return this.watchedIds.has(id)
+      ? html`<span class="catalog-watched-badge" title="${t('catalog.watched')}">${raw(CHECK_ICON)}</span>`
+      : '';
+  }
+
+  private flushQuery(input: HTMLInputElement): void {
+    if (!this.filterTimer) return;
+    clearTimeout(this.filterTimer);
+    this.filterTimer = null;
+    this.commitQuery(input.value);
+  }
+
+  // Off the grid the query is only kept, for the grid to show when it returns.
+  private commitQuery(query: string): void {
+    if (this.mode === 'grid') this.applyFilter({ query }, null);
+    else {
+      this.filter = { ...this.filter, query };
+      this.filtered = null;
+    }
+  }
+
+  private filtersActive(): boolean {
+    const f = this.filter;
+    return !!(f.query.trim() || f.genre || f.show !== 'all');
+  }
+
+  private filterInput(): HTMLInputElement | null {
+    return this.layers.grid.querySelector<HTMLInputElement>('.catalog-filter-input');
+  }
+
+  // The category grid's titles after the viewer's genre, show, and search filters.
+  private gridItems(): I[] {
+    const cat = this.gridCategory;
+    if (!cat) return [];
+    let f = this.filter;
+    const base = f.show === 'hidden'
+      ? this.serverItemsByCategory[cat.id] ?? []
+      : this.itemsByCategory[cat.id] ?? [];
+    let key = JSON.stringify([cat.id, f, this.sort]);
+    if (this.filtered && this.filtered.source === base && this.filtered.key === key) {
+      return this.filtered.items;
+    }
+    // A genre whose last title the viewer hid is no longer offered, so it stops filtering.
+    if (f.genre && this.categoryGenres(cat.id, f.show).indexOf(f.genre) < 0) {
+      f = this.filter = { ...f, genre: '' };
+      key = JSON.stringify([cat.id, f, this.sort]);
+    }
+    const query = foldSearchText(f.query.trim());
+    let items = f.show === 'hidden'
+      ? this.sortedItems(cat.id).filter(item => this.hiddenIds.has(this.itemId(item)))
+      : base;
+    if (f.genre) items = items.filter(item => this.genresOf(item).indexOf(f.genre) >= 0);
+    if (f.show === 'watched') items = items.filter(item => this.watchedIds.has(this.itemId(item)));
+    if (f.show === 'unwatched') items = items.filter(item => !this.watchedIds.has(this.itemId(item)));
+    if (query) {
+      const all = this.sortedItems(cat.id);
+      let folded = this.foldedNames.get(all);
+      if (!folded) {
+        const names: Record<string, string> = {};
+        for (const item of all) names[this.itemId(item)] = foldSearchText(this.itemName(item));
+        folded = names;
+        this.foldedNames.set(all, folded);
+      }
+      const byId = folded;
+      items = items.filter(item => (byId[this.itemId(item)] ?? '').indexOf(query) >= 0);
+    }
+    this.filtered = { source: base, key, items };
+    return items;
+  }
+
+  // The genres of the titles Show lists: the visible ones, or the hidden ones.
+  private categoryGenres(categoryId: string, show: CatalogShowFilter): string[] {
+    if (show === 'hidden') {
+      const server = this.serverItemsByCategory[categoryId] ?? [];
+      const cached = this.hiddenGenres.get(server);
+      if (cached && cached.hidden === this.hiddenIds) return cached.genres;
+      const genres = this.collectGenres(server.filter(item => this.hiddenIds.has(this.itemId(item))));
+      this.hiddenGenres.set(server, { hidden: this.hiddenIds, genres });
+      return genres;
+    }
+    const items = this.itemsByCategory[categoryId] ?? [];
+    let genres = this.genreCache.get(items);
+    if (!genres) {
+      genres = this.collectGenres(items);
+      this.genreCache.set(items, genres);
+    }
+    return genres;
+  }
+
+  private collectGenres(items: I[]): string[] {
+    const seen: Record<string, true> = {};
+    const genres: string[] = [];
+    for (const item of items) {
+      for (const genre of this.genresOf(item)) {
+        if (!seen[genre]) {
+          seen[genre] = true;
+          genres.push(genre);
+        }
+      }
+    }
+    return genres.sort((a, b) => a.localeCompare(b, getLocale()));
+  }
+
+
+  private genresOf(item: I): string[] {
+    let genres = this.itemGenres.get(item);
+    if (!genres) {
+      genres = splitGenres(this.itemGenre(item));
+      this.itemGenres.set(item, genres);
+    }
+    return genres;
+  }
+
+  private applyFilter(patch: Partial<GridFilter>, anchor: string | null): void {
+    this.filter = { ...this.filter, ...patch };
+    this.filtered = null;
+    this.gridFocusIndex = 0;
+    this.gridVirtualizer.setScrollOffset(0);
+    this.renderGrid(false);
+    if (!anchor) return;
+    // Clearing the genre can drop the Genre dropdown itself; Show is always there.
+    const el = this.layer().querySelector<HTMLElement>(anchor)
+      ?? this.layer().querySelector(`#${this.scopeName()}-grid-show`)?.querySelector<HTMLElement>('.dropdown-trigger')
+      ?? null;
+    this.place(el, this.placementVia());
+  }
+
+  private filterControls(): Safe {
+    const cat = this.gridCategory;
+    const genres = cat ? this.categoryGenres(cat.id, this.filter.show) : [];
+    this.gridGenres = genres;
+    const genreIndex = genres.indexOf(this.filter.genre);
+    const show: Array<{ value: CatalogShowFilter; label: string }> = [
+      { value: 'all', label: t('catalog.showAll') },
+      { value: 'unwatched', label: t('catalog.showNotWatched') },
+      { value: 'watched', label: t('catalog.showWatched') },
+      { value: 'hidden', label: t('catalog.showHidden') },
+    ];
+    return html`
+      ${genres.length > 1 || this.filter.genre ? html`
+        <div class="catalog-filter-group catalog-filter-genre">
+          <span class="catalog-sort-label">${t('catalog.genre')}</span>
+          ${dropdown(`${this.scopeName()}-grid-genre`, [
+            { value: 'all', label: t('catalog.allGenres') },
+            ...genres.map((genre, index) => ({ value: `g${String(index)}`, label: genre })),
+          ], genreIndex >= 0 ? `g${String(genreIndex)}` : 'all')}
+        </div>
+      ` : ''}
+      <div class="catalog-filter-group">
+        <span class="catalog-sort-label">${t('catalog.show')}</span>
+        ${dropdown(`${this.scopeName()}-grid-show`, show, this.filter.show)}
+      </div>
+      <label class="catalog-filter-search">
+        <span class="catalog-filter-icon">${raw(SEARCH_ICON)}</span>
+        <input type="text" class="settings-input catalog-filter-input" data-focusable
+               data-key="filter-query" value="${this.filter.query}"
+               placeholder="${t('catalog.searchCategory')}">
+      </label>
+    `;
   }
 
   private openSortMenu(): HTMLElement | null {
@@ -1279,16 +2047,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     if (applied) {
       this.sort = sort;
       this.browseSortReturn = null;
-      Object.keys(this.serverItemsByCategory).forEach(id => {
-        this.itemsByCategory[id] = sortCatalogItems(
-          this.serverItemsByCategory[id], sort.by, getLocale(), sort.direction,
-        );
-      });
-      this.railSlots.forEach(slot => {
-        if (slot.state === 'loaded') {
-          slot.items = this.itemsByCategory[slot.category.id].slice(0, CONFIG.XTREAM.RAIL_ITEMS);
-        }
-      });
+      this.rebuildItems(true);
       this.gridFocusIndex = 0;
       this.gridVirtualizer.setScrollOffset(0);
       this.resetBrowseRailOffsets = true;
@@ -1306,20 +2065,34 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   private visibleResume(accountId: string): ResumeEntry[] {
     return StorageService.getResumeList(accountId)
       .filter(entry => entry.kind === this.resumeKind && !hiddenAsArabic(entry.name)
-        && !isResumeConcealed(entry));
+        && !isResumeConcealed(entry)
+        && !this.hiddenIds.has((this.resumeKind === 'vod' ? entry.itemId : entry.watchlistOwner?.itemId) ?? ''));
   }
 
   protected visibleWatchlist(kind: WatchlistKind): WatchlistEntry[] {
     return StorageService.getWatchlist(this.account!.id, kind)
-      .filter(entry => !hiddenAsArabic(entry.name) && !isWatchlistConcealed(entry));
+      .filter(entry => !hiddenAsArabic(entry.name) && !isWatchlistConcealed(entry)
+        && !this.hiddenIds.has(entry.itemId));
   }
 
   protected findItem(categoryId: string, id: string): I | null {
-    const inCat = this.itemsByCategory[categoryId] ?? [];
+    const inCat = this.serverItemsByCategory[categoryId] ?? this.itemsByCategory[categoryId] ?? [];
     return inCat.find((x) => this.itemId(x) === id) ?? this.fallbackItem(id);
   }
 
-  private async openGrid(categoryId: string): Promise<void> {
+  // Cancels the grid's previous load; the new one ends with `signal` too
+  // until `done` unlinks it.
+  private startGridLoad(signal: AbortSignal): { signal: AbortSignal; done(): void } {
+    this.gridLoad?.abort();
+    const load = new AbortController();
+    this.gridLoad = load;
+    const abort = () => load.abort();
+    if (signal.aborted) load.abort();
+    else signal.addEventListener('abort', abort);
+    return { signal: load.signal, done: () => signal.removeEventListener('abort', abort) };
+  }
+
+  private async openGrid(categoryId: string, fromSidebar = false): Promise<void> {
     if (!this.account) return;
     const account = this.account;
     const signal = this.requestSignal;
@@ -1327,19 +2100,36 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     this.collection = null;
     this.managing = false;
     this.gridCategory = this.categories.find((c) => c.id === categoryId) ?? null;
+    this.filter = NO_FILTER;
+    this.filtered = null;
+    if (this.filterTimer) clearTimeout(this.filterTimer);
+    this.filterTimer = null;
     const request = ++this.gridRequest;
-    this.clearLayer('grid');
+    this.gridLoading = false;
+    if (!fromSidebar) this.clearLayer('grid');
     if (!this.itemsByCategory[categoryId]) {
-      this.renderLoading('grid');
+      if (fromSidebar) {
+        this.gridLoading = true;
+        this.gridFocusIndex = 0;
+        this.gridVirtualizer.setScrollOffset(0);
+        this.renderGrid(false);
+      } else {
+        this.renderLoading('grid');
+      }
+      const load = this.startGridLoad(signal);
       try {
         const inflight = this.railRequests[categoryId];
         const items = await (inflight && !inflight.signal.aborted
           ? inflight.promise
-          : this.loadVisibleItems(account, categoryId, signal));
-        if (signal.aborted || this.account?.id !== account.id) return;
+          : this.loadVisibleItems(account, categoryId, load.signal));
+        if (signal.aborted || this.account?.id !== account.id) {
+          if (request === this.gridRequest) this.gridLoading = false;
+          return;
+        }
         this.setCategoryItems(categoryId, items);
       } catch (err) {
-        if (signal.aborted) return;
+        if (request === this.gridRequest) this.gridLoading = false;
+        if (signal.aborted || load.signal.aborted) return;
         log.error(
           'Catalog category load failed',
           'event=xtream.view.load.failed',
@@ -1347,8 +2137,11 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
           `mode=${this.parentalKind}`,
           err,
         );
+      } finally {
+        load.done();
       }
       if (signal.aborted || this.account?.id !== account.id) return;
+      if (request === this.gridRequest) this.gridLoading = false;
       // Back (or another category) may have superseded this grid meanwhile.
       if (this.mode !== 'grid' || request !== this.gridRequest) {
         log.debug(
@@ -1360,11 +2153,185 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
         );
         return;
       }
-      this.clearLayer('grid');
+      if (!fromSidebar) this.clearLayer('grid');
     }
     this.gridFocusIndex = 0;
     this.gridVirtualizer.setScrollOffset(0);
-    this.renderGrid();
+    this.renderGrid(!fromSidebar);
+  }
+
+  // A title's backdrop: the first that has not failed of the details' own,
+  // the one that loaded on an earlier open, and the catalog list's. Keyed by
+  // account, as providers reuse ids.
+  protected titleBackdrop(accountId: string, id: string, info: string | undefined, listed: string | undefined): string {
+    const key = `${accountId}|${id}`;
+    const candidates = [info, this.itemBackdrops.get(key), listed].filter((b): b is string => !!b);
+    // A skipped candidate that settles later re-renders the detail too.
+    this.detailCandidateUrls = candidates.map(b => backdropUrl(cleanUrl(b)));
+    this.detailCompactUrls = candidates.map(b => backdropUrl(cleanUrl(b), true));
+    // A failed or stalled candidate is skipped, unless its compact copy loaded.
+    const usable = (b: string): boolean => {
+      const url = backdropUrl(cleanUrl(b));
+      return (this.art.get(url) !== 'failed' && !this.slowArt.has(url))
+        || this.cachedArt(backdropUrl(cleanUrl(b), true)) === 'loaded';
+    };
+    const backdrop = candidates.find(usable) ?? '';
+    if (backdrop && this.art.get(backdropUrl(cleanUrl(backdrop))) === 'loaded') {
+      this.itemBackdrops.delete(key);
+      this.itemBackdrops.set(key, backdrop);
+      this.itemBackdrops.forEach((_, k) => {
+        if (this.itemBackdrops.size > CONFIG.XTREAM.ART_CACHE_MAX_ITEMS) this.itemBackdrops.delete(k);
+      });
+    }
+    return backdrop;
+  }
+
+  // The art a detail shows. The copy never waits for it: the backdrop loads
+  // first, and only if it is missing, fails, or stalls is the poster tried
+  // (not while details that may name a backdrop are still loading). Each shows
+  // only once loaded, so a dead link leaves no art rather than a broken image,
+  // and what is on screen stays until its replacement has loaded.
+  protected detailArt(title: string, poster: string, backdrop: string, pending: boolean): DetailArt {
+    const b = backdrop ? backdropUrl(cleanUrl(backdrop)) : '';
+    const p = cleanUrl(poster);
+    this.detailArtUrls = [b, p].filter(Boolean);
+    let next: DetailArt | null = null;
+    const bs = b ? this.artState(b) : 'none';
+    // The hero's compact copy, if it loaded, stands in while the original loads
+    // and stays if the original fails.
+    const compact = b ? backdropUrl(cleanUrl(backdrop), true) : '';
+    if (bs === 'loaded') next = { title, backdrop: b, poster: '' };
+    else if ((bs === 'loading' || bs === 'failed') && compact !== b && this.cachedArt(compact) === 'loaded') {
+      next = { title, backdrop: compact, poster: '' };
+    }
+    else if ((bs === 'none' || bs === 'failed' || this.slowArt.has(b)) && !pending) {
+      const ps = p ? this.artState(p) : 'none';
+      if (ps === 'loaded') next = { title, backdrop: '', poster: p };
+      else if (ps !== 'loading') next = { title, backdrop: '', poster: '' };
+    }
+    const shown = this.detailArtShown?.title === title ? this.detailArtShown : null;
+    this.detailArtShown = next ?? shown;
+    return this.detailArtShown ?? { title, backdrop: '', poster: '' };
+  }
+
+  // The backdrop layer, outside the scroller: it fills the view and reaches up
+  // under the tab bar. Keyed, so the scroller after it keeps its node while
+  // the poster card comes and goes.
+  protected detailBackdrop(art: DetailArt): Safe {
+    const bg = cssUrl(art.backdrop);
+    return html`
+      ${bg
+        ? html`<div class="detail-backdrop" data-key="detail-backdrop" data-under-tab-bar
+                    style="background-image: url('${bg}')"></div>`
+        : html`<div class="detail-backdrop" data-key="detail-backdrop" data-under-tab-bar></div>`}
+      <div class="detail-backdrop-scrim" data-key="detail-scrim"></div>
+    `;
+  }
+
+  // The poster card at the right.
+  protected detailPoster(art: DetailArt): Safe | '' {
+    return art.poster ? html`
+      <div class="detail-poster-art" data-key="detail-poster"><img class="catalog-poster" src="${art.poster}" alt=""></div>` : '';
+  }
+
+  // A preloaded image settled: show what changed without moving the page.
+  protected onArtSettled(): void { this.renderDetail(); }
+
+  // Art that settled while the view was covered shows once it is shown again.
+  private repaintArt(): void {
+    if (this.mode === 'detail') this.onArtSettled();
+    else if (this.mode === 'browse') this.refreshHeroArt();
+  }
+
+  // Whether an image has loaded, preloading it on first ask. A dead link
+  // shows nothing useful (a CSS background has no error event, an <img> a
+  // broken icon), so art shows only once it has loaded.
+  private artState(url: string): 'none' | 'loading' | 'loaded' | 'failed' {
+    if (!url) return 'none';
+    const known = this.cachedArt(url);
+    if (known) return known;
+    this.art.set(url, 'loading');
+    this.trimArt();
+    const img = new Image();
+    const request = {
+      img,
+      timers: [
+        setTimeout(() => {
+          if (this.art.get(url) !== 'loading') return;
+          this.slowArt.add(url);
+          this.artChanged(url, 'failed');
+        }, ART_SLOW_MS),
+        setTimeout(() => this.retireArt(url), ART_ABANDON_MS),
+      ],
+    };
+    this.artRequests.set(url, request);
+    const settle = (state: 'loaded' | 'failed') => () => {
+      if (this.artRequests.get(url) !== request) return;
+      request.timers.forEach(clearTimeout);
+      this.artRequests.delete(url);
+      this.art.set(url, state);
+      this.slowArt.delete(url);
+      this.artChanged(url, state);
+      this.trimArt();
+    };
+    img.onload = settle('loaded');
+    img.onerror = settle('failed');
+    img.src = url;
+    return 'loading';
+  }
+
+  // Cancel a download and forget its URL. What shows meanwhile stays until a
+  // later ask loads the URL afresh.
+  private retireArt(url: string): void {
+    const request = this.artRequests.get(url);
+    if (!request) return;
+    this.artRequests.delete(url);
+    request.timers.forEach(clearTimeout);
+    request.img.onload = request.img.onerror = null;
+    request.img.removeAttribute('src');
+    if (this.art.get(url) === 'loading') this.art.delete(url);
+    this.slowArt.delete(url);
+  }
+
+  // A known image's state, marking it recently used without loading it.
+  private cachedArt(url: string): 'loading' | 'loaded' | 'failed' | undefined {
+    const known = this.art.get(url);
+    if (known) {
+      this.art.delete(url);
+      this.art.set(url, known);
+    }
+    return known;
+  }
+
+  // Drop the least recently asked art beyond the cap. Art still loading or
+  // on screen stays, so a dropped entry only costs a re-check later.
+  private trimArt(): void {
+    let excess = this.art.size - CONFIG.XTREAM.ART_CACHE_MAX_ITEMS;
+    if (excess <= 0) return;
+    const shown = this.detailArtShown;
+    const keep = new Set<string>([
+      this.heroArt ? this.heroBackdrop(this.heroArt) : '',
+      shown?.backdrop ?? '', shown?.poster ?? '',
+      ...this.detailArtUrls, ...this.detailCandidateUrls, ...this.detailCompactUrls,
+    ]);
+    this.art.forEach((state, url) => {
+      if (excess > 0 && state !== 'loading' && !keep.has(url)) {
+        this.art.delete(url);
+        excess--;
+      }
+    });
+  }
+
+  // Re-render only for art the shown screen uses; a hidden view (the player
+  // over it) re-renders when it shows again.
+  private artChanged(url: string, state: 'loaded' | 'failed'): void {
+    if (!inShownView(this.layers[this.mode])) return;
+    if (this.mode === 'detail') {
+      if (this.detailArtUrls.indexOf(url) >= 0 || this.detailCandidateUrls.indexOf(url) >= 0) this.onArtSettled();
+    } else if (this.mode === 'browse' && state === 'loaded' && this.heroArt
+        && this.heroBackdrop(this.heroArt) === url) {
+      this.refreshHeroArt();
+    }
   }
 
   protected posterCell(name: string, poster: string): Safe {
@@ -1387,6 +2354,8 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   // Lock badges follow the unlock session without changing what is listed.
   refreshLocks(): void {
     if (!this.layer().querySelector('.catalog-view')) return;
+    // The sidebar's rows carry lock badges too; only the shown window repaints.
+    this.sidebarWindow = '';
     if (this.mode === 'browse') this.renderBrowse(false);
     else if (this.mode === 'grid') this.renderGrid(false);
   }
@@ -1398,7 +2367,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
       <div class="catalog-tile" ${raw(managing ? '' : 'data-focusable')} data-key="i:${cat}:${id}"
            data-item-id="${id}" data-category-id="${cat}">
         <div class="catalog-poster-wrap">${this.posterCell(this.itemName(item), this.itemPoster(item))}${
-          this.itemLockBadge(cat, id)}${overlay}</div>
+          this.itemLockBadge(cat, id)}${this.watchedBadge(id)}${overlay}</div>
         <div class="catalog-tile-name">${this.itemName(item)}</div>
       </div>
     `;
@@ -1409,7 +2378,9 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     const id = group.category.id;
     const total = this.itemsByCategory[id]?.length ?? group.items.length;
     const tiles = group.items.map((it) => this.tile(it));
-    if (total > group.items.length) {
+    // A category with hidden titles keeps a way to its grid, where Show: Hidden lists them.
+    const hidden = (this.serverItemsByCategory[id]?.length ?? total) > total;
+    if (total > group.items.length || hidden) {
       tiles.push(html`
         <div class="catalog-tile catalog-see-all" data-focusable data-key="all:${id}"
              data-category-id="${id}">
@@ -1422,7 +2393,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
         </div>
       `);
     }
-    return this.rail(`cat:${id}`, group.category.name, tiles);
+    return this.rail(`cat:${id}`, group.category.name, tiles, id);
   }
 
   // A loading rail keeps a loaded rail's title, height, and tile columns, so
@@ -1439,7 +2410,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     return html`
       <div class="catalog-rail" data-key="rail:cat:${id}" data-rail-key="cat:${id}" data-rail-pending
            aria-busy="true">
-        <h2 class="catalog-rail-title">${category.name}</h2>
+        ${this.railHead(category.name, id)}
         <div class="catalog-rail-track" data-edge-scroll>${tiles}</div>
       </div>
     `;
@@ -1450,22 +2421,17 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   private leadingHero(): I | null {
     for (const slot of this.railSlots) {
       if (this.railHidden(slot)) continue;
-      if (slot.state === 'loaded') return slot.items[0];
-      break;
+      if (slot.state !== 'loaded') break;
+      // A rail whose titles are all hidden stays in browse but has no hero.
+      if (slot.items.length) return slot.items[0];
     }
     return this.heroFallback();
   }
 
   // A rail that failed or came back empty is left out of browse.
   private railHidden(slot: RailSlot<C, I>): boolean {
-    return slot.state === 'failed' || (slot.state === 'loaded' && !slot.items.length);
-  }
-
-  // Once some categories have no rail, "All Categories" lists every category,
-  // rails included, so it is the one complete index of the catalog.
-  private allCategoriesShown(): boolean {
-    return this.categories.length > this.railSlots.length
-      || this.railSlots.some(slot => this.railHidden(slot));
+    return slot.state === 'failed' || (slot.state === 'loaded' && !slot.items.length
+      && !(this.serverItemsByCategory[slot.category.id]?.length));
   }
 
   // Loads the rails on screen, the first one below it, and the one after the
@@ -1584,8 +2550,9 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     this.renderBrowseHeld();
     if (picked) this.restoreHero(picked);
     const key = this.focusScope.focusKey;
-    if (focused?.mode === 'browse' && focused.key.indexOf('pending:') === 0 && key !== null
-        && !this.resolveKey(key)) {
+    // A loading rail's See all goes with its rail too.
+    if (focused?.mode === 'browse' && (focused.key.indexOf('pending:') === 0 || focused.key.indexOf('see-all:') === 0)
+        && key !== null && !this.resolveKey(key)) {
       // Without revealing a ring the pointer hid.
       this.place(this.landingAfterRails(railOrder, focused) ?? this.nav.first(), null);
     } else {
@@ -1596,19 +2563,23 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
 
   // The hero a focused title put up in place of the leading one, which a
   // rail landing re-render keeps whatever the focus rests on.
-  private pickedHero(): { name: string; background: string } | null {
+  private pickedHero(): { name: string; background: string; art: HeroArt | null } | null {
     const hero = this.layers.browse.querySelector<HTMLElement>('.catalog-hero');
     const name = this.layers.browse.querySelector('.catalog-hero-title')?.textContent ?? '';
     if (!hero) return null;
     const leading = this.leadingHero();
-    if (name === (leading ? this.itemName(leading) : this.kicker)) return null;
-    return { name, background: hero.style.backgroundImage };
+    // The section name is what the hero shows before any rail has a title.
+    if (name === this.kicker || (leading && name === this.itemName(leading))) return null;
+    return { name, background: hero.style.backgroundImage, art: this.heroArt };
   }
 
-  private restoreHero(picked: { name: string; background: string }): void {
+  private restoreHero(picked: { name: string; background: string; art: HeroArt | null }): void {
     const hero = this.layers.browse.querySelector<HTMLElement>('.catalog-hero');
     const title = this.layers.browse.querySelector<HTMLElement>('.catalog-hero-title');
-    if (hero) hero.style.backgroundImage = picked.background;
+    this.heroArt = picked.art;
+    // Recomputed, so a backdrop that loaded while the view was covered shows.
+    const bg = picked.art ? this.heroUrl(picked.art) : '';
+    if (hero) hero.style.backgroundImage = picked.art ? (bg ? `url('${bg}')` : 'none') : picked.background;
     if (title) title.textContent = picked.name;
   }
 
@@ -1623,7 +2594,14 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     const first = railOrder.findIndex(rail => rail.getBoundingClientRect().bottom > top);
     const candidates = first < 0 ? [] : railOrder.slice(first)
       .map(rail => ({ rail, top: rail.getBoundingClientRect().top }));
-    this.renderBrowse(false);
+    // So the hero's backdrop wait runs on instead of restarting for the
+    // leading title in between.
+    this.heldHero = this.pickedHero();
+    try {
+      this.renderBrowse(false);
+    } finally {
+      this.heldHero = null;
+    }
     const held = candidates.find(c => c.rail.isConnected);
     // At the top, a rail added above shows rather than pushing what was there.
     if (!rails || !held || rails.scrollTop === 0) return;
@@ -1647,9 +2625,11 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
       start = after.indexOf(before[i]) + (i === index ? 0 : 1);
       break;
     }
-    const column = Number(focused.key.slice(focused.key.lastIndexOf(':') + 1)) || 0;
+    const column = focused.key.indexOf('pending:') === 0
+      ? Number(focused.key.slice(focused.key.lastIndexOf(':') + 1)) || 0 : 0;
+    // A rail's tiles, not the See all above them.
     const tilesOf = (rail: HTMLElement): HTMLElement[] =>
-      Array.from(rail.querySelectorAll<HTMLElement>('[data-focusable]'));
+      Array.from(rail.querySelectorAll<HTMLElement>('.catalog-rail-track [data-focusable]'));
     for (let i = start; i < after.length; i++) {
       const tiles = tilesOf(after[i]);
       if (!tiles.length) continue;
@@ -1659,16 +2639,51 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
       const tiles = tilesOf(after[i]);
       if (tiles.length) return tiles[0];
     }
-    return null;
+    return this.layers.browse.querySelector<HTMLElement>('[data-all-categories]');
   }
 
-  protected rail(key: string, title: string, items: Safe[]): Safe {
+  protected rail(key: string, title: string, items: Safe[], categoryId?: string): Safe {
     return html`
       <div class="catalog-rail" data-key="rail:${key}" data-rail-key="${key}">
-        <h2 class="catalog-rail-title">${title}</h2>
+        ${categoryId === undefined ? html`<h2 class="catalog-rail-title">${title}</h2>` : this.railHead(title, categoryId)}
         <div class="catalog-rail-track" data-edge-scroll>${items}</div>
       </div>
     `;
+  }
+
+  private railHead(title: string, categoryId: string): Safe {
+    return html`
+      <div class="catalog-rail-head">
+        <h2 class="catalog-rail-title">${title}</h2>
+        <button class="btn catalog-collection-button catalog-collection-manage" type="button" data-self-activate
+                data-focusable data-key="see-all:${categoryId}" data-category-id="${categoryId}" data-rail-see-all>
+          <span>${t('catalog.seeAll')}</span>
+          <span class="catalog-action-icon">${raw(CHEVRON_RIGHT_ICON)}</span>
+        </button>
+      </div>
+    `;
+  }
+
+  private allCategoriesButton(): Safe {
+    return html`
+      <button class="btn catalog-all-categories" type="button" data-self-activate
+              data-focusable data-key="all-categories" data-all-categories>
+        <span class="catalog-all-categories-icon">${raw(CATEGORIES_ICON)}</span>
+        <span class="catalog-all-categories-label">${t('catalog.allCategories')}</span>
+        <span class="catalog-all-categories-count">${String(this.categories.length)}</span>
+        <span class="catalog-all-categories-chevron">${raw(CHEVRON_RIGHT_ICON)}</span>
+      </button>
+    `;
+  }
+
+  private async openAllCategories(): Promise<void> {
+    const first = this.categories[0];
+    if (!first) return;
+    const via = this.placementVia();
+    // Shown at once, so the row takes the ring before the category loads.
+    const opening = this.openGrid(first.id, true);
+    if (this.mode === 'grid' && this.gridCategory === first) this.focusSidebar(via ?? 'key');
+    await opening;
   }
 
   private loadingMarkup(): Safe {
@@ -1689,7 +2704,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
   private sortControls(): Safe {
     const by = this.sort.by;
     return html`
-      <div class="catalog-sort" data-nav-container data-self-activate>
+      <div class="catalog-sort" data-nav-container data-nav-straight data-self-activate>
         <span class="catalog-sort-label">${t('catalog.sortBy')}</span>
         ${dropdown(`${this.scopeName()}-${this.mode}-sort`, [
           { value: 'default', label: t('catalog.sortDefault') },
@@ -1712,6 +2727,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
             `)}
           </div>
         ` : ''}
+        ${this.mode === 'grid' && !this.collection ? this.filterControls() : ''}
       </div>
     `;
   }
@@ -1725,36 +2741,30 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     const continueRail = this.collectionRail('continue');
     const watchlistRail = this.collectionRail('watchlist');
     const hasContent = this.categories.length > 0 || !!continueRail || !!watchlistRail;
-    // A poster URL sits inside a CSS url('…') string, where the html escaper's
-    // entity encoding is decoded before CSS parses it; percent-encode the
-    // characters that could break out of the string.
-    const heroBg = hero ? this.itemPoster(hero).replace(/["'()\\\s]/g, encodeURIComponent) : '';
-    // Once some categories have no rail, "All Categories" lists every category,
-    // rails included, so it is the one complete index of the catalog.
-    const moreCats = this.allCategoriesShown() ? this.categories : [];
-    const previousCategoryRail = browse.querySelector<HTMLElement>('.catalog-category-rail');
-    if (restoreFocus && previousCategoryRail) {
-      this.categoryVirtualizer.setScrollOffset(previousCategoryRail.scrollLeft);
-    }
-    const categoryViewport = previousCategoryRail?.clientWidth || CATEGORY_RAIL_VIEWPORT;
-    const categoryRange = this.categoryVirtualizer.getRange(moreCats.length, categoryViewport);
-    this.categoryWindow = `${String(moreCats.length)}:${String(categoryRange.start)}:${String(categoryRange.end)}`;
-
+    // A held re-render keeps the title focus put up in place of the leading one.
+    const picked = this.heldHero;
+    this.heroArt = picked?.art
+      ?? (hero ? { poster: this.itemPoster(hero), backdrop: this.itemBackdrop(hero) } : null);
+    const heroBg = this.heroArt ? this.heroUrl(this.heroArt) : '';
+    const heroName = picked?.art ? picked.name : hero ? this.itemName(hero) : this.kicker;
     morph(browse, html`
       <div class="catalog-view catalog-browse" data-nav-container>
         ${!hasContent
           ? html`<p class="catalog-hint catalog-empty">${this.emptyMessage}</p>`
           : html`
-            <div class="catalog-hero" style="background-image: url('${heroBg}')">
+            <div class="catalog-hero" data-under-tab-bar style="background-image: url('${heroBg}')">
               <div class="catalog-hero-scrim"></div>
             </div>
             <div class="catalog-hero-body">
               <div class="catalog-hero-kicker">${this.kicker}</div>
-              <h1 class="catalog-hero-title">${hero ? this.itemName(hero) : this.kicker}</h1>
+              <h1 class="catalog-hero-title">${heroName}</h1>
             </div>
             <div class="catalog-rails">
               <div class="catalog-rails-spacer"></div>
               <div class="catalog-rails-body">
+                ${this.categories.length ? html`
+                  <div class="catalog-entry-row" data-key="entry-row" data-nav-container data-nav-leave-left="" data-nav-leave-right="">${this.allCategoriesButton()}</div>
+                ` : ''}
                 ${continueRail}
                 ${watchlistRail}
                 ${this.categories.length ? this.sortControls() : ''}
@@ -1762,51 +2772,18 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
                   if (this.railHidden(slot)) return '';
                   return slot.state === 'loaded' ? this.categoryRail(slot) : this.placeholderRail(slot.category);
                 })}
-                ${moreCats.length ? html`
-                  <div class="catalog-rail" data-key="rail:all-categories"
-                       data-rail-key="all-categories">
-                    <h2 class="catalog-rail-title">${t('catalog.allCategories')}</h2>
-                    <div class="catalog-rail-track catalog-category-rail" data-edge-scroll>
-                      <div class="catalog-category-rail-spacer"
-                           style="width:${this.categoryVirtualizer.getTotalSize(moreCats.length)}px">
-                        ${moreCats.slice(categoryRange.start, categoryRange.end)
-                          .map((c, offset) => {
-                            const index = categoryRange.start + offset;
-                            return html`
-                              <div class="catalog-category-rail-cell"
-                                   data-key="category-cell:${c.id}"
-                                   data-category-virtual-index="${index}"
-                                   style="left:${this.categoryVirtualizer.getItemOffset(index)}px">
-                                <div class="catalog-cat" data-focusable
-                                     data-key="c:${c.id}" data-category-id="${c.id}">${
-                                  raw(categoryLockBadge(this.parentalKind, this.account!.id, c.id))
-                                }${c.name}</div>
-                              </div>
-                            `;
-                          })}
-                      </div>
-                    </div>
-                  </div>
-                ` : ''}
               </div>
             </div>
           `}
       </div>
     `);
-    const categoryRail = browse.querySelector<HTMLElement>('.catalog-category-rail');
-    if (categoryRail) {
-      this.scrollGuard.syncOffset(
-        categoryRail,
-        'horizontal',
-        this.categoryVirtualizer.scrollOffset,
-      );
-    }
     if (this.resetBrowseRailOffsets) {
       browse.querySelectorAll<HTMLElement>(
         '[data-rail-key^="cat:"] .catalog-rail-track',
       ).forEach(track => this.scrollGuard.syncOffset(track, 'horizontal', 0));
       this.resetBrowseRailOffsets = false;
     }
+    syncTabBarOverArt();
     if (restoreFocus) this.restoreBrowseFocus();
     this.railsDirty = false;
     this.requestNearRails();
@@ -1837,9 +2814,268 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     `;
   }
 
+  private sidebarSelectedKey(): string {
+    if (this.collection) return `side:${this.collection}`;
+    return this.gridCategory ? `side:c:${this.gridCategory.id}` : '';
+  }
+
+  private sidebarCount(): number {
+    return this.sidebarKinds.length + this.categories.length;
+  }
+
+  private sidebarKeyAt(index: number): string | null {
+    const kinds = this.sidebarKinds;
+    if (index < 0 || index >= this.sidebarCount()) return null;
+    return index < kinds.length ? `side:${kinds[index]}` : `side:c:${this.categories[index - kinds.length].id}`;
+  }
+
+  private sidebarRowMarkup(key: string): Safe {
+    const account = this.account!;
+    const category = key.indexOf('side:c:') === 0
+      ? this.categories[this.sidebarCategoryIndex.get(key.slice(7)) ?? -1] ?? null : null;
+    const kind: CollectionKind | null = key === 'side:continue' ? 'continue' : key === 'side:watchlist' ? 'watchlist' : null;
+    const label = category ? category.name : kind ? this.collectionTitle(kind) : '';
+    const count = category ? this.itemsByCategory[category.id]?.length ?? null : kind ? this.sidebarCounts[kind] : null;
+    const lock = category ? categoryLockBadge(this.parentalKind, account.id, category.id) : '';
+    return html`
+      <button class="settings-nav-item catalog-sidebar-item${key === this.sidebarSelectedKey() ? ' active' : ''}"
+              type="button" ${raw(this.managing ? '' : 'data-focusable')} data-key="${key}" data-sidebar-key="${key}">
+        <span class="catalog-sidebar-name">${raw(lock)}${label}</span>${count === null ? ''
+          : html`<span class="catalog-sidebar-count">${String(count)}</span>`}
+      </button>
+    `;
+  }
+
+  // Rows share one height, so a provider's tens of thousands of categories
+  // lay out by arithmetic; only the categories, the collection rows shown, or
+  // the text size relay them. True when the shown rows must repaint.
+  private syncSidebarEntries(): boolean {
+    const account = this.account;
+    if (!account) return false;
+    this.sidebarCounts = {
+      continue: this.collectionEntries('continue').length,
+      watchlist: this.collectionEntries('watchlist').length,
+    };
+    const kinds = (['continue', 'watchlist'] as CollectionKind[]).filter(kind => this.sidebarCounts[kind] > 0);
+    const size = document.documentElement.getAttribute('data-text-size') ?? '';
+    const previous = this.sidebarLayout;
+    const relaid = !previous || previous.categories !== this.categories || previous.kinds !== kinds.join() || previous.size !== size;
+    if (relaid) {
+      if (!previous || previous.categories !== this.categories) {
+        this.sidebarCategoryIndex = new Map();
+        this.categories.forEach((c, index) => this.sidebarCategoryIndex.set(c.id, index));
+      }
+      if (!previous || previous.size !== size) {
+        // A text size change keeps the place; a fresh grid starts at the top.
+        const offset = previous ? this.sidebarRows.scrollOffset : 0;
+        this.sidebarRows = new VirtualList({
+          itemSize: Math.round(SIDEBAR_ROW_HEIGHT * fontScale()) + SIDEBAR_ROW_GAP,
+          overscan: 4,
+          fallbackViewportSize: SIDEBAR_VIEWPORT_HEIGHT,
+        });
+        this.sidebarRows.setLeadingSize(SIDEBAR_LIST_PADDING);
+        this.sidebarRows.setScrollOffset(offset);
+        this.sidebarWidth = SIDEBAR_INSET + Math.round(SIDEBAR_WIDTH * fontScale());
+      }
+      this.sidebarKinds = kinds;
+      this.sidebarLayout = { categories: this.categories, kinds: kinds.join(), size };
+    }
+    const selected = this.sidebarSelectedKey();
+    const content = JSON.stringify([
+      selected, this.managing, this.sidebarCounts, Object.keys(this.itemsByCategory).length,
+      this.hiddenIds.size, account.id, getLocale(),
+    ]);
+    if (!relaid && content === this.sidebarContent) return false;
+    const selectionMoved = relaid || JSON.parse(this.sidebarContent || '[null]')[0] !== selected;
+    this.sidebarContent = content;
+    if (selectionMoved) {
+      const index = this.sidebarIndexOf(selected);
+      if (index >= 0) this.sidebarRows.ensureVisible(index, this.sidebarViewport(), SIDEBAR_RING_ROOM);
+      if (!this.sidebar()?.querySelector('.catalog-sidebar-list')) this.sidebarUnmeasured = index;
+    }
+    return true;
+  }
+
+  private sidebarIndexOf(key: string): number {
+    if (key.indexOf('side:c:') === 0) {
+      const index = this.sidebarCategoryIndex.get(key.slice(7));
+      return index === undefined ? -1 : this.sidebarKinds.length + index;
+    }
+    return this.sidebarKinds.indexOf(key.slice(5) as CollectionKind);
+  }
+
+  // The sidebar row that holds the focus, rendered or not.
+  private sidebarFocusIndex(): number {
+    const parsed = parseKey(this.focusScope.focusKey);
+    return parsed && parsed.mode === 'grid' && parsed.rail === 'sidebar' ? this.sidebarIndexOf(parsed.key) : -1;
+  }
+
+  private sidebarViewport(): number {
+    const height = this.sidebar()?.querySelector<HTMLElement>('.catalog-sidebar-list')?.clientHeight;
+    return height ? height - SIDEBAR_LIST_PADDING : SIDEBAR_VIEWPORT_HEIGHT;
+  }
+
+  // `entries` false only moves the window: rows and counts stay as they are.
+  private renderSidebar(nav: HTMLElement, entries = true, instant = false): void {
+    if (!this.account) return;
+    const changed = entries || !this.sidebarLayout ? this.syncSidebarEntries() : false;
+    const count = this.sidebarCount();
+    const range = this.sidebarRows.getRange(count, this.sidebarViewport());
+    const window = `${String(range.start)}:${String(range.end)}`;
+    // A step within the rendered window moves only the scroll, not the rows.
+    if (!changed && window === this.sidebarWindow && nav.firstElementChild) {
+      this.syncSidebarScroll(nav, instant);
+      return;
+    }
+    this.sidebarWindow = window;
+    const divided = this.sidebarKinds.length && this.categories.length ? this.sidebarKinds.length : -1;
+    const slots: Safe[] = [];
+    for (let index = range.start; index < range.end; index++) {
+      const key = this.sidebarKeyAt(index)!;
+      slots.push(html`
+        <div class="catalog-sidebar-slot${index === divided ? ' catalog-sidebar-slot-divided' : ''}" data-key="slot:${key}"
+             style="top:${String(this.sidebarRows.getItemOffset(index))}px">${this.sidebarRowMarkup(key)}</div>
+      `);
+    }
+    morph(nav, html`
+      <div class="catalog-sidebar-list">
+        <div class="catalog-sidebar-track"
+             style="height:${String(this.sidebarRows.getTotalSize(count))}px">${slots}</div>
+      </div>
+    `);
+    this.syncSidebarScroll(nav, instant);
+    // Placed by the fallback height; the list now measures its own.
+    const unmeasured = this.sidebarUnmeasured;
+    this.sidebarUnmeasured = -1;
+    if (unmeasured >= 0) {
+      this.sidebarRows.setScrollOffset(0);
+      this.sidebarRows.ensureVisible(unmeasured, this.sidebarViewport(), SIDEBAR_RING_ROOM);
+      this.renderSidebar(nav, false);
+    }
+  }
+
+  private syncSidebarScroll(nav: HTMLElement, instant = false): void {
+    const list = nav.querySelector<HTMLElement>('.catalog-sidebar-list');
+    if (list) this.scrollGuard.syncOffset(list, 'vertical', this.sidebarRows.scrollOffset, instant, true);
+  }
+
+  private gridViewportWidth(track: HTMLElement | null): number {
+    if (this.sidebarWidth) {
+      return CATALOG_CANVAS_WIDTH - SIDEBAR_LEFT - this.sidebarWidth - SIDEBAR_GAP - SIDEBAR_GRID_RIGHT;
+    }
+    return track?.clientWidth || CATALOG_GRID_VIEWPORT_WIDTH;
+  }
+
+  private sidebar(): HTMLElement | null {
+    return this.layers.grid.querySelector<HTMLElement>('.catalog-sidebar');
+  }
+
+  // A mount the main morph keeps; renderSidebar() fills it.
+  private sidebarMount(): Safe {
+    return html`<nav class="settings-sidebar catalog-sidebar${this.managing ? ' catalog-sidebar-managing' : ''}"
+                     data-key="catalog-sidebar" data-rail-key="sidebar"
+                     data-nav-container data-morph-preserve aria-label="${this.kicker}"></nav>`;
+  }
+
+  // Scrolls a sidebar row into the rendered window and returns it.
+  private sidebarRowAt(index: number, instant = false): HTMLElement | null {
+    const nav = this.sidebar();
+    const key = this.sidebarKeyAt(index);
+    if (!nav || key === null) return null;
+    // A key can land before the scroll event of a wheel that moved the list:
+    // take the list's own offset before judging what is in view.
+    const list = nav.querySelector<HTMLElement>('.catalog-sidebar-list');
+    const offset = list ? this.scrollGuard.readUserOffset(list, 'vertical') : null;
+    const moved = offset !== null && offset !== this.sidebarRows.scrollOffset;
+    if (moved) this.sidebarRows.setScrollOffset(offset);
+    const revealed = this.sidebarRows.ensureVisible(index, this.sidebarViewport(), SIDEBAR_RING_ROOM);
+    if (revealed || moved) this.renderSidebar(nav, false, instant);
+    return this.focusableByKey(nav, key);
+  }
+
+  private focusSidebar(via: Via = 'key'): boolean {
+    const selected = this.sidebarIndexOf(this.sidebarSelectedKey());
+    const row = this.sidebarRowAt(selected >= 0 ? selected : 0);
+    if (!row) return false;
+    this.place(row, via);
+    return true;
+  }
+
+  private focusGridFromSidebar(): void {
+    if (this.gridSource().count && !this.gridLoading) {
+      this.revealGridIndex(this.gridFocusIndex);
+      const cell = this.layers.grid.querySelector<HTMLElement>(
+        `[data-grid-index="${this.gridFocusIndex}"] [data-focusable]`,
+      );
+      if (cell) {
+        this.place(cell, 'key');
+        return;
+      }
+    }
+    const first = this.layers.grid.querySelector<HTMLElement>('.catalog-grid [data-focusable]');
+    if (first) this.place(first, 'key');
+  }
+
+  // Up and Down step through the rows by index, which also reaches rows
+  // outside the rendered window; only OK changes the grid. The focus key
+  // decides, as a wheel may have scrolled the focused row out of the DOM.
+  private moveSidebarFocus(action: Action): boolean {
+    const index = this.sidebarFocusIndex();
+    if (index < 0) return false;
+    if (action === 'right') {
+      this.focusGridFromSidebar();
+      return true;
+    }
+    if (action !== 'up' && action !== 'down' && action !== 'left' && action !== 'select') return false;
+    const current = this.sidebarRowAt(index);
+    if (action === 'select') {
+      if (current) this.switchFromSidebar(current);
+      return true;
+    }
+    if (action === 'left') {
+      if (current) this.place(current, 'key');
+      return true;
+    }
+    // A held key steps instantly: each repeat would restart a smooth scroll
+    // from rest, which never catches up with the focus.
+    const now = Date.now();
+    const held = now - this.lastSidebarStepAt <= CONFIG.NAVIGATION.FOCUS_REPEAT_WINDOW_MS;
+    this.lastSidebarStepAt = now;
+    const next = this.sidebarRowAt(index + (action === 'up' ? -1 : 1), held);
+    if (!next) {
+      if (action === 'up') this.handlers.onRevealTabBar();
+      return true;
+    }
+    this.place(next, 'key');
+    return true;
+  }
+
+  // OK on a row, as on a Live group, shows its grid; the focus stays on the row.
+  private switchFromSidebar(row: HTMLElement): void {
+    const key = row.dataset.sidebarKey ?? '';
+    const unloaded = !!this.gridCategory && !this.collection && !this.gridLoading
+      && !this.itemsByCategory[this.gridCategory.id];
+    if (!key || (key === this.sidebarSelectedKey() && !unloaded)) return;
+    if (key === 'side:continue' || key === 'side:watchlist') {
+      this.gridCategory = null;
+      this.collection = key === 'side:continue' ? 'continue' : 'watchlist';
+      this.collectionFromSidebar = true;
+      this.managing = false;
+      this.gridLoading = false;
+      this.gridRequest++;
+      this.gridFocusIndex = 0;
+      this.gridVirtualizer.setScrollOffset(0);
+      this.renderGrid(false);
+      return;
+    }
+    if (key.indexOf('side:c:') === 0) void this.openGrid(key.slice('side:c:'.length), true);
+  }
+
   // `followView`: the window follows a user scroll, whose offset stays as is;
   // above the first row the window's offset is 0 while the view's is not.
-  protected renderGrid(restoreFocus = true, followView = false): void {
+  // `sidebar`: false when nothing the sidebar lists can have changed (a
+  // scroll or a focus move), which spares re-reading the collections.
+  protected renderGrid(restoreFocus = true, followView = false, sidebar = true): void {
     this.dismissSort(null);
     this.showLayer('grid');
     const gridLayer = this.layers.grid;
@@ -1864,15 +3100,19 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     this.gridFocusIndex = Math.max(0, Math.min(this.gridFocusIndex, count - 1));
     const previousView = gridLayer.querySelector<HTMLElement>('.catalog-grid');
     const previousTrack = gridLayer.querySelector<HTMLElement>('.catalog-grid-track');
-    if (restoreFocus && previousView) {
-      this.gridVirtualizer.setScrollOffset(
-        Math.max(0, previousView.scrollTop - this.gridTrackStart(previousView, previousTrack)),
-      );
+    this.syncGridLeading(previousView, previousTrack);
+    if (restoreFocus && previousView) this.gridVirtualizer.setScrollOffset(previousView.scrollTop);
+    // The sidebar is sized first: its width sets the grid's columns.
+    let nav = this.sidebar();
+    if (!nav) {
+      morph(gridLayer, this.sidebarMount());
+      nav = this.sidebar();
     }
-    const viewportWidth = previousTrack?.clientWidth || CATALOG_GRID_VIEWPORT_WIDTH;
+    if (nav && (sidebar || !nav.firstElementChild)) this.renderSidebar(nav);
+    const viewportWidth = this.gridViewportWidth(previousTrack);
     const viewportHeight = previousView?.clientHeight || CATALOG_GRID_VIEWPORT_HEIGHT;
     if (restoreFocus && count) {
-      this.gridVirtualizer.ensureVisible(this.gridFocusIndex, viewportWidth, viewportHeight);
+      this.gridVirtualizer.ensureVisible(this.gridFocusIndex, viewportWidth, viewportHeight, CATALOG_GRID_RING_ROOM);
     }
     const range = this.gridVirtualizer.getRange(count, viewportWidth, viewportHeight);
     const actionWidth = this.gridVirtualizer.getItemPosition(range.columns - 1, range.columns).left
@@ -1886,17 +3126,25 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
       `);
     }
     const managing = !!kind && this.managing;
+    const pad = this.sidebarWidth
+      ? `padding-left:${String(SIDEBAR_LEFT + this.sidebarWidth + SIDEBAR_GAP)}px;padding-right:${String(SIDEBAR_GRID_RIGHT)}px`
+      : '';
     morph(gridLayer, html`
+      ${this.sidebarMount()}
       <div class="catalog-view catalog-grid${managing ? ' catalog-managing' : ''}${
-        this.hasCaptionLine() ? ' catalog-grid-captioned' : ''}" data-nav-container>
+        this.hasCaptionLine() ? ' catalog-grid-captioned' : ''}" style="${pad}" data-nav-container>
         <h1 class="catalog-grid-title">${kind ? html`
           ${this.collectionTitle(kind)} <span class="catalog-grid-count">${this.itemCount(count)}</span>
         ` : cat ? cat.name : this.kicker}</h1>
         ${kind ? this.collectionActions(actionWidth) : this.sortControls()}
-        ${count === 0
+        ${this.gridLoading
+          ? html`<p class="catalog-hint">${t('common.loading')}</p>`
+          : count === 0
           ? html`<p class="catalog-hint">${kind
             ? t(kind === 'continue' ? 'catalog.continueWatchingEmpty' : 'catalog.watchlistEmpty')
-            : this.gridEmptyMessage}</p>`
+            : this.filtersActive() ? t('catalog.noFilterMatches')
+              : cat && (this.serverItemsByCategory[cat.id] ?? []).length ? t('catalog.allHidden')
+                : this.gridEmptyMessage}</p>`
           : html`
             <div class="catalog-grid-track"
                  style="height:${this.gridVirtualizer.getTotalSize(count, viewportWidth)}px">${cells}
@@ -1904,7 +3152,8 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
           `}
       </div>
       ${managing ? html`
-        <div class="edit-hints catalog-manage-hints">
+        <div class="edit-hints catalog-manage-hints" style="${this.sidebarWidth
+          ? `padding-left:${String(SIDEBAR_LEFT + this.sidebarWidth + SIDEBAR_GAP)}px` : ''}">
           ${okHint(t('common.remove'))}
           <span class="edit-hint">${backKey()}<span>${t('channel.editDone')}</span></span>
         </div>
@@ -1912,25 +3161,14 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     `);
     const view = gridLayer.querySelector<HTMLElement>('.catalog-grid');
     const track = gridLayer.querySelector<HTMLElement>('.catalog-grid-track');
-    const viewOffset = this.gridVirtualizer.scrollOffset === 0
-      ? 0
-      : this.gridVirtualizer.scrollOffset + this.gridTrackStart(view, track);
-    // A view already showing the window's offset keeps its own: above the
-    // first row every position maps to 0, and an update in place must not
-    // move it.
-    if (view && !followView) {
-      const shown = Math.max(0, view.scrollTop - this.gridTrackStart(view, track));
-      this.scrollGuard.syncOffset(
-        view,
-        'vertical',
-        !restoreFocus && shown === this.gridVirtualizer.scrollOffset ? view.scrollTop : viewOffset,
-      );
-    }
+    this.syncGridLeading(view, track);
+    if (view && !followView) this.scrollGuard.syncOffset(view, 'vertical', this.gridVirtualizer.scrollOffset);
     if (restoreFocus) {
       const focused = gridLayer.querySelector<HTMLElement>(
         `[data-grid-index="${this.gridFocusIndex}"] [data-focusable]`,
       );
-      this.place(focused ?? gridLayer.querySelector<HTMLElement>('[data-focusable]'), this.placementVia());
+      this.place(focused ?? gridLayer.querySelector<HTMLElement>('.catalog-grid [data-focusable]')
+        ?? gridLayer.querySelector<HTMLElement>('[data-focusable]'), this.placementVia());
     }
   }
 
@@ -1939,7 +3177,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     if (!count) return false;
     const track = this.layers.grid.querySelector<HTMLElement>('.catalog-grid-track');
     const view = this.layers.grid.querySelector<HTMLElement>('.catalog-grid');
-    const viewportWidth = track?.clientWidth || CATALOG_GRID_VIEWPORT_WIDTH;
+    const viewportWidth = this.gridViewportWidth(track);
     const next = this.gridVirtualizer.getAdjacentIndex(
       this.gridFocusIndex,
       direction,
@@ -1951,7 +3189,8 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     const viewportHeight = view?.clientHeight || CATALOG_GRID_VIEWPORT_HEIGHT;
     // Measured against the window's recorded offset, as revealGridIndex is,
     // which a smooth scroll still moves once the guard's frames pass.
-    const scrolled = this.gridVirtualizer.ensureVisible(next, viewportWidth, viewportHeight);
+    this.syncGridLeading(view, track);
+    const scrolled = this.gridVirtualizer.ensureVisible(next, viewportWidth, viewportHeight, CATALOG_GRID_RING_ROOM);
     if (!scrolled && this.gridScrollFrame === null) {
       const cell = this.layers.grid.querySelector<HTMLElement>(
         `[data-grid-index="${next}"] [data-focusable]`,
@@ -1964,7 +3203,7 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
         return true;
       }
     }
-    this.renderGrid(false);
+    this.renderGrid(false, false, false);
     this.place(
       this.layers.grid.querySelector<HTMLElement>(`[data-grid-index="${next}"] [data-focusable]`),
       'key',
@@ -1972,50 +3211,76 @@ export abstract class CatalogView<C extends { id: string; name: string }, I exte
     return true;
   }
 
-  private categoryWindowFor(viewport: number): string {
-    const count = this.allCategoriesShown() ? this.categories.length : 0;
-    const range = this.categoryVirtualizer.getRange(count, viewport || CATEGORY_RAIL_VIEWPORT);
-    return `${String(count)}:${String(range.start)}:${String(range.end)}`;
+  // A category rail's See all sits above its tiles: Up from a tile stops on
+  // it and Down returns to that tile, while Down from the rail above passes
+  // it for the tile below, so walking down the rails costs no extra key.
+  private moveRailSeeAll(action: Action): boolean {
+    if (action !== 'up' && action !== 'down') return false;
+    const current = this.current();
+    if (!current) return false;
+    const rail = current.closest<HTMLElement>('[data-rail-key^="cat:"]');
+    if (current.hasAttribute('data-rail-see-all')) {
+      if (!rail) return false;
+      const key = this.seeAllTile(current);
+      const from = key !== null ? this.resolveKey(key) : null;
+      if (action === 'down') {
+        this.place(from ?? rail.querySelector<HTMLElement>('.catalog-rail-track [data-focusable]'), 'key');
+        return true;
+      }
+      // Up into the rail above keeps the column of the tile Up left, as Down
+      // does; anything else above (the sort row) takes its own way.
+      const above = rail.previousElementSibling;
+      if (!from || !above?.matches('.catalog-rail')) return false;
+      return this.placeNearest(above as HTMLElement, from);
+    }
+    if (!current.closest('.catalog-rail-track')) return false;
+    if (action === 'up') {
+      const link = rail?.querySelector<HTMLElement>('[data-rail-see-all]');
+      if (!link) return false;
+      const origin = this.focusScope.focusKey;
+      this.place(link, 'key');
+      this.seeAllReturn = origin;
+      return true;
+    }
+    return this.moveKeepingColumn(current, 'down');
   }
 
-  // The cells sit inside the rail's padding, which bleeds under the margin.
-  private categoryRailContentWidth(rail: HTMLElement | null): number {
-    if (!rail?.clientWidth) return CATEGORY_RAIL_VIEWPORT;
-    const style = getComputedStyle(rail);
-    return rail.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+  // The tile Up left for this See all, if it is still on the link's rail.
+  private seeAllTile(link: HTMLElement): string | null {
+    const back = this.seeAllReturn !== null ? this.resolveKey(this.seeAllReturn) : null;
+    return back && link.closest('.catalog-rail')?.contains(back) ? this.seeAllReturn : null;
   }
 
-  private moveCategoryFocus(direction: 'left' | 'right'): boolean {
-    const parsed = parseKey(this.focusScope.focusKey);
-    if (!parsed || parsed.mode !== 'browse' || parsed.rail !== 'all-categories') return false;
-    const categories = this.categories;
-    const current = this.categoryIndexOf(parsed.key);
-    if (current < 0) return false;
-    const next = current + (direction === 'left' ? -1 : 1);
-    // At either end, stay put: SpatialNav would jump to another rail's tile.
-    if (next < 0 || next >= categories.length) return true;
-    const rail = this.layers.browse.querySelector<HTMLElement>('.catalog-category-rail');
-    this.categoryVirtualizer.ensureVisible(next, this.categoryRailContentWidth(rail));
-    this.renderBrowse(false);
-    this.place(
-      this.layers.browse.querySelector<HTMLElement>(
-        `[data-category-virtual-index="${next}"] [data-focusable]`,
-      ),
-      'key',
-    );
+  // Down that lands on a rail's See all takes the tile below `from` instead.
+  private moveKeepingColumn(from: HTMLElement, direction: 'down'): boolean {
+    const x = from.getBoundingClientRect();
+    if (!this.nav.move(direction)) return true;
+    const landed = this.current();
+    const rail = landed?.hasAttribute('data-rail-see-all') ? landed.closest<HTMLElement>('.catalog-rail') : null;
+    if (rail) this.placeNearest(rail, from, x);
     return true;
   }
 
-  private gridTrackStart(
-    view: HTMLElement | null,
-    track: HTMLElement | null,
-  ): number {
-    if (!view || !track) return 0;
-    return Math.max(
-      0,
-      track.getBoundingClientRect().top
-        - view.getBoundingClientRect().top
-        + view.scrollTop,
-    );
+  // Focuses the tile of `rail` nearest `from`'s column.
+  private placeNearest(rail: HTMLElement, from: HTMLElement, box = from.getBoundingClientRect()): boolean {
+    const center = box.left + box.width / 2;
+    let best: HTMLElement | null = null;
+    let distance = Infinity;
+    rail.querySelectorAll<HTMLElement>('.catalog-rail-track [data-focusable]').forEach((tile) => {
+      const r = tile.getBoundingClientRect();
+      const d = Math.abs(r.left + r.width / 2 - center);
+      if (d < distance) { distance = d; best = tile; }
+    });
+    if (!best) return false;
+    this.place(best, 'key');
+    return true;
+  }
+
+  // The title and controls above the cells scroll with them, so the grid's
+  // offset is the view's scrollTop and they lead its first row.
+  private syncGridLeading(view: HTMLElement | null, track: HTMLElement | null): void {
+    if (!view || !track) return;
+    const start = Math.max(0, track.getBoundingClientRect().top - view.getBoundingClientRect().top + view.scrollTop);
+    this.gridVirtualizers.forEach(grid => grid.setLeadingSize(start));
   }
 }

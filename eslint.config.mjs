@@ -1,6 +1,6 @@
 import compat from 'eslint-plugin-compat';
 import tsParser from '@typescript-eslint/parser';
-import { ALLOWLIST, DENYLIST } from './scripts/compat-gate.mjs';
+import { ALLOWLIST, DENYLIST, REGEX_RULES } from './scripts/compat-gate.mjs';
 import { focusRules, pointerEventRule } from './scripts/eslint-focus-rules.mjs';
 
 const entryByKind = new Map(DENYLIST.map((entry) => [entry.kind, entry]));
@@ -67,7 +67,9 @@ export const FOCUS_RULES = ['no-ring-writer', 'no-raw-pointer-listener', 'no-scr
 //   - unsupported-patterns — checks unsupported constructor/call option shapes
 export default [
   {
-    files: ['src/**/*.ts'],
+    // shared/ runs in the app too, so it meets the same Chromium 53 gate.
+    files: ['src/**/*.ts', 'shared/**/*.ts'],
+    ignores: ['shared/**/*.test.ts'],
     plugins: {
       compat,
       'webos-compat': { rules: { 'unsupported-patterns': unsupportedPatterns, ...pointerEventRule } },
@@ -106,6 +108,7 @@ export default [
           selector: `CallExpression > MemberExpression[property.name='${e.name}']`,
           message: e.message,
         })),
+        ...REGEX_RULES,
         {
           // A raw class write can't see a ring FocusRing parked, so a later
           // return of the keys would show two (see src/navigation/focus-ring.ts).
@@ -135,6 +138,18 @@ export default [
     rules: {
       'compat/compat': 'off',
       'no-restricted-syntax': 'off',
+    },
+  },
+  {
+    // shared/ is the contract between the app, the bundled service, and the
+    // phone page; it reaches nothing outside itself.
+    files: ['shared/**/*.ts'],
+    ignores: ['shared/**/*.test.ts'],
+    languageOptions: { parser: tsParser, ecmaVersion: 'latest', sourceType: 'module' },
+    rules: {
+      'no-restricted-imports': ['error', {
+        patterns: [{ regex: '^(?!\\./[^/]+$)', message: 'shared/ imports only its siblings.' }],
+      }],
     },
   },
   {

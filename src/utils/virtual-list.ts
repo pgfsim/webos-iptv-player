@@ -101,12 +101,29 @@ export class VirtualList {
     return { start, end };
   }
 
+  /** The items any part of which shows in the viewport, without the overscan. */
+  getVisibleRange(itemCount: number, viewportSize = this.fallbackViewportSize): VirtualRange {
+    const count = this.itemSize === null
+      ? Math.min(Math.max(0, itemCount), this.offsets.length - 1)
+      : Math.max(0, itemCount);
+    const top = Math.max(0, this.viewStart);
+    const bottom = this.viewStart + viewportSize;
+    if (count === 0 || bottom <= 0) return { start: 0, end: 0 };
+    if (this.itemSize !== null) {
+      const start = Math.min(count, Math.floor(top / this.itemSize));
+      return { start, end: Math.min(count, Math.ceil(bottom / this.itemSize)) };
+    }
+    if (top >= this.offsets[count]) return { start: count, end: count };
+    return { start: this.itemAtOffset(top, count), end: this.firstOffsetAtOrAfter(bottom, count) };
+  }
+
   getItemOffset(index: number): number {
     if (this.itemSize !== null) return Math.max(0, index) * this.itemSize;
     return this.offsets[Math.min(Math.max(0, index), this.offsets.length - 1)];
   }
 
-  ensureVisible(index: number, viewportSize = this.fallbackViewportSize): boolean {
+  // `margin` keeps that much room past the item, e.g. for a focus ring's glow.
+  ensureVisible(index: number, viewportSize = this.fallbackViewportSize, margin = 0): boolean {
     if (index < 0) return false;
     const itemStart = this.getItemOffset(index);
     const itemEnd = this.itemSize !== null
@@ -115,10 +132,13 @@ export class VirtualList {
     if (itemEnd <= itemStart) return false;
     // Compare in container coordinates so the leading content counts against
     // the viewport instead of leaving rows it covers inside the range.
-    const start = this.leading + itemStart;
-    const end = this.leading + itemEnd;
+    const start = this.leading + itemStart - margin;
+    const end = this.leading + itemEnd + margin;
     let nextOffset = this.offset;
-    if (start < nextOffset) {
+    // The first item brings the leading content back with it, if both fit.
+    if (index === 0 && end <= viewportSize) {
+      nextOffset = 0;
+    } else if (start < nextOffset) {
       nextOffset = start;
     } else if (end > nextOffset + viewportSize) {
       nextOffset = end - viewportSize;

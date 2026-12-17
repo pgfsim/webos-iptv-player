@@ -25,6 +25,7 @@ import {
 } from './cdp-client.mjs';
 import { enableCdpLogs, normalizeCdpLogEvent, subscribeCdpLogs } from './cdp-logs.mjs';
 import { formatOptions, parseArgs } from './cli-args.mjs';
+import { palmbusCommand } from './tv-handle.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const TV_SCRIPT = join(SCRIPT_DIR, 'tv.sh');
@@ -61,9 +62,12 @@ export const KEYS = new Map([
   ['forward', [208, 417]],
   ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [String(n), [n + 1, 48 + n]]),
   ['0', [11, 48]],
-  // webOS keeps power and home for itself; no page sees a key event for them.
+  // webOS keeps these for itself; no page sees a key event for them.
   ['power', [116, null]],
   ['home', [773, null]],
+  ['vol-up', [115, null]],
+  ['vol-down', [114, null]],
+  ['mute', [113, null]],
 ]);
 
 // Relative ClickableMouse step -> CSS pixels moved, measured on webOS 25 with
@@ -175,8 +179,9 @@ Coordinates are CSS pixels on the 1920x1080 app canvas. A positive wheel count
 scrolls down, a negative one up, at --at or else where the pointer is. A
 hidden webOS cursor reappears at the screen center on the next move; any key
 press hides it. Keys go straight to the TV, so they work with the app closed.
-power turns the TV off; wake turns it back on. home opens webOS Home. --cdp
-cannot send power, home, or wake.
+power turns the TV off; wake turns it back on. home opens webOS Home. vol-up,
+vol-down, and mute change the TV volume. --cdp cannot send power, home, wake,
+or the volume keys.
 
 tap skips the remote: it finds the first visible element by CSS selector, by
 data-key, or by the text (or else aria-label) of a [data-focusable] element,
@@ -951,7 +956,16 @@ function lookupTvMac(ip) {
 const CONTROL_PORTS = [3000, 3001];
 const SSH_CLOSED = 'the TV is on but its SSH port is closed; check Developer Mode';
 
-const POWER_COMMAND = "luna-send -n 1 -f luna://com.webos.service.tvpower/power/getPowerState '{}'";
+// luna-send is root-only and luna-send-pub is denied /power.
+const POWER_COMMAND = palmbusCommand(`
+LUNA_HANDLE
+  .call("luna://com.webos.service.tvpower/power/getPowerState", "{}")
+  .on("response", function(message) {
+    console.log(message.payload());
+    process.exit(0);
+  });
+setTimeout(function() { process.exit(1); }, 5000);
+`);
 
 export function parsePowerState(output) {
   const text = String(output);

@@ -16,6 +16,7 @@ vi.mock('../services/parental-control', () => ({
 
 import { Focus, Tier } from '../navigation/focus-scope';
 import { ParentalPinPrompt } from './parental-pin-prompt';
+import { scopeId } from '../test/scope-id';
 
 describe('ParentalPinPrompt', () => {
   beforeEach(() => {
@@ -180,6 +181,28 @@ describe('ParentalPinPrompt', () => {
     await vi.waitFor(() => expect(parental.verifyManagementPin).toHaveBeenCalledWith('1234'));
   });
 
+  it('rings Cancel by key and by hover, and hides the ring while the field has the caret', () => {
+    const prompt = new ParentalPinPrompt();
+    prompt.showVerify('Verify', vi.fn());
+    const input = document.querySelector<HTMLInputElement>('.parental-pin-input')!;
+    const cancel = document.querySelector<HTMLElement>('[data-pin-action="cancel"]')!;
+    const rings = () => { Focus.flush(); return Array.from(document.querySelectorAll('.focused')); };
+    expect(document.activeElement).toBe(input);
+    expect(rings()).toEqual([]);
+
+    prompt.handleAction('down');
+    expect(document.activeElement).toBe(cancel);
+    expect(rings()).toEqual([cancel]);
+
+    prompt.handleAction('up');
+    expect(document.activeElement).toBe(input);
+    expect(rings()).toEqual([]);
+
+    cancel.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true }));
+    expect(document.activeElement).toBe(cancel);
+    expect(rings()).toEqual([cancel]);
+  });
+
   it('ignores a PIN check that finishes after Back closed the prompt', async () => {
     let finish: (value: { accepted: boolean; blockedForMs: number }) => void = () => {};
     parental.verifyManagementPin.mockImplementationOnce(() =>
@@ -205,7 +228,7 @@ describe('ParentalPinPrompt', () => {
   it('keeps the keys over a prompt pushed after it, until it closes', () => {
     const prompt = new ParentalPinPrompt();
     prompt.showVerify('First', vi.fn());
-    const later = Focus.register({ id: 'prompt.later', root: document.body, restrict: 'self-only' });
+    const later = Focus.register({ id: scopeId('prompt.later'), root: document.body, restrict: 'self-only' });
     Focus.push(later);
     expect(Focus.owner()?.id).toBe('prompt.parental_pin');
     expect(Focus.owner()?.modal).toBe(true);

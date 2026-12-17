@@ -1,16 +1,21 @@
+import { fileCacheActive } from '../services/file-cache';
 import {
+  CACHE_FORMAT,
   cacheRecordTimestamp,
   CATALOG_STORE,
   EPG_STORE,
   PLAYLIST_STORE,
 } from '../services/idb-schema';
 import { foldSearchText } from '../utils/channel-search';
-import { isPackedEpg, unpackEpg } from '../services/epg-cache-codec';
+import { isPackedEpg, unpackEpg, type PackedEpg } from '../services/epg-cache-codec';
+import { normalizeGuideName } from '../services/epg-channel-match';
+import { baseName, leadingTagLength } from '../utils/compact-name';
+import { writeTitleKeyHashes } from '../utils/title-key';
 import { SearchCacheError, type CachedRecord } from './search-cache-reader';
 import type { SearchCacheRecord, SearchIndexCandidate } from './tasks';
 
 // Bump whenever the stored layout or the folding it holds changes.
-export const SEARCH_INDEX_FORMAT = 1;
+export const SEARCH_INDEX_FORMAT = CACHE_FORMAT.search;
 
 /**
  * The folded search text of one source cache record, in record order and
@@ -31,12 +36,41 @@ export interface SourceIndex {
   /** EPG only: each channel id's programme count, in record order. */
   runIds?: string[];
   runCounts?: Uint32Array;
+  /** EPG only: every guide channel's id, and its name and aliases joined by NAME_SEPARATOR. */
+  channelIds?: string[];
+  channelNames?: string[];
+  /** EPG only: each programme's start and stop, in seconds, and its trimmed category's place in `categoryNames`. */
+  starts?: Uint32Array;
+  stops?: Uint32Array;
+  categories?: Uint32Array;
+  categoryNames?: string[];
+  /** EPG only: the two hashes of each uncategorized programme's AI genre key, in turn; 0s for the rest. */
+  titleKeys?: Uint32Array;
+  /** Playlist only: each channel's source group as written, as a place in `groupNames`. */
+  groups?: Uint32Array;
+  groupNames?: string[];
+  /**
+   * Playlist only: the channels whose name has a front tag, ascending, and
+   * each one's base name, taken from the name as written: the folded name
+   * alone can't tell where its tag ends.
+   */
+  tagged?: Uint32Array;
+  taggedBases?: string[];
 }
+
+/**
+ * Playlist fields past the two folded search fields, which the worker's
+ * guide matching reads: the tvg id, the uncustomized name in lower case
+ * ('' when that is the folded name), and the playlist ids joined by
+ * NAME_SEPARATOR.
+ */
+export const PLAYLIST_FIELD = { tvgId: 2, lowerName: 3, playlistIds: 4 } as const;
+export const NAME_SEPARATOR = '\u0001';
 
 type Fields = Record<string, unknown>;
 
 const FIELDS: Record<SearchCacheRecord['store'], number> = {
-  [PLAYLIST_STORE]: 2,
+  [PLAYLIST_STORE]: 5,
   [EPG_STORE]: 3,
   [CATALOG_STORE]: 1,
 };
@@ -59,60 +93,356 @@ function fieldsOf(item: unknown): Fields {
   return item as Fields;
 }
 
+// A programme time as seconds; one the record lacks reads as 0.
+function seconds(value: unknown): number {
+  const ms = value instanceof Date ? value.getTime() : typeof value === 'number' ? value : NaN;
+  return isFinite(ms) && ms > 0 ? Math.min(0xffffffff, Math.floor(ms / 1000)) : 0;
+}
+
+// Each distinct value once, and every item's place among them. Items of a
+// list come in runs of one value, as a group's channels do, which take no lookup.
+class ValueTable {
+  readonly names: string[] = [];
+  private buffer: Uint32Array;
+  private readonly positions = new Map<string, number>();
+  private count = 0;
+  private last: string | null = null;
+  private lastPosition = 0;
+
+  constructor(capacity: number) {
+    this.buffer = new Uint32Array(capacity);
+  }
+
+  add(value: string): void {
+    if (value !== this.last) {
+      let position = this.positions.get(value);
+      if (position === undefined) {
+        position = this.names.length;
+        this.names.push(value);
+        this.positions.set(value, position);
+      }
+      this.last = value;
+      this.lastPosition = position;
+    }
+    if (this.count === this.buffer.length) this.buffer = grown(this.buffer, this.count + 1);
+    this.buffer[this.count++] = this.lastPosition;
+  }
+
+  places(): Uint32Array {
+    return trimmed(this.buffer, this.count);
+  }
+}
+
+function grown(view: Uint32Array, needed: number): Uint32Array {
+  const next = new Uint32Array(Math.max(needed, Math.ceil(view.length * 1.5), 64));
+  next.set(view);
+  return next;
+}
+
+function trimmed(view: Uint32Array, length: number): Uint32Array {
+  return view.length === length ? view : view.slice(0, length);
+}
+
+// Folded values join a bounded run at a time, so the build never holds
+// every value as a string of its own.
+export const SOURCE_TEXT_BATCH = 2048;
+
+class ColumnText {
+  private readonly chunks: string[] = [];
+  private pending: string[] = [];
+  private ends: Uint32Array;
+  private count = 0;
+  private end = 0;
+
+  constructor(capacity: number) {
+    this.ends = new Uint32Array(capacity);
+  }
+
+  reserve(capacity: number): void {
+    if (this.ends.length < capacity) this.ends = grown(this.ends, capacity);
+  }
+
+  push(value: string): void {
+    if (this.count === this.ends.length) this.ends = grown(this.ends, this.count + 1);
+    this.end += value.length;
+    this.ends[this.count++] = this.end;
+    this.pending.push(value);
+    if (this.pending.length === SOURCE_TEXT_BATCH) {
+      this.chunks.push(this.pending.join(''));
+      this.pending = [];
+    }
+  }
+
+  finish(): { text: string; ends: Uint32Array } {
+    if (this.pending.length) this.chunks.push(this.pending.join(''));
+    this.pending = [];
+    return { text: this.chunks.join(''), ends: trimmed(this.ends, this.count) };
+  }
+}
+
 function listOf(value: unknown): unknown[] {
   if (!Array.isArray(value)) throw new SearchCacheError('record_invalid');
   return value;
+}
+
+function hasOwn(value: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(value, key);
+}
+
+interface GuideColumns {
+  length: number;
+  runIds: string[];
+  runCounts: Uint32Array;
+  channelIds: string[];
+  channelNames: string[];
+  starts: Uint32Array;
+  stops: Uint32Array;
+  categories: Uint32Array;
+  categoryNames: string[];
+  titleKeys: Uint32Array;
+}
+
+// The columns of one programme, in the order the unpacked guide's build reads them.
+class ProgrammeColumns {
+  readonly categories: ValueTable;
+  starts: Uint32Array;
+  stops: Uint32Array;
+  // Two hashes per programme, left 0 for one with a category of its own.
+  titleKeys: Uint32Array;
+  count = 0;
+
+  constructor(capacity: number, private readonly out: ColumnText) {
+    this.categories = new ValueTable(capacity);
+    this.starts = new Uint32Array(capacity);
+    this.stops = new Uint32Array(capacity);
+    this.titleKeys = new Uint32Array(capacity * 2);
+    out.reserve(capacity * FIELDS[EPG_STORE]);
+  }
+
+  add(titleValue: unknown, descriptionValue: unknown, categoryValue: unknown, start: number, stop: number): void {
+    const at = this.count;
+    if (at === this.starts.length) {
+      this.starts = grown(this.starts, at + 1);
+      this.stops = grown(this.stops, at + 1);
+      this.titleKeys = grown(this.titleKeys, this.starts.length * 2);
+    }
+    const category = text(categoryValue);
+    const title = text(titleValue);
+    if (!category.trim()) writeTitleKeyHashes(title, this.titleKeys, at * 2);
+    this.out.push(foldSearchText(title));
+    this.out.push(foldSearchText(category));
+    this.out.push(foldSearchText(text(descriptionValue)));
+    this.categories.add(category.trim());
+    this.starts[at] = start;
+    this.stops[at] = stop;
+    this.count++;
+  }
+
+  finish(): Pick<GuideColumns, 'starts' | 'stops' | 'categories' | 'categoryNames' | 'titleKeys'> {
+    return {
+      starts: trimmed(this.starts, this.count),
+      stops: trimmed(this.stops, this.count),
+      categories: this.categories.places(),
+      categoryNames: this.categories.names,
+      titleKeys: trimmed(this.titleKeys, this.count * 2),
+    };
+  }
+}
+
+function guideChannelColumns(guideChannels: Fields): Pick<GuideColumns, 'channelIds' | 'channelNames'> {
+  const channelIds: string[] = [];
+  const channelNames: string[] = [];
+  for (const id in guideChannels) {
+    if (!hasOwn(guideChannels, id)) continue;
+    const guideChannel = fieldsOf(guideChannels[id]);
+    const aliases = Array.isArray(guideChannel.aliases) ? guideChannel.aliases.map(text) : [];
+    channelIds.push(id);
+    channelNames.push([text(guideChannel.name)].concat(aliases).join(NAME_SEPARATOR));
+  }
+  return { channelIds, channelNames };
+}
+
+function guideColumns(data: unknown, out: ColumnText): GuideColumns {
+  const programmes = fieldsOf(data && (data as Fields).programmes);
+  const runIds: string[] = [];
+  const runCounts: number[] = [];
+  let total = 0;
+  for (const id in programmes) {
+    if (hasOwn(programmes, id)) total += listOf(programmes[id]).length;
+  }
+  const columns = new ProgrammeColumns(total, out);
+  for (const id in programmes) {
+    if (!hasOwn(programmes, id)) continue;
+    const list = listOf(programmes[id]);
+    for (const item of list) {
+      const programme = fieldsOf(item);
+      columns.add(programme.title, programme.description, programme.category,
+        seconds(programme.start), seconds(programme.stop));
+    }
+    runIds.push(id);
+    runCounts.push(list.length);
+  }
+  return {
+    length: columns.count,
+    runIds,
+    runCounts: new Uint32Array(runCounts),
+    ...guideChannelColumns(fieldsOf((data && (data as Fields).channels) ?? {})),
+    ...columns.finish(),
+  };
+}
+
+// The layout `packEpg` writes: a channel is [id, name, icon, aliases | null]
+// and a programme [start, stop, title, description, category, icon].
+const PACKED_CHANNEL_FIELDS = 4;
+const PACKED_PROGRAMME_FIELDS = 6;
+// About how many programmes a packed block holds; it only sizes the columns.
+const PACKED_PROGRAMMES_PER_BLOCK = 512;
+const MAX_DATE_MS = 8.64e15;
+
+// A packed time as `seconds(new Date(value))` reads it, without the Date.
+function packedSeconds(value: unknown): number {
+  if (typeof value !== 'number') return seconds(new Date(value as number));
+  return value >= 1 && value <= MAX_DATE_MS ? Math.min(0xffffffff, Math.floor(Math.floor(value) / 1000)) : 0;
+}
+
+/**
+ * The columns `guideColumns(unpackEpg(packed))` gives, read block by block,
+ * so the guide is never unpacked into programmes. Null for a guide whose
+ * unpacked copy would not keep each run in place: one with a channel twice,
+ * an id the unpacked guide orders or drops, or blocks of another shape.
+ */
+function packedGuideColumns(packed: PackedEpg, out: ColumnText): GuideColumns | null {
+  const { meta, channels, programmes, catchupIds } = packed;
+  if (!Array.isArray(channels) || !Array.isArray(programmes)
+      || (catchupIds != null && !Array.isArray(catchupIds))
+      || (meta && typeof meta === 'object' && (hasOwn(meta, 'channels') || hasOwn(meta, 'programmes')))) {
+    return null;
+  }
+  // Slim copies of the guide channels, keyed as the unpacked guide keys them.
+  const guideChannels: Fields = {};
+  for (const block of channels) {
+    const values = JSON.parse(block) as unknown[];
+    for (let i = 0; i < values.length; i += PACKED_CHANNEL_FIELDS) {
+      const aliases = values[i + 3];
+      const channel: Fields = { name: values[i + 1] };
+      if (aliases) channel.aliases = aliases;
+      guideChannels[values[i] as string] = channel;
+    }
+  }
+  const order: Fields = {};
+  const runIds: string[] = [];
+  const runCounts: number[] = [];
+  const columns = new ProgrammeColumns(programmes.length * PACKED_PROGRAMMES_PER_BLOCK, out);
+  for (const block of programmes) {
+    const values = JSON.parse(block) as unknown[];
+    for (let i = 0; i < values.length; i += 2) {
+      const id = String(values[i]);
+      const flat = values[i + 1] as ArrayLike<unknown>;
+      let count = 0;
+      for (let j = 0; j < flat.length; j += PACKED_PROGRAMME_FIELDS) {
+        columns.add(flat[j + 2], flat[j + 3], flat[j + 4], packedSeconds(flat[j]), packedSeconds(flat[j + 1]));
+        count++;
+      }
+      order[id] = runIds.length;
+      runIds.push(id);
+      runCounts.push(count);
+    }
+  }
+  let at = 0;
+  for (const id in order) {
+    if (hasOwn(order, id) && id !== runIds[at++]) return null;
+  }
+  if (at !== runIds.length) return null;
+  // Catch-up ids only add to programmes the index skips; this is the shape
+  // their decoding takes without fail.
+  for (const block of catchupIds ?? []) {
+    const values = JSON.parse(block) as unknown;
+    if (!Array.isArray(values)) return null;
+    for (let i = 0; i < values.length; i += 2) {
+      const ids = values[i + 1] as unknown;
+      if (!Array.isArray(ids)) return null;
+      for (let k = 0; k < ids.length; k += 2) {
+        if (typeof ids[k] !== 'number') return null;
+      }
+    }
+  }
+  return {
+    length: columns.count,
+    runIds,
+    runCounts: new Uint32Array(runCounts),
+    ...guideChannelColumns(guideChannels),
+    ...columns.finish(),
+  };
+}
+
+// A packed guide the blocks can't index in place, or that fails its build,
+// is indexed as before, from its unpacked copy, so the outcome is the same.
+function epgColumns(stored: unknown): { columns: GuideColumns; out: ColumnText } {
+  if (isPackedEpg(stored)) {
+    const out = new ColumnText(0);
+    let columns: GuideColumns | null = null;
+    try {
+      columns = packedGuideColumns(stored, out);
+    } catch (error) {
+      if (!(error instanceof SearchCacheError || error instanceof SyntaxError || error instanceof TypeError)) throw error;
+    }
+    if (columns) return { columns, out };
+  }
+  const out = new ColumnText(0);
+  return { columns: guideColumns(isPackedEpg(stored) ? unpackEpg(stored) : stored, out), out };
 }
 
 export function buildSourceIndex(ref: SearchCacheRecord, raw: CachedRecord | null): SourceIndex {
   if (!raw) throw new SearchCacheError('record_missing');
   if (cacheRecordTimestamp(raw) !== ref.timestamp) throw new SearchCacheError('record_changed');
   const stored: unknown = raw.data;
-  const data: unknown = isPackedEpg(stored) ? unpackEpg(stored) : stored;
-  const values: string[] = [];
-  let length = 0;
-  let runIds: string[] | undefined;
-  let runCounts: number[] | undefined;
-  if (ref.store === PLAYLIST_STORE) {
-    const channels = listOf(data && (data as Fields).channels);
-    for (const item of channels) {
-      const channel = fieldsOf(item);
-      values.push(
-        foldSearchText(text(channel.sourceName ?? channel.name)),
-        foldSearchText(text(channel.sourceGroup ?? channel.group)),
-      );
-    }
-    length = channels.length;
-  } else if (ref.store === EPG_STORE) {
-    const programmes = fieldsOf(data && (data as Fields).programmes);
-    runIds = [];
-    runCounts = [];
-    for (const id in programmes) {
-      if (!Object.prototype.hasOwnProperty.call(programmes, id)) continue;
-      const list = listOf(programmes[id]);
-      for (const item of list) {
-        const programme = fieldsOf(item);
-        values.push(
-          foldSearchText(text(programme.title)),
-          foldSearchText(text(programme.category)),
-          foldSearchText(text(programme.description)),
-        );
-      }
-      runIds.push(id);
-      runCounts.push(list.length);
-      length += list.length;
-    }
+  let out: ColumnText;
+  let length: number;
+  let guide: GuideColumns | undefined;
+  let groups: ValueTable | undefined;
+  let tagged: number[] | undefined;
+  let taggedBases: string[] | undefined;
+  if (ref.store === EPG_STORE) {
+    const built = epgColumns(stored);
+    guide = built.columns;
+    out = built.out;
+    length = guide.length;
   } else {
-    const items = listOf(data);
-    for (const item of items) values.push(foldSearchText(text(fieldsOf(item).name)));
-    length = items.length;
+    const data: unknown = isPackedEpg(stored) ? unpackEpg(stored) : stored;
+    if (ref.store === PLAYLIST_STORE) {
+      const channels = listOf(data && (data as Fields).channels);
+      out = new ColumnText(channels.length * FIELDS[PLAYLIST_STORE]);
+      groups = new ValueTable(channels.length);
+      tagged = [];
+      taggedBases = [];
+      for (let at = 0; at < channels.length; at++) {
+        const item = channels[at];
+        const channel = fieldsOf(item);
+        const name = text(channel.sourceName ?? channel.name);
+        const group = text(channel.sourceGroup ?? channel.group);
+        groups.add(group);
+        if (leadingTagLength(name)) {
+          tagged.push(at);
+          taggedBases.push(baseName(name));
+        }
+        const folded = foldSearchText(name);
+        const lower = normalizeGuideName(name);
+        const playlistIds = Array.isArray(channel.playlistIds) ? channel.playlistIds.map(text) : [];
+        out.push(folded);
+        out.push(foldSearchText(group));
+        out.push(typeof channel.id === 'string' ? channel.id : '');
+        out.push(lower === folded ? '' : lower);
+        out.push(playlistIds.join(NAME_SEPARATOR));
+      }
+      length = channels.length;
+    } else {
+      const items = listOf(data);
+      out = new ColumnText(items.length);
+      for (const item of items) out.push(foldSearchText(text(fieldsOf(item).name)));
+      length = items.length;
+    }
   }
-  const ends = new Uint32Array(values.length);
-  let end = 0;
-  for (let i = 0; i < values.length; i++) {
-    end += values[i].length;
-    ends[i] = end;
-  }
+  const { text: joined, ends } = out.finish();
   const index: SourceIndex = {
     key: sourceIndexKey(ref),
     prefix: sourceIndexPrefix(ref.store, ref.key),
@@ -122,12 +452,25 @@ export function buildSourceIndex(ref: SearchCacheRecord, raw: CachedRecord | nul
     format: SEARCH_INDEX_FORMAT,
     length,
     fields: FIELDS[ref.store],
-    text: values.join(''),
+    text: joined,
     ends,
   };
-  if (runIds && runCounts) {
-    index.runIds = runIds;
-    index.runCounts = new Uint32Array(runCounts);
+  if (guide) {
+    index.runIds = guide.runIds;
+    index.runCounts = guide.runCounts;
+    index.channelIds = guide.channelIds;
+    index.channelNames = guide.channelNames;
+    index.starts = guide.starts;
+    index.stops = guide.stops;
+    index.categories = guide.categories;
+    index.categoryNames = guide.categoryNames;
+    index.titleKeys = guide.titleKeys;
+  }
+  if (groups && tagged && taggedBases) {
+    index.groups = groups.places();
+    index.groupNames = groups.names;
+    index.tagged = new Uint32Array(tagged);
+    index.taggedBases = taggedBases;
   }
   return index;
 }
@@ -152,14 +495,28 @@ export function parseSourceIndex(ref: SearchCacheRecord, raw: CachedRecord | nul
     return null;
   }
   if (ref.store === EPG_STORE) {
-    const { runIds, runCounts } = index;
+    const { runIds, runCounts, channelIds, channelNames, starts, stops, categories, categoryNames, titleKeys } = index;
     if (!Array.isArray(runIds) || !(runCounts instanceof Uint32Array)
-        || runIds.length !== runCounts.length) {
+        || runIds.length !== runCounts.length
+        || !Array.isArray(channelIds) || !Array.isArray(channelNames)
+        || channelIds.length !== channelNames.length
+        || !(starts instanceof Uint32Array) || starts.length !== index.length
+        || !(stops instanceof Uint32Array) || stops.length !== index.length
+        || !(categories instanceof Uint32Array) || categories.length !== index.length
+        || !(titleKeys instanceof Uint32Array) || titleKeys.length !== index.length * 2
+        || !Array.isArray(categoryNames)) {
       return null;
     }
     let total = 0;
     for (let i = 0; i < runCounts.length; i++) total += runCounts[i];
     if (total !== index.length) return null;
+  }
+  if (ref.store === PLAYLIST_STORE) {
+    const { groups, groupNames, tagged, taggedBases } = index;
+    if (!(groups instanceof Uint32Array) || groups.length !== index.length || !Array.isArray(groupNames)
+        || !(tagged instanceof Uint32Array) || !Array.isArray(taggedBases) || tagged.length !== taggedBases.length) {
+      return null;
+    }
   }
   return {
     key: index.key,
@@ -172,7 +529,23 @@ export function parseSourceIndex(ref: SearchCacheRecord, raw: CachedRecord | nul
     fields,
     text: index.text,
     ends: index.ends,
-    ...(ref.store === EPG_STORE ? { runIds: index.runIds, runCounts: index.runCounts } : {}),
+    ...(ref.store === EPG_STORE ? {
+      runIds: index.runIds,
+      runCounts: index.runCounts,
+      channelIds: index.channelIds,
+      channelNames: index.channelNames,
+      starts: index.starts,
+      stops: index.stops,
+      categories: index.categories,
+      categoryNames: index.categoryNames,
+      titleKeys: index.titleKeys,
+    } : {}),
+    ...(ref.store === PLAYLIST_STORE ? {
+      groups: index.groups,
+      groupNames: index.groupNames,
+      tagged: index.tagged,
+      taggedBases: index.taggedBases,
+    } : {}),
   };
 }
 
@@ -196,6 +569,19 @@ export function sourceIndexRecord(index: SourceIndex): CachedRecord {
   if (index.runIds && index.runCounts) {
     record.runIds = index.runIds;
     record.runCounts = index.runCounts;
+    record.channelIds = index.channelIds;
+    record.channelNames = index.channelNames;
+    record.starts = index.starts;
+    record.stops = index.stops;
+    record.categories = index.categories;
+    record.categoryNames = index.categoryNames;
+    record.titleKeys = index.titleKeys;
+  }
+  if (index.groups) {
+    record.groups = index.groups;
+    record.groupNames = index.groupNames;
+    record.tagged = index.tagged;
+    record.taggedBases = index.taggedBases;
   }
   return record;
 }
@@ -206,5 +592,32 @@ export function sourceIndexCandidate(index: SourceIndex): SearchIndexCandidate {
     for (const id of index.runIds) bytes += id.length * 2 + 8;
     bytes += index.runCounts.byteLength;
   }
-  return { key: index.key, prefix: index.prefix, bytes };
+  for (const value of index.channelIds ?? []) bytes += value.length * 2 + 8;
+  for (const value of index.channelNames ?? []) bytes += value.length * 2 + 8;
+  for (const value of (index.categoryNames ?? []).concat(index.groupNames ?? [], index.taggedBases ?? [])) {
+    bytes += value.length * 2 + 8;
+  }
+  for (const view of [index.starts, index.stops, index.categories, index.titleKeys, index.groups, index.tagged]) {
+    if (view) bytes += view.byteLength;
+  }
+  // Fork: with the file store, only a small stand-in takes browser storage.
+  return { key: index.key, prefix: index.prefix, bytes: fileCacheActive() ? FILE_INDEX_BYTES : bytes };
+}
+
+const FILE_INDEX_BYTES = 1024;
+
+/** A playlist entry's base name when its name has a front tag; null for one without. */
+export function taggedBaseName(index: SourceIndex, item: number): string | null {
+  const tagged = index.tagged;
+  if (!tagged || !index.taggedBases) return null;
+  let low = 0;
+  let high = tagged.length - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const at = tagged[middle];
+    if (at === item) return index.taggedBases[middle];
+    if (at < item) low = middle + 1;
+    else high = middle - 1;
+  }
+  return null;
 }

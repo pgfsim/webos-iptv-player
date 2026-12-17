@@ -6,6 +6,7 @@ import * as os from 'os';
 import * as path from 'path';
 import type * as http from 'http';
 import { startServer } from '../../bundled-service/src/lan/server';
+import { searchSubtitleLanguages } from '../../shared/subtitle-languages';
 import { StorageService } from './storage-service';
 import { setServicePort } from './service-http';
 import { SetupClient } from './setup-client';
@@ -50,6 +51,7 @@ async function submit(payload: unknown): Promise<void> {
 
 describe('phone setup synchronization', () => {
   it('applies every phone source type to TV storage and acknowledges the actions', async () => {
+    const preferredLanguage = searchSubtitleLanguages('Dutch')[0].code;
     await submit({ type: 'playlist', name: 'Alpha', url: 'http://host/a.m3u' });
     await submit({
       type: 'xtream',
@@ -66,9 +68,12 @@ describe('phone setup synchronization', () => {
     });
     await submit({
       type: 'online-subtitles',
-      preferredLanguage: '',
+      preferredLanguage,
       subdlApiKey: 'k1',
       opensubtitles: { apiKey: 'k2', username: 'u2', password: 'password-secret' },
+    });
+    await submit({
+      type: 'ai', baseUrl: 'http://host:8080/v1', model: 'm1', apiKey: 'ai-key-secret',
     });
 
     await expect(SetupClient.applyPendingActions()).resolves.toBe(true);
@@ -97,7 +102,7 @@ describe('phone setup synchronization', () => {
       { url: 'http://host/epg-2.xml', playlistIds: [] },
     ]);
     expect(StorageService.getOnlineSubtitleConfig()).toEqual({
-      preferredLanguage: '',
+      preferredLanguage,
       subdl: { apiKey: 'k1' },
       assrt: { apiKey: '' },
       opensubtitles: {
@@ -107,6 +112,12 @@ describe('phone setup synchronization', () => {
         token: '',
         tokenTs: 0,
       },
+    });
+    expect(StorageService.getLlmConfig()).toMatchObject({
+      enabled: false,
+      baseUrl: 'http://host:8080/v1',
+      model: 'm1',
+      apiKey: 'ai-key-secret',
     });
     expect(await (await fetch(`${baseUrl}/setup-actions`)).json()).toEqual([]);
 
@@ -129,7 +140,7 @@ describe('phone setup synchronization', () => {
         { url: 'http://host/epg-2.xml', playlistIds: [] },
       ],
       onlineSubtitles: {
-        preferredLanguage: '',
+        preferredLanguage,
         subdlConfigured: true,
         assrtConfigured: false,
         opensubtitlesConfigured: true,
@@ -137,10 +148,17 @@ describe('phone setup synchronization', () => {
         opensubtitlesPasswordConfigured: true,
         opensubtitlesUsername: 'u2',
       },
+      ai: {
+        baseUrl: 'http://host:8080/v1',
+        model: 'm1',
+        apiKeyConfigured: true,
+        extraHeadersConfigured: false,
+      },
     });
     expect((state as { xtreamAccounts: Array<Record<string, unknown>> })
       .xtreamAccounts[0]).not.toHaveProperty('password');
     expect(JSON.stringify(state)).not.toContain('password-secret');
+    expect(JSON.stringify(state)).not.toContain('ai-key-secret');
 
     const xtreamId = StorageService.getPlaylists()
       .find(item => item.source === 'xtream')!.id;

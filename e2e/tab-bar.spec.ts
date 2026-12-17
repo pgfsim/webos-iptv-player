@@ -1,4 +1,7 @@
-import { test, expect, routeLiveManifest, SAMPLE_M3U, enterTab, liveLoaded } from './helpers';
+import { test, expect, routeLiveManifest, SAMPLE_M3U, enterTab, liveLoaded, NOW, pinClock, xmltvTime } from './helpers';
+
+// The Guide lists a day's programs by start, so the Guide tests below pin
+// the clock away from midnight.
 
 // Seed one Xtream account so the tab bar is enabled; its get.php serves the
 // sample M3U so the channels view loads normally.
@@ -163,7 +166,7 @@ test('M3U-only shows a docked bar with Live/Guide/Settings/Search only (no Movie
   await routeLiveManifest(page);
   await page.addInitScript(() => {
     localStorage.setItem('iptv_playlists', JSON.stringify([
-      { name: 'Test', url: 'http://host.example.com/playlist.m3u' },
+      { id: 'p1', name: 'Test', url: 'http://host.example.com/playlist.m3u' },
     ]));
   });
   await page.goto('/');
@@ -348,11 +351,50 @@ async function pointAt(page: import('@playwright/test').Page, target: import('@p
 }
 
 function pressGreen(page: import('@playwright/test').Page): Promise<void> {
-  return page.evaluate(() => document.dispatchEvent(
-    new KeyboardEvent('keydown', { keyCode: 404, bubbles: true })));
+  return page.evaluate(() => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 404, bubbles: true }));
+  });
 }
 
 test.describe('a pointer click on a section tab', () => {
+  test('slides from the revealed first Live row only after a frame', async ({ page }) => {
+    await seedXtream(page);
+    await routeLiveManifest(page);
+    await page.goto('/');
+    await liveLoaded(page);
+    await enterTab(page, 'settings');
+    await expect(page.locator('#view-settings')).toBeVisible();
+    await enterTab(page, 'live');
+    const rows = page.locator('#view-channels .channel-main [data-channel-index]');
+    await expect(rows.first()).toHaveClass(/\bfocused-parked\b/);
+    await page.keyboard.press('ArrowDown');
+    await expect(rows.first()).toHaveClass(/\bfocused\b/);
+    const band = page.locator('.channel-focus-band');
+    await expect(band).toHaveCSS('opacity', '1');
+    await band.evaluate(el => el.addEventListener('transitionend', event => {
+      if ((event as TransitionEvent).propertyName === 'transform') el.setAttribute('data-slide-ended', '');
+    }));
+    await page.keyboard.press('ArrowDown');
+    await expect(rows.nth(1)).toHaveClass(/\bfocused\b/);
+    await expect(band).toHaveAttribute('data-slide-ended', '');
+
+    await enterTab(page, 'live');
+    await expect(rows.first()).toHaveClass(/\bfocused-parked\b/);
+    // Two inputs in one frame must not slide out of a row that was never painted.
+    const sameFrame = await band.evaluate(async el => {
+      const down = () => document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 40, bubbles: true }));
+      down();
+      await Promise.resolve();
+      const first = el.getBoundingClientRect().top;
+      down();
+      await Promise.resolve();
+      const row = document.querySelector<HTMLElement>('.channel-item.focused')!;
+      return { first, target: row.getBoundingClientRect().top, band: el.getBoundingClientRect().top };
+    });
+    expect(sameFrame.target).toBeGreaterThan(sameFrame.first);
+    expect(sameFrame.band).toBe(sameFrame.target);
+  });
+
   test('shows no ring in Live until a key, which only reveals the entry point', async ({ page }) => {
     const events: string[] = [];
     page.on('console', (msg) => events.push(msg.text()));
@@ -375,9 +417,11 @@ test.describe('a pointer click on a section tab', () => {
     await expect(page.locator('#view-channels')).toHaveAttribute('data-ring-owner', 'deferred');
     await expect(page.locator('#view-channels .focused')).toHaveCount(0);
     await expect(rows.first()).toHaveClass(/\bfocused-parked\b/);
+    await expect(page.locator('.channel-focus-band')).toHaveCSS('opacity', '0');
 
     await page.keyboard.press('ArrowDown');
     await expect(rows.first()).toHaveClass(/\bfocused\b/);
+    await expect(page.locator('.channel-focus-band')).toHaveCSS('opacity', '1');
     await expect(page.locator('#view-channels .focused')).toHaveCount(1);
     await expect(page.locator('#view-channels')).toHaveAttribute('data-ring-owner', '');
     await page.keyboard.press('ArrowDown');
@@ -592,8 +636,12 @@ test.describe('the Guide channel column under the pointer', () => {
     const channels = page.locator('#view-epg .epg-channel-item');
     await expect(channels.nth(1)).toBeVisible();
     await expect(page.locator('#view-epg .focused')).toHaveCount(0);
+    const band = page.locator('#epg-channels .row-focus-band');
+    expect(await band.evaluate(el => getComputedStyle(el).opacity)).toBe('0');
 
     await channels.nth(1).click();
+    const y = await band.evaluate(el => new WebKitCSSMatrix(getComputedStyle(el).transform).m42);
+    expect(y).toBe(await channels.nth(1).evaluate(el => (el as HTMLElement).offsetTop));
     await expect(channels.nth(1)).toHaveClass(/\bfocused\b/);
     await expect(page.locator('#view-epg')).toHaveAttribute('data-ring-owner', '');
 
@@ -719,9 +767,11 @@ test.describe('switching sections from the bar with the D-pad', () => {
     await expect(page.locator('#view-settings')).toBeVisible();
     await expect(page.locator('.focused:visible')).toHaveCount(0);
     await expect(page.locator('#view-settings')).toHaveAttribute('data-ring-owner', 'deferred');
+    await expect(page.locator('.settings-nav-band')).toHaveCSS('opacity', '0');
 
     await page.keyboard.press('ArrowDown');
     await expect(page.locator('#view-settings .settings-nav-item').first()).toHaveClass(/\bfocused\b/);
+    await expect(page.locator('.settings-nav-band')).toHaveCSS('opacity', '1');
     await expect(page.locator('.focused:visible')).toHaveCount(1);
   });
 
@@ -752,19 +802,19 @@ test.describe('switching sections from the bar with the D-pad', () => {
 });
 
 test('a hover on the Guide under its open group menu hands the bar\'s keys back without moving the grid', async ({ page }) => {
-  const stamp = (ms: number) => new Date(ms).toISOString().replace(/[-:T]/g, '').slice(0, 14) + ' +0000';
-  const now = Date.now();
+  const now = NOW.getTime();
   const hour = 3_600_000;
   const xmltv = `<?xml version="1.0" encoding="UTF-8"?><tv>
 <channel id="one"><display-name>Channel One</display-name></channel>
-<programme channel="one" start="${stamp(now - hour)}" stop="${stamp(now + hour)}"><title>Show 1</title></programme>
-<programme channel="one" start="${stamp(now + hour)}" stop="${stamp(now + 2 * hour)}"><title>Show 2</title></programme>
-<programme channel="one" start="${stamp(now + 2 * hour)}" stop="${stamp(now + 3 * hour)}"><title>Show 3</title></programme>
+<programme channel="one" start="${xmltvTime(now - hour)}" stop="${xmltvTime(now + hour)}"><title>Show 1</title></programme>
+<programme channel="one" start="${xmltvTime(now + hour)}" stop="${xmltvTime(now + 2 * hour)}"><title>Show 2</title></programme>
+<programme channel="one" start="${xmltvTime(now + 2 * hour)}" stop="${xmltvTime(now + 3 * hour)}"><title>Show 3</title></programme>
 </tv>`;
   await seedXtream(page);
   await page.route('**/xmltv.php*', (route) =>
     route.fulfill({ status: 200, contentType: 'application/xml', body: xmltv }));
   await routeLiveManifest(page);
+  await pinClock(page);
   await page.goto('/');
   await liveLoaded(page);
   await enterTab(page, 'epg');
@@ -779,7 +829,7 @@ test('a hover on the Guide under its open group menu hands the bar\'s keys back 
   await page.keyboard.press('Escape');
   await expect(page.locator('.account-menu')).toHaveCount(0);
   const owner = page.locator('[data-ring-owner]');
-  await expect(owner).toHaveAttribute('data-focus-scope', 'tabbar');
+  await expect(owner).toHaveAttribute('data-focus-scope', 'tabbar:tabs');
 
   await cell.evaluate((el) => el.dispatchEvent(new CustomEvent('nav:hover', { bubbles: true })));
   await expect(page.locator('.epg-group-menu')).toBeVisible();
@@ -796,19 +846,19 @@ test('a hover on the Guide under its open group menu hands the bar\'s keys back 
 });
 
 test('a hover under the account menu stays out of the Guide while its group menu is open', async ({ page }) => {
-  const stamp = (ms: number) => new Date(ms).toISOString().replace(/[-:T]/g, '').slice(0, 14) + ' +0000';
-  const now = Date.now();
+  const now = NOW.getTime();
   const hour = 3_600_000;
   const xmltv = `<?xml version="1.0" encoding="UTF-8"?><tv>
 <channel id="one"><display-name>Channel One</display-name></channel>
-<programme channel="one" start="${stamp(now - hour)}" stop="${stamp(now + hour)}"><title>Show 1</title></programme>
-<programme channel="one" start="${stamp(now + hour)}" stop="${stamp(now + 2 * hour)}"><title>Show 2</title></programme>
-<programme channel="one" start="${stamp(now + 2 * hour)}" stop="${stamp(now + 3 * hour)}"><title>Show 3</title></programme>
+<programme channel="one" start="${xmltvTime(now - hour)}" stop="${xmltvTime(now + hour)}"><title>Show 1</title></programme>
+<programme channel="one" start="${xmltvTime(now + hour)}" stop="${xmltvTime(now + 2 * hour)}"><title>Show 2</title></programme>
+<programme channel="one" start="${xmltvTime(now + 2 * hour)}" stop="${xmltvTime(now + 3 * hour)}"><title>Show 3</title></programme>
 </tv>`;
   await seedXtream(page);
   await page.route('**/xmltv.php*', (route) =>
     route.fulfill({ status: 200, contentType: 'application/xml', body: xmltv }));
   await routeLiveManifest(page);
+  await pinClock(page);
   await page.goto('/');
   await liveLoaded(page);
   await enterTab(page, 'epg');
@@ -840,7 +890,7 @@ test('a hover under the account menu stays out of the Guide while its group menu
   await expect(owner).toHaveAttribute('data-focus-scope', 'guide.groups');
   await page.keyboard.press('Escape');
   await expect(page.locator('.epg-group-menu')).toHaveCount(0);
-  await expect(owner).toHaveAttribute('data-focus-scope', 'guide.grid');
+  await expect(owner).toHaveAttribute('data-focus-scope', 'guide.grid:schedule');
   await expect(page.locator('[data-epg-group-toggle]')).toHaveClass(/\bfocused\b/);
   await expect(cell).not.toHaveClass(/\bfocused\b/);
   await expect(page.locator('.focused:visible')).toHaveCount(1);

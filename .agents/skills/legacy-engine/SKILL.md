@@ -49,7 +49,19 @@ calls native.
 - `css/legacy-webos-base.css` is **auto-generated** by
   `scripts/css-transforms.mjs` on every build: `> * + *` margins for flex
   `gap` (missing on webOS 4/5/6) under `html.q-no-flex-gap`, and scroll-end
-  spacers under `html.q-scroll-end-padding`. Never hand-edit it; commit the
+  spacers under `html.q-scroll-end-padding`. A row with `flex-wrap: wrap`
+  gets right and bottom margins on every child instead, and the row a
+  negative bottom margin (its declared one less the gap) for the last
+  line, so wrapped lines neither indent nor touch; the parity test's
+  quirk-scope check skips those row rules on purpose, and the build
+  refuses any other bottom margin for such a row (narrowed, variant, or in
+  `@media`) and any variant that stops it wrapping. The last right margin
+  stays, since taking it back would overflow a scroller, so a line may
+  break up to one gap early; a row whose children grow to fill it, inside
+  padding that takes the overhang (`.xtream-fields`), takes it back by hand
+  in `legacy-webos-overrides.css`. Parity sees a row only in a scene that
+  makes it wrap or fill.
+  Never hand-edit it; commit the
   regenerated file. It is linked **first**, but the quirk class makes each
   rule more specific than a plain component rule, so a component rule that
   must still win (a `margin-left: auto` push, a `::after` opt-out) is
@@ -140,6 +152,10 @@ degrades both axes from `scripts/chromium-53-simulation.mjs`:
   `scripts/serve.mjs` prepends to its bundle. `KEEP_GLOBALS` exempts only
   what the harness or desktop preview needs: exempting `AbortController` for
   hls.js once silently cost the app's own polyfill its coverage.
+  Playwright's fake clock builds itself with post-53 APIs, and init
+  scripts run in the order they were added, so `stripApisAfterClock`
+  (`e2e/helpers.ts`) re-adds the removal behind the clock's script on the
+  first `page.clock` call rather than exempting what the clock uses.
 - **Events.** Deleting `PointerEvent` does not stop the engine firing
   `pointermove`, so DOM events newer than Chromium 53 (`pointer*`,
   `transitionstart`, `auxclick`, …, derived from BCD's `*_event` entries)
@@ -162,8 +178,27 @@ degrades both axes from `scripts/chromium-53-simulation.mjs`:
   in both projects.
 - Guard a test that *introspects* through a newer API — rather than
   exercising app behavior — with `isChromium53()` from `e2e/helpers.ts`.
-- Playwright reuses a running preview server. After source changes, rebuild
-  with `node esbuild.config.mjs --preview` before rerunning against it.
+- Each run builds and serves the app afresh on a port derived from the
+  worktree's path (`E2E_PORT` overrides it), so runs in parallel worktrees
+  never share a server. A server already on the port fails the run, which
+  also stops a second run in the same worktree; never give one its own
+  `E2E_PORT`, as both would rebuild the one `dist/`. Parallel runs still
+  share the CPU, which turns timing into flakes: run one full suite per
+  machine at a time, or split the workers between them.
+- Never wait on wall time; a test that sleeps fails on a loaded machine.
+  - What depends on the time of day pins it: `pinClock(page)` holds
+    `NOW`, `startClock(page)` starts it there and lets it run. Fixtures may
+    spell out times on `NOW`'s day; every test runs in UTC.
+  - To show nothing more happens, run the app's own timers with
+    `runTimers(page, ms)` (or `runAiTimers` for AI requests) on a started
+    clock; `holdClock` stops it before a read that must beat an auto-hide.
+  - Otherwise wait for a signal: a state, a log event, a request, or
+    `afterQueuedTasks`. Take delays from `CONFIG` (exported by
+    `e2e/helpers.ts`), never copied numbers.
+  - `E2E_CPU_THROTTLE=4` runs pages at a quarter speed to find tests that
+    only pass on a fast machine.
+- E2E reads environment variables only in `playwright.config.ts`, which
+  lists each in `E2E_ENV`; specs and helpers import from there.
 - The simulation removes what the source declares but cannot reproduce
   layout or V8 differences at equal feature support; engine-level checks
   still need a real device (see the `webos-device` skill).

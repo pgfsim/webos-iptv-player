@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
-import { parseMpd } from './mpd-manifest';
+import { parseMpd, parseMpdImageTrack } from './mpd-manifest';
 
 const ROLE = 'urn:mpeg:dash:role:2011';
 const CICP = 'urn:mpeg:mpegB:cicp:TransferCharacteristics';
@@ -368,21 +368,30 @@ describe('parseMpd', () => {
       </AdaptationSet></Period>`));
     expect(r.variants).toEqual([
       { width: 1920, height: 1080, videoCodec: 'avc1.640028', audioCodec: 'mp4a.40.2',
-        atmos: false, videoRange: '', frameRate: 30000 / 1001 },
+        atmos: false, videoRange: '', frameRate: 30000 / 1001, bandwidth: 0 },
       { width: 1280, height: 720, videoCodec: 'avc1.4d401f', audioCodec: 'mp4a.40.2',
-        atmos: false, videoRange: '', frameRate: 25 },
+        atmos: false, videoRange: '', frameRate: 25, bandwidth: 0 },
     ]);
+  });
+
+  it('leaves a trick-mode AdaptationSet out of the variants', () => {
+    const r = parseMpd(mpd(`<Period>${VIDEO_SET}
+      <AdaptationSet contentType="video" mimeType="video/mp4">
+        <EssentialProperty schemeIdUri="http://dashif.org/guidelines/trickmode" value="1"/>
+        <Representation id="t1" width="320" height="180" codecs="avc1.42c00d" bandwidth="50000"/>
+      </AdaptationSet></Period>`));
+    expect(r.variants.map(v => v.height)).toEqual([1080, 720]);
   });
 
   it('inherits Representation attributes declared on the AdaptationSet', () => {
     const r = parseMpd(mpd(`<Period>
       <AdaptationSet contentType="video" mimeType="video/mp4"
                      width="3840" height="2160" codecs="hvc1.2.4.L153.B0" frameRate="50">
-        <Representation id="v1"/>
+        <Representation id="v1" bandwidth="8000000"/>
       </AdaptationSet></Period>`));
     expect(r.variants).toEqual([
       { width: 3840, height: 2160, videoCodec: 'hvc1.2.4.L153.B0', audioCodec: '',
-        atmos: false, videoRange: '', frameRate: 50 },
+        atmos: false, videoRange: '', frameRate: 50, bandwidth: 8000000 },
     ]);
   });
 
@@ -444,12 +453,70 @@ describe('parseMpd', () => {
     expect(r.audio).toEqual([{ name: 'Track 1', lang: 'l1', isDefault: false }]);
   });
 
+  it('collects the default KIDs and whether ClearKey is named', () => {
+    const mpd = (protection: string) => `<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:cenc="urn:mpeg:cenc:2013" xmlns:k="urn:mpeg:cenc:2013">
+  <Period>
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      ${protection}
+      <Representation id="v1" width="1280" height="720" codecs="avc1.4d401f"/>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" mimeType="audio/mp4">
+      <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"
+        k:default_KID="00112233-4455-6677-8899-AABBCCDDEEFF"/>
+      <Representation id="a1" codecs="mp4a.40.2"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    const other = parseMpd(mpd(
+      '<ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"'
+        + ' cenc:default_KID="ffeeddcc-bbaa-9988-7766-554433221100"/>'
+        + '<ContentProtection schemeIdUri="urn:uuid:9a04f079-9840-4286-ab92-e65be0885f95"/>'));
+    expect(other.keyIds).toEqual(['ffeeddccbbaa99887766554433221100', '00112233445566778899aabbccddeeff']);
+    expect(other.clearKeyDeclared).toBe(false);
+    for (const scheme of ['e2719d58-a985-b3c9-781a-b030af78d30e', '1077efec-c0b2-4d02-ace3-3c1e52e2fb4b']) {
+      expect(parseMpd(mpd(`<ContentProtection schemeIdUri="urn:uuid:${scheme}"/>`)).clearKeyDeclared).toBe(true);
+    }
+  });
+
   it('returns an empty result for malformed, truncated and non-MPD XML', () => {
     const empty = { audio: [], subtitles: [], closedCaptions: [], variants: [],
-      isLive: false, hasContentProtection: false, drm: null };
+      isLive: false, hasContentProtection: false, drm: null, keyIds: [], clearKeyDeclared: false };
     expect(parseMpd('<MPD><Period><AdaptationSet')).toEqual(empty);
     expect(parseMpd('')).toEqual(empty);
     expect(parseMpd('<html><body>error</body></html>')).toEqual(empty);
     expect(parseMpd('#EXTM3U\n#EXT-X-VERSION:3')).toEqual(empty);
+  });
+});
+
+describe('parseMpdImageTrack', () => {
+  const mpd = `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT10M">
+    <Period start="PT30S">
+      <AdaptationSet contentType="video" mimeType="video/mp4">
+        <Representation id="v1" bandwidth="1000"/>
+      </AdaptationSet>
+      <AdaptationSet contentType="image" mimeType="image/jpeg">
+        <SegmentTemplate media="thumbs/$RepresentationID$/$Number$.jpg" timescale="1000" duration="60000" startNumber="1"/>
+        <Representation id="small" bandwidth="1" width="400" height="90">
+          <EssentialProperty schemeIdUri="http://dashif.org/guidelines/thumbnail_tile" value="5x2"/>
+        </Representation>
+        <Representation id="big" bandwidth="2" width="800" height="180">
+          <EssentialProperty schemeIdUri="http://dashif.org/thumbnail_tile" value="5x2"/>
+        </Representation>
+      </AdaptationSet>
+    </Period>
+  </MPD>`;
+
+  it('picks the tile size nearest the preview under either tile scheme', () => {
+    const track = parseMpdImageTrack(mpd, 'http://host/v1/index.mpd', 160)!;
+    expect(track).toMatchObject({ cols: 5, rows: 2, width: 800, height: 180 });
+    const sheets = track.sheetsAt(100);
+    expect(sheets[0]).toEqual({ url: 'http://host/v1/thumbs/big/2.jpg', start: 90, duration: 60 });
+  });
+
+  it('finds nothing in a manifest without an image set', () => {
+    expect(parseMpdImageTrack(
+      '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period/></MPD>', 'http://host/v1/index.mpd', 160,
+    )).toBeNull();
   });
 });

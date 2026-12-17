@@ -4,10 +4,14 @@ import {
   isPackedEpg,
   packEpg,
   packEpgFilter,
+  packedEpgMatches,
+  sameEpgData,
   unpackEpg,
   unpackEpgFilter,
   unpackEpgSliced,
 } from './epg-cache-codec';
+import { PACKED_EPG_FORMAT } from './idb-schema';
+import { compactProgrammesOf } from './epg-programme-store';
 
 function programme(start: number, title: string): Programme {
   return {
@@ -54,6 +58,37 @@ describe('epg cache codec', () => {
     expect('tzOffsetMinutes' in unpackEpg(packEpg({ channels: {}, programmes: {} }))).toBe(false);
   });
 
+  it('round-trips program catch-up ids without adding them to programs that lack one', () => {
+    const withId = { ...programme(1_700_000_000_000, 'Show 1'), catchupId: 'p1' };
+    const data: ParsedEpg = {
+      channels: {},
+      programmes: {
+        ch1: [programme(1_699_996_400_000, 'Show 0'), withId],
+        ch2: [programme(1_700_000_000_000, 'Show 2')],
+      },
+    };
+    const restored = unpackEpg(packEpg(data));
+    expect(restored).toEqual(data);
+    expect('catchupId' in restored.programmes.ch1[0]).toBe(false);
+    expect(restored.programmes.ch1[1].catchupId).toBe('p1');
+  });
+
+  it('packs program catch-up ids sparsely, only when a program has one', () => {
+    const data: ParsedEpg = {
+      channels: { ch1: { name: 'Alpha', icon: '' } },
+      programmes: { ch1: [{ ...programme(1_700_000_000_000, 'Show 1'), catchupId: 'p1' }] },
+    };
+    const packed = packEpg(data);
+    expect(packed.format).toBe(PACKED_EPG_FORMAT);
+    expect(JSON.parse(packed.catchupIds![0])).toEqual(['ch1', [0, 'p1']]);
+    expect('catchupIds' in packEpg(guide(2, 2))).toBe(false);
+    expect(unpackEpg(packed)).toEqual(data);
+  });
+
+  it('does not take an older packed format for this one', () => {
+    expect(isPackedEpg({ format: 'epg-packed-1', meta: {}, channels: [], programmes: [] })).toBe(false);
+  });
+
   it('splits a large guide into blocks and tells packed data from a parsed guide', () => {
     const data = guide(3000, 3);
     const packed = packEpg(data);
@@ -90,6 +125,36 @@ describe('epg cache codec', () => {
     expect(pauses).toBeGreaterThanOrEqual(Math.floor(blocks / 2) - 1);
   });
 
+  it('decodes a sliced guide into columns and builds a channel only when read', async () => {
+    const data: ParsedEpg = {
+      channels: { ch1: { name: 'Alpha', icon: '' } },
+      programmes: {
+        ch1: [programme(1_700_003_600_000, 'Show 1'), { ...programme(1_700_000_000_000, 'Show 0'), catchupId: 'p1' }],
+        ch2: [],
+      },
+    };
+    const restored = await unpackEpgSliced(packEpg(data), async () => undefined, 1000);
+    const compact = compactProgrammesOf(restored.programmes)!;
+    expect(compact).not.toBeNull();
+    // Kept in guide order, unsorted, and built anew on every read.
+    expect(restored.programmes.ch1).toEqual(data.programmes.ch1);
+    expect(restored.programmes.ch1).not.toBe(restored.programmes.ch1);
+    expect('catchupId' in restored.programmes.ch1[0]).toBe(false);
+    expect(compact.list('ch1', 60_000)[0].start.getTime()).toBe(1_700_003_660_000);
+    expect(compact.carriesCatchupIds('ch1')).toBe(true);
+    expect(compact.carriesCatchupIds('ch2')).toBe(false);
+    expect(Object.keys(restored.programmes)).toEqual(['ch1', 'ch2']);
+    expect('ch2' in restored.programmes).toBe(true);
+    expect(restored.programmes.missing).toBeUndefined();
+    expect(() => { 'use strict'; restored.programmes.ch3 = []; }).toThrow(TypeError);
+    // A compact guide packs to the very blocks its plain form does.
+    expect(packEpg(restored)).toEqual(packEpg(data));
+    const kept = compact.subset(new Set(['ch1']));
+    expect(kept.changed).toBe(true);
+    expect(packEpg({ channels: {}, programmes: kept.programmes }))
+      .toEqual(packEpg({ channels: {}, programmes: { ch1: data.programmes.ch1 } }));
+  });
+
   it('parses a packed filter\'s lists only once they are read', () => {
     const packed = packEpgFilter({ ids: ['ch1'], names: ['alpha'], key: 'k1' });
     const parse = vi.spyOn(JSON, 'parse');
@@ -105,5 +170,63 @@ describe('epg cache codec', () => {
     }
     expect(unpackEpgFilter(null)).toBeNull();
     expect(unpackEpgFilter(undefined)).toBeUndefined();
+  });
+});
+
+describe('comparing a guide with a cached one', () => {
+  const pause = async (): Promise<void> => undefined;
+  const withIds = (data: ParsedEpg): ParsedEpg => {
+    data.programmes.ch0[0].catchupId = 'p1';
+    data.channels.ch1.aliases = ['l1'];
+    return data;
+  };
+
+  it('matches the packing of the same guide a block at a time, pausing between slices', async () => {
+    const data = withIds(guide(3, 400));
+    const stored = packEpg(data);
+    expect(stored.programmes.length).toBeGreaterThan(1);
+    let clock = 0;
+    const paused = vi.fn(pause);
+
+    expect(await packedEpgMatches(data, stored, paused, 1, () => clock++)).toBe(true);
+    expect(paused).toHaveBeenCalled();
+    expect(await packedEpgMatches(
+      await unpackEpgSliced(stored, pause, 1000), packEpg(data), pause, 1000,
+    )).toBe(true);
+  });
+
+  it.each([
+    ['a late programme', (data: ParsedEpg) => { data.programmes.ch2[399].title = 'Other'; }],
+    ['an alias', (data: ParsedEpg) => { data.channels.ch1.aliases = ['l2']; }],
+    ['a catch-up id', (data: ParsedEpg) => { data.programmes.ch0[0].catchupId = 'p2'; }],
+    ['the offset field', (data: ParsedEpg) => { data.tzOffsetMinutes = 60; }],
+  ])('finds %s changed', async (_, change) => {
+    const data = withIds(guide(3, 400));
+    const stored = packEpg(data);
+    const next = withIds(guide(3, 400));
+    change(next);
+
+    expect(await packedEpgMatches(next, stored, pause, 1000)).toBe(false);
+    expect(await sameEpgData(next, data, pause, 1000)).toBe(false);
+  });
+
+  it('finds a cached guide with a block more or less changed, and lets compared blocks go', async () => {
+    const data = guide(2, 300);
+    const longer = packEpg(data);
+    longer.programmes.push('[]');
+    expect(await packedEpgMatches(data, longer, pause, 1000)).toBe(false);
+    expect(await packedEpgMatches(guide(2, 200), packEpg(data), pause, 1000)).toBe(false);
+
+    const released = packEpg(data);
+    expect(await packedEpgMatches(data, released, pause, 1000, undefined, true)).toBe(true);
+    expect(released.programmes.every(block => block === '')).toBe(true);
+  });
+
+  it('matches a guide in memory with its decoded cache copy', async () => {
+    const data = withIds(guide(3, 400));
+    const decoded = await unpackEpgSliced(packEpg(data), pause, 1000);
+
+    expect(await sameEpgData(data, decoded, pause, 1000)).toBe(true);
+    expect(await sameEpgData(decoded, guide(3, 400), pause, 1000)).toBe(false);
   });
 });

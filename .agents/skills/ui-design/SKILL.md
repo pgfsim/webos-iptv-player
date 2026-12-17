@@ -104,6 +104,10 @@ Settings, player OSD) and match it.
 - **Targets:** list rows and buttons are at least ~42px tall, and roomier
   where they hold two lines. Truncate long untrusted names with ellipsis;
   never let them reflow a row.
+- **Clamp by lines, not pixels.** Cap a multi-line block with
+  `-webkit-line-clamp` (with `display: -webkit-box`), which scales with
+  the text size and ends on an ellipsis; a px `max-height` cuts a line in
+  half at every size but 100.
 - **Every language fits.** Labels are translated into many languages, some
   ~40% longer than English. Size buttons and segmented controls so the
   longest translation fits at text size 150, or let them wrap by design —
@@ -122,10 +126,40 @@ broken.
   moves geometrically within it and crosses regions predictably. Add
   `data-nav-enter="last-focused"` when re-entering a region should return
   to where the user left it (rails, lists, menus).
+- **State how a container moves; don't patch geometry.** Plain geometry
+  lets Left at a row's start jump to the row above. Declare the rule on
+  the container instead (`src/navigation/spatial-nav.ts`):
+  - `data-nav-straight`: Left and Right stay on the line; Up and Down step
+    line by line to the nearest element across. Use it on every list,
+    form, or grid of rows: settings-style label/control rows, a palette
+    grid, a sidebar, an action row.
+  - `data-nav-remember`: the opposite key returns to where focus came
+    from, while it still lies that way.
+  - `data-nav-leave-{up|down|left|right}=".selector"`: where that key
+    leaves the container; an empty value keeps focus in place.
+  - `data-nav-enter="first"`: enter a nested row at its first element.
+  - `data-nav-rect`: measure a target by its first child, so a label
+    sliding out beside it doesn't move it.
+- **Every new screen or overlay joins the navigation sweep.** Add it to
+  `SCREENS` in `e2e/navigation-sweep.spec.ts`: each arrow key from what it
+  shows must stay on screen, keep Left/Right on the line, change line on
+  Up/Down, and reach everything. Fix what it reports with the attributes
+  above, not by listing it in `KNOWN_FAILING`. A new focus scope goes in
+  `SCOPES` (`src/navigation/scope-ids.ts`), or it won't typecheck. A scope
+  whose root shows different surfaces by turns (an edit mode, a detail
+  page, a menu or picker that takes the keys inside it) lists its modes
+  there and reports one with `mode`, marked `id:mode`; `mode` is typed by
+  that list, so the state it reads can't take a value left out. Each
+  surface is then named by a sweep screen's `scope` and a focus fuzz
+  family's `scope` (`e2e/focus-fuzz.spec.ts`), or listed in
+  `SWEEP_GAPS`/`FUZZ_GAPS` as a `todo` or covered `elsewhere`. CI fails on
+  one left out. Each sweep screen asserts in CI that its surface owns the
+  keys; each fuzz family asserts it only under `npm run test:fuzz`.
 - **Styling.** Focus is the **`.focused` class**, not `:focus` or
   `:focus-visible` (Chromium 53, and the remote never moves DOM focus).
-  The base ring lives in `css/navigation.css`: `--focus-ring` border plus an
-  `--accent-glow` shadow. Extend it per component; don't reinvent it, and
+  The base ring lives in `css/navigation.css`: `--focus-ring` border plus a
+  `--focus-glow` shadow (a custom theme may set both apart from the
+  accent). Extend it per component; don't reinvent it, and
   match the focus color and shape used elsewhere.
 - **One ring, on the visual target.** A card frames its poster, not poster
   plus caption, with no gap between ring and image; override the global
@@ -178,7 +212,20 @@ broken.
 - **Scrims and gradients come from the theme** (`--catalog-hero-scrim-rgb`
   is light on light themes); never a fixed dark gradient. Text over video
   or artwork needs a scrim, not a text shadow alone. Aim for at least
-  4.5:1 contrast for body text against its real background.
+  4.5:1 contrast for body text against its real background, and measure
+  text over artwork on the brightest plausible image, not a dark fixture;
+  the scrim holds strong under the whole copy column.
+- **Catalog art reaches under the tab bar.** A full-bleed browse hero or
+  detail backdrop extends 96px up and carries `data-under-tab-bar`; while
+  one shows, `syncTabBarOverArt()` (`tab-bar.ts`) turns the bar
+  transparent over a theme scrim. A detail renders its copy at once and
+  never waits for art: it loads the backdrop, then only if that is
+  missing, fails, or stalls the poster (a card at the right of the same
+  layout), and shows each only once loaded, so a dead link leaves no art
+  rather than a broken image or a placeholder initial. Art on screen
+  stays until its replacement has loaded, and the browse hero loads a
+  backdrop only once it has shown for 400ms, so a fast pass along a
+  rail starts no downloads.
 - **Hard-coded `#fff`/`#000` only** for bare controls drawn directly on
   video and for solid status badges — never inside a themed or overlay
   panel.
@@ -220,8 +267,15 @@ performance setting, not a no-animation preference.
 
 - Gate only animations with a measured cost: smooth scrolling (opt-in
   under `full`), layout-driven transitions (width, padding, `max-height`,
-  scrollbar position), focus transitions on long lists (channel rows,
-  sidebar channel rows), the recent-searches fade (a full-screen scrim),
+  scrollbar position), focus transitions on lists (Live groups and channels,
+  Schedule channels, Settings categories, player menu choices, and player
+  sidebar channels each move one prepainted band between nearby rows while visible; on
+  re-entry, long jumps, a change in row height, or a reorder of the focused
+  row it snaps into place; after a deferred ring is shown, it can slide
+  from that row on the next frame; variable-height Schedule program rows
+  switch their inset outline and fill without a transition),
+  the sidebar's group-picker nudge (three times per opening, never in essential mode),
+  the recent-searches fade (a full-screen scrim),
   and the playing pulse — on the webOS 4 emulator even one small
   infinite loop keeps the compositor drawing every frame.
   Other status loops — live pulse, marquee — stay in every
@@ -314,7 +368,10 @@ Run this before calling a UI change done; fix or justify every miss.
       frames only the visual target, isn't clipped, and doesn't shift
       layout.
 - [ ] Focus order follows the visual grid; initial focus and Back are
-      sensible; containers use `data-nav-enter` where re-entry matters.
+      sensible; containers use `data-nav-enter` where re-entry matters,
+      and rows declare `data-nav-straight` instead of relying on geometry.
+- [ ] A new screen or overlay is in `e2e/navigation-sweep.spec.ts` and
+      passes it.
 - [ ] Selection is distinct from focus and doesn't depend on it.
 - [ ] Works with D-pad alone and with the Magic Remote pointer; hover
       clears on leave and never changes the legend.

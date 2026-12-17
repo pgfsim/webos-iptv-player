@@ -1,31 +1,14 @@
-import { booleanValue, httpUrl, objectValue, stringValue, subtitleLanguage } from './validation';
+import type { ManualEpgSource, OpenSubtitlesCredentials, SetupAction, SetupActionPayload } from '../shared/setup';
+import {
+  booleanValue,
+  completeHttpUrl,
+  httpUrl,
+  objectValue,
+  stringValue,
+  subtitleLanguage,
+} from './validation';
 
-interface OpenSubtitlesCredentials {
-  apiKey?: string;
-  username?: string;
-  password?: string;
-}
-
-interface ManualEpgSourcePayload {
-  url: string;
-  playlistIds: string[];
-}
-
-export type SetupActionPayload =
-  | { type: 'playlist'; name: string; url: string }
-  | { type: 'xtream'; serverUrl: string; username: string; password: string }
-  | { type: 'manual-epg-sources'; sources: ManualEpgSourcePayload[] }
-  | { type: 'remove-source'; sourceId: string }
-  | { type: 'set-source-enabled'; sourceId: string; enabled: boolean }
-  | {
-      type: 'online-subtitles';
-      preferredLanguage: string;
-      subdlApiKey?: string;
-      assrtApiKey?: string;
-      opensubtitles?: OpenSubtitlesCredentials | null;
-    };
-
-export type SetupAction = SetupActionPayload & { id: number };
+export type { SetupAction, SetupActionPayload } from '../shared/setup';
 
 function passwordValue(value: unknown): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > 256) {
@@ -40,7 +23,13 @@ function optionalApiKey(value: unknown, field: string): string | undefined {
   return value.trim();
 }
 
-function parseManualEpgSources(value: unknown): ManualEpgSourcePayload[] {
+function optionalSecret(value: unknown, field: string, maxLength: number): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.length > maxLength) throw new Error(`Invalid ${field}`);
+  return value.trim();
+}
+
+function parseManualEpgSources(value: unknown): ManualEpgSource[] {
   if (!Array.isArray(value) || value.length > 100) {
     throw new Error('Invalid program guide sources');
   }
@@ -125,6 +114,20 @@ export function parseSetupAction(value: unknown): SetupActionPayload {
       ...(subdlApiKey === undefined ? {} : { subdlApiKey }),
       ...(assrtApiKey === undefined ? {} : { assrtApiKey }),
       ...(opensubtitles === undefined ? {} : { opensubtitles }),
+    };
+  }
+  if (input.type === 'ai') {
+    const apiKey = optionalSecret(input.apiKey, 'AI API key', 1024);
+    const extraHeaders = optionalSecret(input.extraHeaders, 'AI HTTP headers', 4096);
+    const baseUrl = typeof input.baseUrl === 'string' && input.baseUrl.trim() === ''
+      ? ''
+      : httpUrl(completeHttpUrl(input.baseUrl), 'AI server URL');
+    return {
+      type: 'ai',
+      baseUrl,
+      model: stringValue(input.model, 'AI model', 200, false),
+      ...(apiKey === undefined ? {} : { apiKey }),
+      ...(extraHeaders === undefined ? {} : { extraHeaders }),
     };
   }
   throw new Error('Invalid setup action type');

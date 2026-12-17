@@ -71,7 +71,13 @@ export class PictureShapeFix {
 
   // The player swaps in a fresh <video> to recover a wedged stream, so the
   // element is looked up on every use.
-  constructor(private getVideo: () => HTMLVideoElement | null, private enabled: boolean) {}
+  // `automatic` is false while the player's aspect menu is on a fixed
+  // ratio: the viewer chose the picture's shape, so this leaves it alone.
+  constructor(
+    private getVideo: () => HTMLVideoElement | null,
+    private enabled: boolean,
+    private automatic: () => boolean = () => true,
+  ) {}
 
   private mediaId(): string | undefined {
     return (this.getVideo() as VideoWithMediaId | null)?.mediaId;
@@ -104,11 +110,21 @@ export class PictureShapeFix {
     });
   }
 
+  /** The player's aspect mode changed; correct again on Auto, else undo. */
+  aspectChanged(): void {
+    if (!this.enabled) return;
+    if (this.automatic()) {
+      if (this.last) this.check(this.last);
+    } else {
+      this.restore();
+    }
+  }
+
   setEnabled(enabled: boolean): void {
     if (enabled === this.enabled) return;
     this.enabled = enabled;
     if (enabled) {
-      if (this.last) this.check(this.last);
+      if (this.last && this.automatic()) this.check(this.last);
     } else {
       this.restore();
     }
@@ -124,7 +140,7 @@ export class PictureShapeFix {
       this.corrections = [];
     }
     this.last = entry;
-    if (this.enabled) this.check(entry);
+    if (this.enabled && this.automatic()) this.check(entry);
   }
 
   private area(): Rect {
